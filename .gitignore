@@ -1,0 +1,33 @@
+# Python
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local runtime / secrets
+data/
+.DS_Store
+.env
+.env.*
+!.env.example
+credentials.json
+credentials.local.json
+
+# Editor / tooling
+.qodo/
+.idea/
+.vscode/
+
+# BlueTTS local install (download separately — see README)
+vendor/BlueTTS/
+!vendor/
+!vendor/.gitkeep
+
+# Large / generated
+*.wav
+*.aiff
+*.mp3
+hello.wav

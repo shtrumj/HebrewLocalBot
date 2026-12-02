@@ -1,0 +1,9 @@
+mlx-whisper
+fastapi
+uvicorn[standard]
+websockets
+aiofiles
+numpy
+pytest
+httpx
+edge-tts

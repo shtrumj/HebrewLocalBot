@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WhisperASR — Live</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css?v=11" />
+  </head>
+  <body>
+    <div class="atmosphere" aria-hidden="true"></div>
+    <main class="stage">
+      <header class="brand">
+        <p class="brand-mark">WhisperASR</p>
+        <h1>שיחה קולית חיה</h1>
+        <p class="lede">דבר באופן חופשי — כשתסיים משפט, המערכת תענה ותמשיך להקשיב.</p>
+      </header>
+
+      <section class="controls" aria-label="Recording controls">
+        <button id="toggleBtn" class="mic-btn" type="button" aria-pressed="false">
+          <span class="mic-pulse" aria-hidden="true"></span>
+          <span class="mic-label">התחל שיחה</span>
+        </button>
+
+        <p id="speakCue" class="speak-cue" aria-live="polite">לחץ התחל שיחה — הבוט יברך אותך ואז אפשר לדבר</p>
+
+        <div class="meter" aria-hidden="true">
+          <canvas id="levelCanvas" width="280" height="48"></canvas>
+        </div>
+
+        <div class="selectors">
+          <label class="field">
+            מיקרופון
+            <span class="field-row">
+              <select id="microphone" aria-label="בחירת מיקרופון">
+                <option value="">טוען מכשירים…</option>
+              </select>
+              <button id="refreshMicsBtn" class="ghost-btn" type="button" title="רענון רשימת מיקרופונים">
+                רענון
+              </button>
+            </span>
+          </label>
+
+          <label class="field">
+            שפה
+            <select id="language">
+              <option value="he" selected>עברית</option>
+              <option value="en">English</option>
+              <option value="ar">العربية</option>
+            </select>
+          </label>
+
+          <label class="field">
+            קול תשובה
+            <select id="voiceSelect" aria-label="בחירת קול TTS">
+              <option value="noa" selected>Noa (BlueTTS V3, מקומי)</option>
+              <option value="maya">Maya (BlueTTS V3, מקומי)</option>
+              <option value="tamar">Tamar (BlueTTS V3, מקומי)</option>
+              <option value="adam">Adam (BlueTTS V3, מקומי)</option>
+              <option value="Carmit">Carmit (macOS, מהיר)</option>
+            </select>
+          </label>
+
+          <label class="toggle">
+            <input id="voiceReplyToggle" type="checkbox" checked />
+            ענה בקול אוטומטית אחרי הפסקה בדיבור
+          </label>
+        </div>
+      </section>
+
+      <section class="transcript-panel" aria-live="polite">
+        <div class="panel-head">
+          <span id="status" class="status">ממתין</span>
+          <span id="perf" class="perf"></span>
+        </div>
+        <p class="panel-label">אתה</p>
+        <p id="transcript" class="transcript" dir="auto">התמליל יופיע כאן בזמן שאתה מדבר…</p>
+        <p class="panel-label reply-label">תשובה</p>
+        <p id="reply" class="transcript reply" dir="auto">התשובה הקולית תופיע כאן…</p>
+      </section>
+
+      <section class="history-panel" aria-label="Conversation history">
+        <div class="panel-head">
+          <span class="panel-label">היסטוריה לחקירה</span>
+          <button id="refreshHistoryBtn" class="ghost-btn" type="button">רענון</button>
+        </div>
+        <div id="historyList" class="history-list"></div>
+      </section>
+    </main>
+    <script src="/static/app.js?v=11" type="module"></script>
+  </body>
+</html>
