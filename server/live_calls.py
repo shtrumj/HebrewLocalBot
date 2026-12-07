@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +60,8 @@ class LiveCallState:
     caller: str = ""
     connected_line: str = ""
     remote_file: str = ""
+    remote_caller_file: str = ""
+    remote_agent_file: str = ""
     started_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -65,6 +69,8 @@ class LiveCallState:
     final_text: str = ""
     status: str = "starting"  # starting | live | ended | error
     error: str = ""
+    segments: list[dict[str, Any]] = field(default_factory=list)
+    audio: dict[str, str] = field(default_factory=dict)
 
 
 class LiveCallHub:
@@ -79,7 +85,14 @@ class LiveCallHub:
     def list_calls(self) -> list[dict[str, Any]]:
         return [self._public(call) for call in self.calls.values()]
 
+    def get_call(self, call_id: str) -> Optional[dict[str, Any]]:
+        call = self.calls.get(call_id)
+        return self._public(call) if call else None
+
     def _public(self, call: LiveCallState) -> dict[str, Any]:
+        preview = call.partial_text or call.final_text
+        if len(preview) > 160:
+            preview = preview[:160] + "…"
         return {
             "call_id": call.call_id,
             "channel": call.channel,
@@ -92,6 +105,16 @@ class LiveCallHub:
             "status": call.status,
             "error": call.error,
             "text": call.partial_text or call.final_text,
+            "preview": preview,
+            "segments": call.segments,
+            "audio": call.audio,
+            "speakers": sorted(
+                {
+                    str(seg.get("speaker") or "")
+                    for seg in call.segments
+                    if seg.get("speaker")
+                }
+            ),
         }
 
     async def subscribe(self, websocket: WebSocket) -> None:
@@ -125,6 +148,8 @@ class LiveCallHub:
         text: str,
         is_final: bool,
         processing_ms: float = 0.0,
+        speaker: str = "mixed",
+        segment: Optional[dict[str, Any]] = None,
     ) -> None:
         call = self.calls.get(call_id)
         if call is None:
@@ -134,12 +159,32 @@ class LiveCallHub:
             call.partial_text = text
         else:
             call.partial_text = text
+            if not call.final_text or len(text) >= len(call.final_text):
+                # Keep best cumulative text even while still live.
+                call.final_text = text
+        if segment:
+            is_seg_final = bool(segment.get("final"))
+            if is_seg_final:
+                # Drop trailing non-final for same speaker, then append commit.
+                while call.segments and not call.segments[-1].get("final"):
+                    call.segments.pop()
+                call.segments.append(segment)
+            else:
+                if (
+                    call.segments
+                    and not call.segments[-1].get("final")
+                    and call.segments[-1].get("speaker") == segment.get("speaker")
+                ):
+                    call.segments[-1] = segment
+                else:
+                    call.segments.append(segment)
         call.status = "live"
         await self.broadcast(
             {
                 "type": "final" if is_final else "partial",
                 "call_id": call_id,
                 "text": text,
+                "speaker": speaker,
                 "processing_ms": processing_ms,
                 "call": self._public(call),
             }
@@ -216,7 +261,7 @@ def _build_ssh_tail_command(
 
 
 class LiveCallStreamer:
-    """SSH-tails a remote MixMonitor .sln and runs rolling Whisper ASR."""
+    """SSH-tails MixMonitor legs, catalogs audio locally, diarizes by energy."""
 
     def __init__(
         self,
@@ -227,46 +272,186 @@ class LiveCallStreamer:
         language: str = DEFAULT_LANGUAGE,
         model: str = MODEL,
     ) -> None:
+        from server.asr_enhance import build_initial_prompt, crm_lexicon
+        from server.voice_catalog import catalog_dir, save_manifest
+
         self.call = call
         self.config = config or load_asterisk_config()
         self.hub = hub or live_hub
         self.language = language
         self.model = model
-        self._task: Optional[asyncio.Task] = None
-        self._proc: Optional[asyncio.subprocess.Process] = None
-        self._expect_script: Optional[Path] = None
+        self._tasks: list[asyncio.Task] = []
+        self._procs: list[asyncio.subprocess.Process] = []
         self._session = StreamingSession(
             language=language,
             model=model,
             sample_rate=SAMPLE_RATE,
-            interval_s=1.2,
-            window_s=10.0,
-            min_rms=0.0005,
+            interval_s=1.4,
+            window_s=12.0,
+            min_rms=0.0004,
             meter=self.hub.meter,
         )
-        self._partial_task: Optional[asyncio.Future] = None
+        customer_name = ""
+        company = ""
+        try:
+            from server.crm import find_customer_by_phone
+
+            customer = find_customer_by_phone(call.caller or "")
+            if customer:
+                raw_name = (customer.get("name") or "").strip()
+                if raw_name and not re.fullmatch(r"לקוח\s+\d+", raw_name):
+                    customer_name = raw_name
+                company = (customer.get("company") or "").strip()
+        except Exception:
+            logger.debug("caller CRM lookup failed", exc_info=True)
+        lexicon = crm_lexicon(call.caller or "")
+        if company and company not in lexicon:
+            lexicon = [company, *lexicon]
+        if customer_name and customer_name not in lexicon:
+            lexicon = [customer_name, *lexicon]
+        self._session.known_terms = lexicon
+        self._session.initial_prompt = build_initial_prompt(
+            language=language,
+            customer_name=customer_name,
+            known_terms=lexicon[:40],
+        )
+        # Audio overlap already links commits. Conditioning on the previous
+        # transcript makes Whisper repeat the opening line on every window.
+        self._session.condition_on_previous_text = False
+        self._session.use_bert_polish = (
+            str(self.config.get("use_bert_polish") or os.getenv("ASR_USE_BERT", "1"))
+            in {"1", "true", "yes"}
+        )
         self._executor_busy = False
+        self._commit_fail_until = 0.0
+        self._catalog = catalog_dir(call.call_id)
+        self._pcm_paths = {
+            "mixed": self._catalog / "mixed.pcm",
+            "caller": self._catalog / "caller.pcm",
+            "agent": self._catalog / "agent.pcm",
+        }
+        for path in self._pcm_paths.values():
+            path.write_bytes(b"")
+        save_manifest(
+            call.call_id,
+            {
+                "channel": call.channel,
+                "caller": call.caller,
+                "connected_line": call.connected_line,
+                "started_at": call.started_at,
+                "uniqueid": call.uniqueid,
+            },
+        )
+        self._seg_clock = 0.0
+        self._last_speaker = "mixed"
+        # Audio bytes wait here while Whisper runs, so the SSH reader never blocks.
+        self._pcm_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._capture_done = asyncio.Event()
 
     def start(self) -> None:
-        self._task = asyncio.create_task(self._run(), name=f"live-{self.call.call_id}")
+        self._tasks.append(
+            asyncio.create_task(
+                self._consume_transcript(), name=f"asr-{self.call.call_id}"
+            )
+        )
+        self._tasks.append(
+            asyncio.create_task(self._run_leg("mixed", self.call.remote_file), name=f"mix-{self.call.call_id}")
+        )
+        if self.call.remote_caller_file:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._run_leg("caller", self.call.remote_caller_file, transcribe=False),
+                    name=f"caller-{self.call.call_id}",
+                )
+            )
+        if self.call.remote_agent_file:
+            self._tasks.append(
+                asyncio.create_task(
+                    self._run_leg("agent", self.call.remote_agent_file, transcribe=False),
+                    name=f"agent-{self.call.call_id}",
+                )
+            )
 
     async def stop(self) -> None:
-        if self._proc and self._proc.returncode is None:
-            self._proc.terminate()
+        # Close the tails first and let the reader drain them. Cancelling the
+        # reader while it is inside Whisper used to drop the rest of the call.
+        for proc in self._procs:
+            if proc.returncode is None:
+                proc.terminate()
+        for proc in self._procs:
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=3)
+                await asyncio.wait_for(proc.wait(), timeout=3)
             except Exception:
-                self._proc.kill()
-        if self._task:
-            self._task.cancel()
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if self._tasks:
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        if self._expect_script and self._expect_script.exists():
-            self._expect_script.unlink(missing_ok=True)
+                await asyncio.wait_for(
+                    asyncio.gather(*self._tasks, return_exceptions=True),
+                    timeout=180,
+                )
+            except asyncio.TimeoutError:
+                for task in self._tasks:
+                    task.cancel()
+                await asyncio.gather(*self._tasks, return_exceptions=True)
+                while not self._pcm_queue.empty():
+                    self._session.append_pcm16(self._pcm_queue.get_nowait())
+        self._tasks.clear()
+        self._procs.clear()
 
-    async def _run(self) -> None:
+        # Final ASR + local catalog finalize.
+        update = await asyncio.to_thread(self._session.finalize)
+        if update is not None and (update.committed_delta or "").strip():
+            delta = update.committed_delta.strip()
+            await self.hub.update_transcript(
+                self.call.call_id,
+                text=update.text,
+                is_final=True,
+                processing_ms=update.processing_ms,
+                speaker=self._last_speaker,
+                segment={
+                    "speaker": self._last_speaker,
+                    "text": delta,
+                    "t0": max(0.0, self._seg_clock - update.audio_seconds),
+                    "t1": self._seg_clock,
+                    "final": True,
+                },
+            )
+        from server.voice_catalog import (
+            finalize_call_audio,
+            load_manifest,
+            save_manifest,
+            save_segments,
+        )
+
+        self.call.audio = finalize_call_audio(self.call.call_id)
+        save_segments(self.call.call_id, self.call.segments)
+        save_manifest(
+            self.call.call_id,
+            {
+                **load_manifest(self.call.call_id),
+                "channel": self.call.channel,
+                "caller": self.call.caller,
+                "connected_line": self.call.connected_line,
+                "started_at": self.call.started_at,
+                "uniqueid": self.call.uniqueid,
+                "text": self.call.final_text or self.call.partial_text,
+                "audio": self.call.audio,
+                "speakers": sorted(
+                    {
+                        str(seg.get("speaker") or "")
+                        for seg in self.call.segments
+                        if seg.get("speaker")
+                    }
+                ),
+            },
+        )
+
+    async def _run_leg(
+        self, leg: str, remote_file: str, *, transcribe: bool = True
+    ) -> None:
         try:
             cmd = _build_ssh_tail_command(
                 host=self.config["host"],
@@ -274,82 +459,134 @@ class LiveCallStreamer:
                 port=int(self.config["ssh_port"]),
                 password=self.config.get("ssh_password") or "",
                 key_path=self.config.get("ssh_key") or "",
-                remote_file=self.call.remote_file,
+                remote_file=remote_file,
             )
-            if cmd and Path(cmd[0]).name == "expect" and len(cmd) >= 3 and cmd[1] == "-f":
-                self._expect_script = Path(cmd[2])
-
             env = dict(os.environ)
             password = (self.config.get("ssh_password") or "").strip().strip("'").strip('"')
             if password and not (self.config.get("ssh_key") or ""):
                 env["SSHPASS"] = password
                 env.pop("SSH_ASKPASS", None)
                 env["SSH_ASKPASS_REQUIRE"] = "never"
-            self._proc = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 env=env,
             )
-            self.call.status = "live"
-            await self.hub.broadcast(
-                {"type": "call_live", "call": self.hub._public(self.call)}
-            )
-            assert self._proc.stdout is not None
+            self._procs.append(proc)
+            if transcribe:
+                self.call.status = "live"
+                await self.hub.broadcast(
+                    {"type": "call_live", "call": self.hub._public(self.call)}
+                )
+            assert proc.stdout is not None
             buf = bytearray()
-            chunk_bytes = int(TELEPHONY_RATE * 0.2) * 2  # 200ms of 8 kHz PCM16
+            chunk_bytes = int(TELEPHONY_RATE * 0.2) * 2
             while True:
-                data = await self._proc.stdout.read(chunk_bytes)
+                data = await proc.stdout.read(chunk_bytes)
                 if not data:
                     break
                 buf.extend(data)
-                # Keep even length for int16 frames.
                 usable = len(buf) - (len(buf) % 2)
                 if usable <= 0:
                     continue
                 pcm8 = bytes(buf[:usable])
                 del buf[:usable]
                 pcm16 = upsample_8k_to_16k(pcm8)
-                self._session.append_pcm16(pcm16)
-                await self._maybe_partial()
-
-            # Final pass when stream ends.
-            update = await asyncio.to_thread(self._session.finalize)
-            if update is not None and update.text.strip():
-                await self.hub.update_transcript(
-                    self.call.call_id,
-                    text=update.text,
-                    is_final=True,
-                    processing_ms=update.processing_ms,
-                )
+                with self._pcm_paths[leg].open("ab") as handle:
+                    handle.write(pcm16)
+                if not transcribe:
+                    # Energy-only tracking for diarization hints.
+                    samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32)
+                    if samples.size:
+                        rms = float(np.sqrt(np.mean(np.square(samples))))
+                        if rms > 400:
+                            self._last_speaker = (
+                                "caller" if leg == "caller" else "agent"
+                            )
+                    continue
+                # Never await Whisper here. A slow decode used to fill the SSH
+                # pipe and the hangup then killed the tail, cutting the recording.
+                self._pcm_queue.put_nowait(pcm16)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("live stream failed for %s", self.call.call_id)
-            await self.hub.end_call(self.call.call_id, error=str(exc))
+            if transcribe:
+                logger.exception("live stream failed for %s", self.call.call_id)
+                await self.hub.end_call(self.call.call_id, error=str(exc))
         finally:
-            if self._expect_script and self._expect_script.exists():
-                self._expect_script.unlink(missing_ok=True)
+            if transcribe:
+                self._capture_done.set()
 
-    async def _maybe_partial(self) -> None:
-        if self._executor_busy or not self._session.ready_for_partial():
+    async def _consume_transcript(self) -> None:
+        """Transcribe queued PCM without stalling the recording reader."""
+        while True:
+            if self._capture_done.is_set() and self._pcm_queue.empty():
+                break
+            try:
+                pcm16 = await asyncio.wait_for(self._pcm_queue.get(), timeout=0.25)
+            except asyncio.TimeoutError:
+                continue
+            self._session.append_pcm16(pcm16)
+            self._seg_clock += (len(pcm16) / 2) / SAMPLE_RATE
+            await self._maybe_commit()
+            await self._maybe_partial()
+
+    async def _maybe_commit(self) -> None:
+        if self._executor_busy or not self._session.needs_commit():
+            return
+        if time.monotonic() < self._commit_fail_until:
             return
         self._executor_busy = True
-
-        def _partial() -> Optional[TranscriptUpdate]:
-            try:
-                return self._session.transcribe(is_final=False)
-            finally:
-                pass
-
         try:
-            update = await asyncio.to_thread(_partial)
-            if update is not None and update.text.strip():
+            update = await asyncio.to_thread(self._session.commit_ready)
+            if update is not None and (update.committed_delta or "").strip():
+                speaker = self._last_speaker or "mixed"
+                delta = update.committed_delta.strip()
                 await self.hub.update_transcript(
                     self.call.call_id,
                     text=update.text,
                     is_final=False,
                     processing_ms=update.processing_ms,
+                    speaker=speaker,
+                    segment={
+                        "speaker": speaker,
+                        "text": delta,
+                        "t0": max(0.0, self._seg_clock - update.audio_seconds),
+                        "t1": self._seg_clock,
+                        "final": True,
+                    },
+                )
+        except Exception:
+            # Avoid tight retry loops when decode kwargs/runtime fail.
+            self._commit_fail_until = time.monotonic() + 2.0
+            logger.exception("live commit failed for %s", self.call.call_id)
+        finally:
+            self._executor_busy = False
+
+    async def _maybe_partial(self) -> None:
+        if self._executor_busy or not self._session.ready_for_partial():
+            return
+        self._executor_busy = True
+        try:
+            update = await asyncio.to_thread(self._session.transcribe, is_final=False)
+            if update is not None and update.text.strip():
+                speaker = self._last_speaker or "mixed"
+                # Show only the live hypothesis tail in the segment; full text on call.
+                hyp = (update.hypothesis or update.text).strip()
+                await self.hub.update_transcript(
+                    self.call.call_id,
+                    text=update.text,
+                    is_final=False,
+                    processing_ms=update.processing_ms,
+                    speaker=speaker,
+                    segment={
+                        "speaker": speaker,
+                        "text": hyp,
+                        "t0": max(0.0, self._seg_clock - update.audio_seconds),
+                        "t1": self._seg_clock,
+                        "final": False,
+                    },
                 )
         except Exception:
             logger.exception("live partial failed for %s", self.call.call_id)

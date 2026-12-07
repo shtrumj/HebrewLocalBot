@@ -8,3 +8,5 @@ pytest
 httpx
 edge-tts
 python-dotenv
+transformers>=4.40
+torch

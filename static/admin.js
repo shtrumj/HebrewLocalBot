@@ -11,8 +11,28 @@ const pbxMsg = document.getElementById("pbxMsg");
 const pbxStatus = document.getElementById("pbxStatus");
 const callsResults = document.getElementById("callsResults");
 const customersResults = document.getElementById("customersResults");
+const customersMsg = document.getElementById("customersMsg");
+const lexiconResults = document.getElementById("lexiconResults");
+const lexiconMsg = document.getElementById("lexiconMsg");
 const insightsResults = document.getElementById("insightsResults");
 const problemsResults = document.getElementById("problemsResults");
+
+const callDetailDialog = document.getElementById("callDetailDialog");
+const callDetailTitle = document.getElementById("callDetailTitle");
+const callDetailMeta = document.getElementById("callDetailMeta");
+const callDetailAudio = document.getElementById("callDetailAudio");
+const callDetailSpeakers = document.getElementById("callDetailSpeakers");
+const callDetailRaw = document.getElementById("callDetailRaw");
+const callDetailRetranscribeStatus = document.getElementById("callDetailRetranscribeStatus");
+const retranscribeBtn = document.getElementById("retranscribeBtn");
+let activeCallDetailId = "";
+
+const KIND_LABELS = {
+  brand: "מותג",
+  name: "שם",
+  phrase: "ביטוי",
+  term: "מונח",
+};
 
 function fieldInput(key, value, meta) {
   const conf = meta?.fields?.[key] || { type: "text", label: key };
@@ -161,12 +181,175 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+function speakerLabel(speaker) {
+  if (speaker === "caller") return "לקוח";
+  if (speaker === "agent") return "נציג";
+  return "משולב";
+}
+
+function renderCallDetail(call, callId) {
+  const id = call.call_id || call.id || callId;
+  activeCallDetailId = id;
+  const who =
+    call.caller || call.source_phone || call.customer_name || call.channel || id;
+  callDetailTitle.textContent = who;
+  callDetailMeta.textContent = [
+    call.started_at || "",
+    call.extension || call.connected_line
+      ? `שלוחה ${call.extension || call.connected_line}`
+      : "",
+    call.subject || "",
+    call.status || "",
+    (call.speakers || []).map(speakerLabel).join(" · "),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const audio = call.audio || {};
+  const kinds = [
+    ["mixed", "הקלטה מלאה (מקומית)"],
+    ["caller", "ערוץ לקוח"],
+    ["agent", "ערוץ נציג"],
+  ];
+  const hasAudio = Boolean(audio.mixed || audio.caller || audio.agent);
+  if (retranscribeBtn) {
+    retranscribeBtn.disabled = !hasAudio;
+    retranscribeBtn.title = hasAudio
+      ? "תמלול מחדש לפי ערוץ לקוח/נציג"
+      : "אין הקלטה מקומית לתמלול מחדש";
+  }
+  callDetailAudio.innerHTML =
+    kinds
+      .filter(([k]) => audio[k])
+      .map(
+        ([k, label]) => `
+        <label class="field">
+          ${label}
+          <audio controls preload="metadata" src="/api/calls/${encodeURIComponent(id)}/audio/${k}"></audio>
+        </label>`
+      )
+      .join("") ||
+    `<p class="live-empty">אין הקלטה מקומית לשיחה זו.</p>`;
+
+  const segments = Array.isArray(call.segments) ? call.segments : [];
+  if (segments.length) {
+    const turns = [];
+    for (const seg of segments) {
+      const speaker = seg.speaker || "mixed";
+      const text = (seg.text || "").trim();
+      if (!text) continue;
+      const last = turns[turns.length - 1];
+      const isFinal = !!seg.final;
+      if (last && last.speaker === speaker) {
+        if (!isFinal && !last.final) {
+          last.text = text;
+          last.t1 = seg.t1 ?? last.t1;
+        } else if (isFinal && last.final) {
+          last.text = `${last.text} ${text}`.trim();
+          last.t1 = seg.t1 ?? last.t1;
+        } else if (isFinal && !last.final) {
+          last.text = text;
+          last.final = true;
+          last.t1 = seg.t1 ?? last.t1;
+        } else {
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+        }
+      } else {
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+      }
+    }
+    callDetailSpeakers.innerHTML = turns
+      .map(
+        (t) => `
+        <article class="speaker-turn ${t.speaker}">
+          <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
+          <p dir="auto">${escapeHtml(t.text)}</p>
+        </article>`
+      )
+      .join("");
+  } else {
+    const text =
+      call.text || call.final_text || call.partial_text || call.transcript || "";
+    callDetailSpeakers.innerHTML = text
+      ? `<article class="speaker-turn mixed"><div class="who">משולב</div><p dir="auto">${escapeHtml(text)}</p></article>`
+      : `<p class="live-empty">אין תמליל עדיין.</p>`;
+  }
+  callDetailRaw.textContent =
+    call.text || call.final_text || call.partial_text || call.transcript || "";
+}
+
+async function openCallDetail(callId) {
+  if (!callDetailDialog || !callId) return;
+  activeCallDetailId = callId;
+  callDetailTitle.textContent = "טוען שיחה…";
+  callDetailMeta.textContent = "";
+  if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = "";
+  callDetailAudio.innerHTML = "";
+  callDetailSpeakers.innerHTML = `<p class="live-empty">טוען תמליל מלא…</p>`;
+  callDetailRaw.textContent = "";
+  callDetailDialog.showModal();
+  try {
+    let res = await fetch(`/api/calls/live/${encodeURIComponent(callId)}`);
+    if (!res.ok) {
+      res = await fetch(`/api/admin/calls/${encodeURIComponent(callId)}`);
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const call = await res.json();
+    renderCallDetail(call, callId);
+  } catch (err) {
+    callDetailSpeakers.innerHTML = `<p class="live-empty">לא ניתן לפתוח את השיחה.</p>`;
+  }
+}
+
+async function retranscribeActiveCall() {
+  if (!activeCallDetailId || !retranscribeBtn) return;
+  retranscribeBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "מתמלל מחדש מההקלטה המקומית…";
+  }
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const result = await res.json();
+    renderCallDetail(
+      {
+        call_id: result.call_id || activeCallDetailId,
+        text: result.text,
+        final_text: result.text,
+        transcript: result.text,
+        segments: result.segments || [],
+        audio: result.audio || {},
+        speakers: ["mixed"],
+        status: "ended",
+        ...(result.manifest || {}),
+      },
+      activeCallDetailId
+    );
+    if (callDetailRetranscribeStatus) {
+      const ms = result.processing_ms != null ? ` · ${Math.round(result.processing_ms)}ms` : "";
+      callDetailRetranscribeStatus.textContent = `תמלול מחדש הושלם${ms}`;
+    }
+  } catch (err) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "תמלול מחדש נכשל — נסה שוב.";
+    }
+    retranscribeBtn.disabled = false;
+  }
+}
+
 function renderCalls(items) {
   callsResults.innerHTML =
     items
-      .map(
-        (c) => `
-    <article class="card">
+      .map((c) => {
+        const id = c.call_id || c.id || "";
+        return `
+    <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
       <div class="card-meta">
         <span>${escapeHtml(c.started_at || "")}</span>
         <span>שלוחה ${escapeHtml(c.extension || "-")}</span>
@@ -176,8 +359,9 @@ function renderCalls(items) {
       </div>
       <h3>${escapeHtml(c.subject || "ללא נושא")}</h3>
       <p>${escapeHtml((c.transcript || "").slice(0, 280))}${(c.transcript || "").length > 280 ? "…" : ""}</p>
-    </article>`
-      )
+      <p class="open-hint">לחץ לפתיחת הקלטה + תמליל מלא</p>
+    </article>`;
+      })
       .join("") || `<p class="card">לא נמצאו שיחות.</p>`;
 }
 
@@ -186,7 +370,7 @@ function renderCustomers(items) {
     items
       .map(
         (c) => `
-    <article class="card">
+    <article class="card" data-customer-id="${escapeHtml(c.id)}">
       <div class="card-meta">
         <span class="badge ${Number(c.vibe_avg) < -0.2 ? "neg" : Number(c.vibe_avg) > 0.2 ? "pos" : "neu"}">
           vibe ${Number(c.vibe_avg || 0).toFixed(2)}
@@ -196,9 +380,48 @@ function renderCustomers(items) {
       </div>
       <h3>${escapeHtml(c.name || "ללא שם")}</h3>
       <p>${escapeHtml(c.company || "")}${c.notes ? " · " + escapeHtml(c.notes) : ""}</p>
+      <p class="persist-note">נשמר ב-SQLite · משפיע על הטיה לתמלול בשיחות הבאות</p>
+      <div class="customer-edit-grid">
+        <input data-field="name" value="${escapeHtml(c.name || "")}" placeholder="שם" />
+        <input data-field="company" value="${escapeHtml(c.company || "")}" placeholder="חברה / מותג" />
+        <input data-field="phone" value="" placeholder="הוסף טלפון" />
+        <input data-field="notes" value="${escapeHtml(c.notes || "")}" placeholder="הערות" />
+      </div>
+      <div class="card-actions">
+        <button type="button" data-action="save-customer">שמור לקוח</button>
+      </div>
     </article>`
       )
       .join("") || `<p class="card">אין לקוחות עדיין.</p>`;
+}
+
+function renderLexicon(items) {
+  lexiconResults.innerHTML =
+    items
+      .map(
+        (t) => `
+    <article class="card" data-term-id="${escapeHtml(t.id)}">
+      <div class="lexicon-row">
+        <div class="customer-edit-grid" style="flex:1;min-width:220px">
+          <input data-field="term" value="${escapeHtml(t.term || "")}" placeholder="ביטוי / מילה" />
+          <select data-field="kind">
+            ${["brand", "name", "phrase", "term"]
+              .map(
+                (k) =>
+                  `<option value="${k}" ${t.kind === k ? "selected" : ""}>${KIND_LABELS[k]}</option>`
+              )
+              .join("")}
+          </select>
+          <input data-field="notes" value="${escapeHtml(t.notes || "")}" placeholder="הערה" />
+        </div>
+        <div class="card-actions">
+          <button type="button" data-action="save-term" data-id="${escapeHtml(t.id)}">שמור</button>
+          <button type="button" data-action="delete-term" data-id="${escapeHtml(t.id)}">מחק</button>
+        </div>
+      </div>
+    </article>`
+      )
+      .join("") || `<p class="card">עדיין אין מונחים מותאמים. הוסף למשל «טרוט שלום».</p>`;
 }
 
 async function searchCalls(form) {
@@ -213,6 +436,12 @@ async function searchCustomers(form) {
   const res = await fetch(`/api/admin/customers?${params.toString()}`);
   const data = await res.json();
   renderCustomers(data.items || []);
+}
+
+async function loadLexicon() {
+  const res = await fetch("/api/admin/lexicon");
+  const data = await res.json();
+  renderLexicon(data.items || []);
 }
 
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -245,7 +474,137 @@ document.getElementById("customersSearch").addEventListener("submit", (e) => {
   searchCustomers(e.target);
 });
 
+callsResults?.addEventListener("click", (e) => {
+  const card = e.target.closest("[data-call-id]");
+  if (!card) return;
+  openCallDetail(card.dataset.callId);
+});
+callsResults?.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const card = e.target.closest("[data-call-id]");
+  if (!card) return;
+  e.preventDefault();
+  openCallDetail(card.dataset.callId);
+});
+retranscribeBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  retranscribeActiveCall();
+});
+
+document.getElementById("customerCreate")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = Object.fromEntries(fd.entries());
+  const res = await fetch("/api/admin/customers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    if (customersMsg) customersMsg.textContent = "לא ניתן להוסיף לקוח.";
+    return;
+  }
+  e.target.reset();
+  if (customersMsg) customersMsg.textContent = "לקוח נשמר ל-DB המקומי.";
+  await searchCustomers(document.getElementById("customersSearch"));
+});
+
+customersResults?.addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-action='save-customer']");
+  if (!btn) return;
+  const card = btn.closest("[data-customer-id]");
+  if (!card) return;
+  const id = card.dataset.customerId;
+  const payload = {};
+  card.querySelectorAll("[data-field]").forEach((input) => {
+    payload[input.dataset.field] = input.value;
+  });
+  if (!payload.phone) delete payload.phone;
+  const res = await fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (customersMsg) {
+    customersMsg.textContent = res.ok
+      ? "לקוח עודכן — ישפיע על תמלולים הבאים."
+      : "עדכון לקוח נכשל.";
+  }
+  if (res.ok) await searchCustomers(document.getElementById("customersSearch"));
+});
+
+document.getElementById("lexiconForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = Object.fromEntries(fd.entries());
+  const res = await fetch("/api/admin/lexicon", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    if (lexiconMsg) lexiconMsg.textContent = "לא ניתן להוסיף מונח.";
+    return;
+  }
+  e.target.reset();
+  if (lexiconMsg) lexiconMsg.textContent = "נוסף למילון ASR (DB מקומי).";
+  await loadLexicon();
+});
+
+lexiconResults?.addEventListener("click", async (e) => {
+  const saveBtn = e.target.closest("[data-action='save-term']");
+  if (saveBtn) {
+    const card = saveBtn.closest("[data-term-id]");
+    const id = saveBtn.dataset.id;
+    if (!card || !id) return;
+    const payload = {};
+    card.querySelectorAll("[data-field]").forEach((el) => {
+      payload[el.dataset.field] = el.value;
+    });
+    const res = await fetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (lexiconMsg) {
+      lexiconMsg.textContent = res.ok ? "הביטוי עודכן." : "עדכון נכשל.";
+    }
+    if (res.ok) await loadLexicon();
+    return;
+  }
+  const btn = e.target.closest("[data-action='delete-term']");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const res = await fetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (lexiconMsg) {
+    lexiconMsg.textContent = res.ok ? "המונח הוסר." : "מחיקה נכשלה.";
+  }
+  if (res.ok) await loadLexicon();
+});
+
 await loadSettings();
 await loadDashboard();
 await searchCalls(document.getElementById("callsSearch"));
 await searchCustomers(document.getElementById("customersSearch"));
+await loadLexicon();
+
+// Seed a couple brand defaults if lexicon empty.
+try {
+  const seedRes = await fetch("/api/admin/lexicon");
+  const seedData = await seedRes.json();
+  if ((seedData.count || 0) === 0) {
+    for (const term of ["טרוט שלום", "טרוט", "כל המועצה"]) {
+      await fetch("/api/admin/lexicon", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ term, kind: term.includes(" ") ? "phrase" : "brand" }),
+      });
+    }
+    await loadLexicon();
+  }
+} catch (_) {
+  /* ignore seed errors */
+}

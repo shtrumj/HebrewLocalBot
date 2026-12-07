@@ -27,15 +27,25 @@ from server.config import (
     load_dotenv,
 )
 from server.crm import (
+    create_customer,
     dashboard_stats,
     get_call,
     list_customers,
     list_insights,
     list_problems,
     search_calls,
+    update_customer,
+)
+from server.lexicon_store import (
+    add_term,
+    delete_term,
+    ensure_lexicon_table,
+    list_terms,
+    update_term,
 )
 from server.db import ensure_db
 from server.live_calls import live_hub
+from server.voice_catalog import audio_path, list_catalog_calls, load_manifest, load_segments
 from server.history import list_turns, save_turn, update_turn
 from server.performance import PerformanceMeter
 from server.settings_store import get_all_settings, seed_settings, settings_meta, update_settings
@@ -62,6 +72,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.on_event("startup")
 async def on_startup() -> None:
     ensure_db()
+    ensure_lexicon_table()
     seed_settings()
     await call_summary_service.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
@@ -89,6 +100,14 @@ async def on_shutdown() -> None:
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/favicon.ico")
+async def favicon() -> FileResponse:
+    path = STATIC_DIR / "favicon.ico"
+    if not path.exists():
+        path = STATIC_DIR / "favicon-32.png"
+    return FileResponse(path, media_type="image/x-icon")
 
 
 @app.get("/admin")
@@ -146,7 +165,38 @@ async def admin_calls(
 async def admin_call_detail(call_id: str) -> dict:
     row = get_call(call_id)
     if row is None:
-        raise HTTPException(status_code=404, detail="call not found")
+        segs = load_segments(call_id)
+        man = load_manifest(call_id)
+        if not segs and not man:
+            raise HTTPException(status_code=404, detail="call not found")
+        text = man.get("text") or " ".join(
+            s.get("text", "") for s in segs if s.get("final", True)
+        )
+        return {
+            "call_id": call_id,
+            "id": call_id,
+            "segments": segs,
+            "audio": man.get("audio") or {},
+            "transcript": text,
+            "text": text,
+            "final_text": text,
+            "speakers": man.get("speakers")
+            or sorted(
+                {str(s.get("speaker") or "") for s in segs if s.get("speaker")}
+            ),
+            "source_phone": man.get("caller") or "",
+            "extension": man.get("connected_line") or "",
+            "started_at": man.get("started_at") or "",
+            "status": "ended",
+        }
+    # Prefer local catalog audio paths when CRM row is missing them.
+    if not (row.get("audio") or {}):
+        man = load_manifest(call_id)
+        if man.get("audio"):
+            row["audio"] = man["audio"]
+    if not row.get("text"):
+        row["text"] = row.get("transcript") or ""
+        row["final_text"] = row["text"]
     return row
 
 
@@ -154,6 +204,98 @@ async def admin_call_detail(call_id: str) -> dict:
 async def admin_customers(q: str = "", limit: int = 100) -> dict:
     rows = list_customers(q=q, limit=limit)
     return {"count": len(rows), "items": rows}
+
+
+class CustomerUpsertRequest(BaseModel):
+    name: str = ""
+    company: str = ""
+    phone: str = ""
+    notes: str = ""
+
+
+class CustomerUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    company: Optional[str] = None
+    phone: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@app.post("/api/admin/customers")
+async def admin_customers_create(body: CustomerUpsertRequest) -> dict:
+    if not (body.name or "").strip() and not (body.phone or "").strip():
+        raise HTTPException(status_code=400, detail="name or phone required")
+    return create_customer(
+        name=body.name or "",
+        company=body.company or "",
+        phone=body.phone or "",
+        notes=body.notes or "",
+    )
+
+
+@app.patch("/api/admin/customers/{customer_id}")
+async def admin_customers_update(customer_id: str, body: CustomerUpdateRequest) -> dict:
+    row = update_customer(
+        customer_id,
+        name=body.name,
+        company=body.company,
+        phone=body.phone,
+        notes=body.notes,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="customer not found")
+    return row
+
+
+class LexiconTermRequest(BaseModel):
+    term: str
+    kind: str = "term"
+    notes: str = ""
+
+
+class LexiconTermUpdateRequest(BaseModel):
+    term: Optional[str] = None
+    kind: Optional[str] = None
+    notes: Optional[str] = None
+    active: Optional[bool] = None
+
+
+@app.get("/api/admin/lexicon")
+async def admin_lexicon(q: str = "", all: bool = False) -> dict:
+    rows = list_terms(q=q, active_only=not all, limit=500)
+    return {"count": len(rows), "items": rows}
+
+
+@app.post("/api/admin/lexicon")
+async def admin_lexicon_add(body: LexiconTermRequest) -> dict:
+    try:
+        return add_term(body.term, kind=body.kind, notes=body.notes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/admin/lexicon/{term_id}")
+async def admin_lexicon_update(term_id: str, body: LexiconTermUpdateRequest) -> dict:
+    try:
+        row = update_term(
+            term_id,
+            term=body.term,
+            kind=body.kind,
+            notes=body.notes,
+            active=body.active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if row is None:
+        raise HTTPException(status_code=404, detail="term not found")
+    return row
+
+
+@app.delete("/api/admin/lexicon/{term_id}")
+async def admin_lexicon_delete(term_id: str) -> dict:
+    ok = delete_term(term_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="term not found")
+    return {"ok": True, "id": term_id}
 
 
 @app.get("/api/admin/problems")
@@ -202,6 +344,82 @@ async def call_summaries(limit: int = 50) -> dict:
 async def live_calls() -> dict:
     calls = live_hub.list_calls()
     return {"count": len(calls), "items": calls}
+
+
+@app.get("/api/calls/live/{call_id}")
+async def live_call_detail(call_id: str) -> dict:
+    live = live_hub.get_call(call_id)
+    if live is not None:
+        return live
+    stored = get_call(call_id)
+    if stored is None:
+        # Fallback to voice catalog only.
+        segs = load_segments(call_id)
+        man = load_manifest(call_id)
+        if not segs and not man:
+            raise HTTPException(status_code=404, detail="call not found")
+        text = man.get("text") or " ".join(
+            s.get("text", "") for s in segs if s.get("final", True)
+        )
+        return {
+            "call_id": call_id,
+            "segments": segs,
+            "audio": man.get("audio") or {},
+            "manifest": man,
+            "text": text,
+            "final_text": text,
+            "speakers": man.get("speakers")
+            or sorted(
+                {
+                    str(s.get("speaker") or "")
+                    for s in segs
+                    if s.get("speaker")
+                }
+            ),
+            "caller": man.get("caller") or "",
+            "connected_line": man.get("connected_line") or "",
+            "started_at": man.get("started_at") or "",
+            "status": "ended",
+        }
+    if not (stored.get("audio") or {}):
+        man = load_manifest(call_id)
+        if man.get("audio"):
+            stored["audio"] = man["audio"]
+    if not stored.get("text"):
+        stored["text"] = stored.get("transcript") or ""
+        stored["final_text"] = stored["text"]
+    return stored
+
+
+@app.get("/api/calls/{call_id}/audio/{kind}")
+async def call_audio(call_id: str, kind: str) -> FileResponse:
+    if kind not in {"mixed", "caller", "agent"}:
+        raise HTTPException(status_code=400, detail="kind must be mixed|caller|agent")
+    path = audio_path(call_id, kind)
+    if path is None:
+        raise HTTPException(status_code=404, detail="audio not found")
+    return FileResponse(path, media_type="audio/wav", filename=f"{call_id}-{kind}.wav")
+
+
+@app.post("/api/calls/{call_id}/retranscribe")
+async def call_retranscribe(call_id: str) -> dict:
+    """Re-run local Whisper+BERT/lexicon enhance on catalog audio."""
+    from server.call_summary import retranscribe_call
+
+    try:
+        result = await asyncio.to_thread(retranscribe_call, call_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("retranscribe failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return result
+
+
+@app.get("/api/voice-catalog")
+async def voice_catalog(limit: int = 100) -> dict:
+    rows = list_catalog_calls(limit=max(1, min(limit, 500)))
+    return {"count": len(rows), "items": rows}
 
 
 @app.websocket("/ws/live-calls")

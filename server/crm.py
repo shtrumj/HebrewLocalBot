@@ -115,12 +115,27 @@ def extract_subject(transcript: str, language: str = "he") -> str:
 def extract_customer_name(transcript: str) -> str:
     patterns = [
         r"(?:שמי|שמי הוא|אני)\s+([א-ת]{2,}(?:\s+[א-ת]{2,}){0,2})",
+        r"(?:קוראים לי|זה)\s+([א-ת]{2,}(?:\s+[א-ת]{2,}){0,2})",
+        # Voicemail-style: "...יונתן שטרום, חברת ..."
+        r"([א-ת]{2,}\s+[א-ת]{2,})\s*,\s*חבר[ת]?",
         r"(?:my name is|this is)\s+([A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){0,2})",
     ]
     for pattern in patterns:
         match = re.search(pattern, transcript or "", flags=re.IGNORECASE)
         if match:
             return match.group(1).strip()
+    return ""
+
+
+def extract_company(transcript: str) -> str:
+    patterns = [
+        r"חבר[ת]?\s+([א-תA-Za-z0-9]{2,}(?:\s+[א-תA-Za-z0-9]{2,}){0,2})",
+        r"(?:company|from)\s+([A-Za-z0-9]{2,}(?:\s+[A-Za-z0-9]{2,}){0,2})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, transcript or "", flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip(" .,")
     return ""
 
 
@@ -165,15 +180,23 @@ def upsert_customer_from_call(
     if not phone:
         return None
     name = extract_customer_name(transcript)
+    company = extract_company(transcript)
     existing = find_customer_by_phone(phone, path=path)
     now = _now()
     with connect(path) as conn:
         if existing:
             customer_id = existing["id"]
-            if name and not existing.get("name"):
+            cur_name = (existing.get("name") or "").strip()
+            generic = bool(re.fullmatch(r"לקוח\s+\d+", cur_name))
+            if name and (not cur_name or generic):
                 conn.execute(
                     "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
                     (name, now, customer_id),
+                )
+            if company and not (existing.get("company") or "").strip():
+                conn.execute(
+                    "UPDATE customers SET company = ?, updated_at = ? WHERE id = ?",
+                    (company, now, customer_id),
                 )
             conn.execute(
                 "UPDATE customers SET call_count = call_count + 1, updated_at = ? WHERE id = ?",
@@ -184,9 +207,15 @@ def upsert_customer_from_call(
             conn.execute(
                 """
                 INSERT INTO customers(id, name, company, notes, vibe_avg, vibe_count, call_count, created_at, updated_at)
-                VALUES (?, ?, '', '', 0, 0, 1, ?, ?)
+                VALUES (?, ?, ?, '', 0, 0, 1, ?, ?)
                 """,
-                (customer_id, name or f"לקוח {phone[-4:]}", now, now),
+                (
+                    customer_id,
+                    name or f"לקוח {phone[-4:]}",
+                    company or "",
+                    now,
+                    now,
+                ),
             )
             conn.execute(
                 """
@@ -199,6 +228,98 @@ def upsert_customer_from_call(
             "SELECT * FROM customers WHERE id = ?", (customer_id,)
         ).fetchone()
     return row_to_dict(row)
+
+
+def update_customer(
+    customer_id: str,
+    *,
+    name: str | None = None,
+    company: str | None = None,
+    notes: str | None = None,
+    phone: str | None = None,
+    path: Path | None = None,
+) -> Optional[dict]:
+    """Manually edit customer fields used for ASR lexicon bias."""
+    now = _now()
+    with connect(path) as conn:
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        if name is not None:
+            conn.execute(
+                "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
+                (name.strip(), now, customer_id),
+            )
+        if company is not None:
+            conn.execute(
+                "UPDATE customers SET company = ?, updated_at = ? WHERE id = ?",
+                (company.strip(), now, customer_id),
+            )
+        if notes is not None:
+            conn.execute(
+                "UPDATE customers SET notes = ?, updated_at = ? WHERE id = ?",
+                (notes.strip(), now, customer_id),
+            )
+        if phone is not None:
+            norm = normalize_phone(phone)
+            if norm:
+                existing = conn.execute(
+                    "SELECT id FROM contacts WHERE phone = ?", (norm,)
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO contacts(id, customer_id, phone, label, is_primary, created_at)
+                        VALUES (?, ?, ?, 'ראשי', 1, ?)
+                        """,
+                        (str(uuid.uuid4()), customer_id, norm, now),
+                    )
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def create_customer(
+    *,
+    name: str,
+    company: str = "",
+    phone: str = "",
+    notes: str = "",
+    path: Path | None = None,
+) -> dict:
+    now = _now()
+    customer_id = str(uuid.uuid4())
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO customers(id, name, company, notes, vibe_avg, vibe_count, call_count, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?)
+            """,
+            (
+                customer_id,
+                (name or "").strip() or "לקוח",
+                (company or "").strip(),
+                (notes or "").strip(),
+                now,
+                now,
+            ),
+        )
+        norm = normalize_phone(phone)
+        if norm:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO contacts(id, customer_id, phone, label, is_primary, created_at)
+                VALUES (?, ?, ?, 'ראשי', 1, ?)
+                """,
+                (str(uuid.uuid4()), customer_id, norm, now),
+            )
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+    return row_to_dict(row) or {}
 
 
 def update_customer_vibe(customer_id: str, vibe_score: float, path: Path | None = None) -> None:
@@ -280,6 +401,9 @@ def save_analyzed_call(
     transcript: str = "",
     summary: str = "",
     language: str = "he",
+    speakers: Optional[list] = None,
+    audio: Optional[dict] = None,
+    segments: Optional[list] = None,
     path: Path | None = None,
 ) -> dict:
     """Persist call + learn customer/contact/subject/vibe/problems."""
@@ -302,14 +426,24 @@ def save_analyzed_call(
     if problems:
         tags.append("has_problem")
 
+    speakers_list = list(speakers or [])
+    audio_map = dict(audio or {})
+    if segments:
+        try:
+            from server.voice_catalog import save_segments
+
+            save_segments(cid, list(segments))
+        except Exception:
+            logger.debug("segment catalog save failed", exc_info=True)
+
     with connect(path) as conn:
         conn.execute(
             """
             INSERT INTO calls(
               id, started_at, ended_at, extension, source_phone, channel, uniqueid,
               customer_id, subject, transcript, summary, vibe_score, vibe_label,
-              language, tags, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              language, tags, created_at, speakers_json, audio_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               ended_at=excluded.ended_at,
               subject=excluded.subject,
@@ -317,7 +451,9 @@ def save_analyzed_call(
               summary=excluded.summary,
               vibe_score=excluded.vibe_score,
               vibe_label=excluded.vibe_label,
-              tags=excluded.tags
+              tags=excluded.tags,
+              speakers_json=excluded.speakers_json,
+              audio_json=excluded.audio_json
             """,
             (
                 cid,
@@ -336,6 +472,8 @@ def save_analyzed_call(
                 language,
                 json.dumps(tags, ensure_ascii=False),
                 _now(),
+                json.dumps(speakers_list, ensure_ascii=False),
+                json.dumps(audio_map, ensure_ascii=False),
             ),
         )
     record_problems(
@@ -394,11 +532,29 @@ def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
             (call_id,),
         ).fetchone()
     data = row_to_dict(row)
-    if data and isinstance(data.get("tags"), str):
-        try:
-            data["tags"] = json.loads(data["tags"])
-        except json.JSONDecodeError:
-            data["tags"] = []
+    if not data:
+        return None
+
+    def _parse(raw: Any, default: Any) -> Any:
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw) if raw else default
+            except json.JSONDecodeError:
+                return default
+        return raw if raw is not None else default
+
+    data["tags"] = _parse(data.get("tags"), [])
+    data["speakers"] = _parse(data.get("speakers_json"), [])
+    data["audio"] = _parse(data.get("audio_json"), {})
+    data.pop("speakers_json", None)
+    data.pop("audio_json", None)
+    data["call_id"] = data.get("id")
+    try:
+        from server.voice_catalog import load_segments
+
+        data["segments"] = load_segments(data["id"])
+    except Exception:
+        data["segments"] = []
     return data
 
 

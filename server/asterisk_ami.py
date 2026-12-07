@@ -553,14 +553,24 @@ class CallSummaryService:
             ch if ch.isalnum() or ch in "._-" else "-" for ch in uniqueid
         )
         filename = f"live-{safe_id}.sln"
-        remote_file = f"{self.config['recordings_remote_dir'].rstrip('/')}/{filename}"
+        caller_name = f"live-{safe_id}-caller.sln"
+        agent_name = f"live-{safe_id}-agent.sln"
+        remote_dir = self.config["recordings_remote_dir"].rstrip("/")
+        remote_file = f"{remote_dir}/{filename}"
+        remote_caller = f"{remote_dir}/{caller_name}"
+        remote_agent = f"{remote_dir}/{agent_name}"
 
         try:
+            # r()/t() = receive/transmit relative to this channel.
+            # On this PBX, receive carries the local (agent) side and transmit the
+            # remote (caller) side when MixMonitor is attached to the agent channel —
+            # opposite of the naive Asterisk wiki mapping — so label files accordingly.
             response = await self.ami.send_action(
                 {
                     "Action": "MixMonitor",
                     "Channel": channel,
                     "File": filename,
+                    "options": f"r({agent_name})t({caller_name})",
                 }
             )
         except Exception:
@@ -587,6 +597,8 @@ class CallSummaryService:
             or event.get("Exten")
             or "",
             remote_file=remote_file,
+            remote_caller_file=remote_caller,
+            remote_agent_file=remote_agent,
             status="starting",
         )
         streamer = LiveCallStreamer(
@@ -630,28 +642,31 @@ class CallSummaryService:
         if ended:
             await self._persist_local_call_record(ended)
             # Temporary MixMonitor audio is only for live ASR — remove from PBX.
-            if self.config.get("ssh_enabled") and ended.remote_file:
-                try:
-                    deleted = await asyncio.to_thread(
-                        delete_remote_file,
-                        ended.remote_file,
-                        host=self.config["host"],
-                        user=self.config["ssh_user"],
-                        port=int(self.config["ssh_port"]),
-                        key_path=self.config.get("ssh_key") or "",
-                        password=self.config.get("ssh_password") or "",
-                    )
-                    if deleted:
-                        logger.info("removed temp PBX recording %s", ended.remote_file)
-                    else:
-                        logger.warning(
-                            "could not remove temp PBX recording %s",
-                            ended.remote_file,
+            # Permanent catalog stays under data/voice_catalog/ on this machine.
+            if self.config.get("ssh_enabled"):
+                for remote in (
+                    ended.remote_file,
+                    ended.remote_caller_file,
+                    ended.remote_agent_file,
+                ):
+                    if not remote:
+                        continue
+                    try:
+                        deleted = await asyncio.to_thread(
+                            delete_remote_file,
+                            remote,
+                            host=self.config["host"],
+                            user=self.config["ssh_user"],
+                            port=int(self.config["ssh_port"]),
+                            key_path=self.config.get("ssh_key") or "",
+                            password=self.config.get("ssh_password") or "",
                         )
-                except Exception:
-                    logger.exception(
-                        "failed deleting temp PBX recording %s", ended.remote_file
-                    )
+                        if deleted:
+                            logger.info("removed temp PBX recording %s", remote)
+                    except Exception:
+                        logger.exception(
+                            "failed deleting temp PBX recording %s", remote
+                        )
 
     async def _persist_local_call_record(self, ended: Any) -> None:
         """Save time/extension/source/text locally — never as the PBX system of record."""
@@ -673,9 +688,19 @@ class CallSummaryService:
                 uniqueid=ended.uniqueid,
                 language=self.config.get("summary_language", "he"),
                 extra={
+                    "id": ended.call_id,
                     "connected_line": ended.connected_line,
                     "status": ended.status,
                     "error": ended.error,
+                    "segments": ended.segments,
+                    "audio": ended.audio,
+                    "speakers": sorted(
+                        {
+                            str(seg.get("speaker") or "")
+                            for seg in ended.segments
+                            if seg.get("speaker")
+                        }
+                    ),
                 },
             )
             logger.info(

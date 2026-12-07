@@ -79,6 +79,9 @@ def save_call_record(
             transcript=saved.get("text") or saved.get("transcript") or "",
             summary=saved.get("summary") or "",
             language=saved.get("language") or DEFAULT_LANGUAGE,
+            speakers=saved.get("speakers") or [],
+            audio=saved.get("audio") or {},
+            segments=saved.get("segments") or [],
         )
     except Exception:
         logger.exception("failed writing call into CRM database")
@@ -151,20 +154,55 @@ def transcribe_file(
     *,
     language: str = DEFAULT_LANGUAGE,
     model: str | None = None,
+    initial_prompt: str | None = None,
+    lexicon: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run local mlx-whisper on a finished call recording."""
     import mlx_whisper
 
+    from server.asr_enhance import (
+        build_initial_prompt,
+        enhance_transcript,
+        filter_whisper_segments,
+    )
+
     creds = load_credentials()
     model_id = model or creds.get("model", MODEL)
+    lang = language or DEFAULT_LANGUAGE
+    prompt = initial_prompt or build_initial_prompt(language=lang, known_terms=lexicon)
     start = time.perf_counter()
-    result = mlx_whisper.transcribe(
-        str(audio_path),
-        path_or_hf_repo=model_id,
-        language=language if language and language != "auto" else None,
-        verbose=False,
-    )
-    text = (result.get("text") or "").strip()
+    kwargs: dict[str, Any] = {
+        "path_or_hf_repo": model_id,
+        "language": lang if lang != "auto" else None,
+        "verbose": False,
+        "temperature": (0.0, 0.2, 0.4),
+        "no_speech_threshold": 0.65,
+        "compression_ratio_threshold": 2.4,
+        "logprob_threshold": -0.85,
+        # Avoid chaining early noise hallucinations into the rest of the call.
+        "condition_on_previous_text": False,
+    }
+    if prompt:
+        kwargs["initial_prompt"] = prompt[:224]
+    result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+    raw_segments = list(result.get("segments") or [])
+    filtered = filter_whisper_segments(raw_segments)
+    text = " ".join(
+        (seg.get("text") or "").strip() for seg in filtered if (seg.get("text") or "").strip()
+    ).strip()
+    if not text:
+        text = (result.get("text") or "").strip()
+    try:
+        use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        text = enhance_transcript(
+            text, language=lang, use_bert=use_bert, lexicon=lexicon
+        )
+    except Exception:
+        logger.debug("offline transcript enhance failed", exc_info=True)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     duration = float(result.get("duration") or 0.0)
     sample = summary_meter.record(
@@ -172,12 +210,231 @@ def transcribe_file(
         processing_ms=elapsed_ms,
         text_chars=len(text),
     )
+    segments_out: list[dict[str, Any]] = []
+    for seg in filtered:
+        seg_text = (seg.get("text") or "").strip()
+        if not seg_text:
+            continue
+        try:
+            seg_text = enhance_transcript(
+                seg_text, language=lang, use_bert=False, lexicon=lexicon
+            )
+        except Exception:
+            pass
+        segments_out.append(
+            {
+                "text": seg_text,
+                "t0": float(seg.get("start") or 0.0),
+                "t1": float(seg.get("end") or 0.0),
+                "no_speech_prob": float(seg.get("no_speech_prob") or 0.0),
+                "avg_logprob": float(seg.get("avg_logprob") or 0.0),
+            }
+        )
+    if use_bert and segments_out:
+        from server.asr_enhance import polish_segments_with_context
+
+        segments_out = polish_segments_with_context(segments_out, language=lang)
+        joined = " ".join(
+            (seg.get("text") or "").strip()
+            for seg in segments_out
+            if (seg.get("text") or "").strip()
+        ).strip()
+        if joined:
+            text = joined
     return {
         "text": text,
-        "language": language,
+        "language": lang,
         "model": model_id,
         "processing_ms": sample.processing_ms,
         "audio_seconds": duration,
+        "initial_prompt": prompt[:224] if prompt else "",
+        "segments": segments_out,
+    }
+
+
+def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
+    """
+    Re-run Whisper+enhance on local catalog audio.
+
+    Prefers separate caller/agent legs (real speaker separation). Falls back to mixed.
+    """
+    from server.asr_enhance import (
+        crm_lexicon,
+        domain_lexicon,
+        maybe_swap_leg_labels,
+    )
+    from server.voice_catalog import (
+        audio_path,
+        load_manifest,
+        repair_truncated_mix,
+        save_manifest,
+        save_segments,
+    )
+
+    repair_truncated_mix(call_id)
+    man = load_manifest(call_id)
+    phone = (man.get("caller") or man.get("source_phone") or "").strip()
+    lexicon = list(
+        dict.fromkeys(
+            [
+                *domain_lexicon(),
+                *crm_lexicon(phone),
+                "אטפל",
+                "אליזבת",
+                "Enginirike",
+                "אינג'ינירייק",
+            ]
+        )
+    )
+
+    legs: list[tuple[str, Path]] = []
+    for kind in ("agent", "caller"):
+        path = audio_path(call_id, kind)
+        if path is not None and path.exists() and path.stat().st_size > 1000:
+            legs.append((kind, path))
+    if not legs:
+        mixed = audio_path(call_id, "mixed")
+        if mixed is None or not mixed.exists():
+            raise FileNotFoundError(f"no local audio for call {call_id}")
+        legs = [("mixed", mixed)]
+
+    leg_results: dict[str, dict[str, Any]] = {}
+    total_ms = 0.0
+    total_audio = 0.0
+    model_id = ""
+    prompt = ""
+    for speaker, wav in legs:
+        result = transcribe_file(wav, language=language, lexicon=lexicon)
+        leg_results[speaker] = result
+        dur = float(result.get("audio_seconds") or 0.0)
+        if dur <= 0:
+            try:
+                import wave
+
+                with wave.open(str(wav), "rb") as handle:
+                    frames = handle.getnframes()
+                    rate = handle.getframerate() or 1
+                    dur = float(frames) / float(rate)
+            except Exception:
+                dur = 0.0
+            result["audio_seconds"] = dur
+        total_ms += float(result.get("processing_ms") or 0.0)
+        total_audio = max(total_audio, dur)
+        model_id = str(result.get("model") or model_id)
+        prompt = str(result.get("initial_prompt") or prompt)
+
+    # Older catalog files may still have MixMonitor receive/transmit swapped.
+    speaker_map = {"agent": "agent", "caller": "caller", "mixed": "mixed"}
+    if (
+        "agent" in leg_results
+        and "caller" in leg_results
+        and maybe_swap_leg_labels(
+            (leg_results["agent"].get("text") or ""),
+            (leg_results["caller"].get("text") or ""),
+        )
+    ):
+        speaker_map = {"agent": "caller", "caller": "agent", "mixed": "mixed"}
+        logger.info("retranscribe swapped agent/caller labels for %s", call_id)
+
+    segments: list[dict[str, Any]] = []
+    for file_kind, result in leg_results.items():
+        speaker = speaker_map.get(file_kind, file_kind)
+        text = (result.get("text") or "").strip()
+        if not text:
+            continue
+        whisper_segs = result.get("segments") or []
+        if whisper_segs:
+            for seg in whisper_segs:
+                seg_text = (seg.get("text") or "").strip()
+                if not seg_text:
+                    continue
+                segments.append(
+                    {
+                        "speaker": speaker,
+                        "text": seg_text,
+                        "t0": float(seg.get("t0") or 0.0),
+                        "t1": float(seg.get("t1") or 0.0),
+                        "final": True,
+                        "source": "retranscribe",
+                    }
+                )
+        else:
+            dur = float(result.get("audio_seconds") or 0.0)
+            segments.append(
+                {
+                    "speaker": speaker,
+                    "text": text,
+                    "t0": 0.0,
+                    "t1": dur,
+                    "final": True,
+                    "source": "retranscribe",
+                }
+            )
+    # Chronological merge across parallel legs.
+    # Use the timed segments, not each leg's single blob: the blob can repeat
+    # a prompt phrase that the segment list already resolved.
+    segments.sort(key=lambda s: (float(s.get("t0") or 0.0), s.get("speaker") or ""))
+    labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
+    text = "\n".join(
+        f"{labels.get(seg.get('speaker') or '', seg.get('speaker') or '')}: {seg.get('text') or ''}".strip()
+        for seg in segments
+        if (seg.get("text") or "").strip()
+    ).strip()
+    if not text:
+        raise RuntimeError("retranscribe produced empty transcript")
+
+    save_segments(call_id, segments)
+    speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
+    man = {
+        **man,
+        "text": text,
+        "speakers": speakers,
+        "retranscribed_at": datetime.now(timezone.utc).isoformat(),
+        "asr": {
+            "model": model_id,
+            "processing_ms": total_ms,
+            "audio_seconds": total_audio,
+            "initial_prompt": prompt,
+            "mode": "dual-leg" if len(legs) > 1 else legs[0][0],
+            "legs_swapped": speaker_map.get("agent") == "caller",
+        },
+    }
+    save_manifest(call_id, man)
+
+    try:
+        from server.crm import save_analyzed_call
+
+        save_analyzed_call(
+            call_id=call_id,
+            started_at=man.get("started_at")
+            or datetime.now(timezone.utc).isoformat(),
+            ended_at=man.get("retranscribed_at")
+            or datetime.now(timezone.utc).isoformat(),
+            extension=man.get("connected_line") or "",
+            source_phone=phone,
+            channel=man.get("channel") or "",
+            uniqueid=man.get("uniqueid") or call_id,
+            transcript=text,
+            summary="",
+            language=language,
+            speakers=speakers,
+            audio=man.get("audio") or {},
+            segments=segments,
+        )
+    except Exception:
+        logger.debug("CRM update after retranscribe failed", exc_info=True)
+
+    return {
+        "call_id": call_id,
+        "text": text,
+        "segments": segments,
+        "audio": man.get("audio") or {},
+        "manifest": man,
+        "speakers": speakers,
+        "processing_ms": total_ms,
+        "audio_seconds": total_audio,
+        "model": model_id,
+        "initial_prompt": prompt,
     }
 
 

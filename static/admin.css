@@ -201,6 +201,139 @@ body {
   padding: 0.85rem 0.95rem;
   background: rgba(0, 0, 0, 0.18);
 }
+.card.call-card {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.card.call-card:hover,
+.card.call-card:focus-visible {
+  border-color: rgba(61, 214, 198, 0.45);
+  background: rgba(61, 214, 198, 0.06);
+  outline: none;
+}
+.card.call-card .open-hint {
+  margin-top: 0.45rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.ghost-btn {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  border-radius: 10px;
+  padding: 0.4rem 0.7rem;
+  cursor: pointer;
+  font: inherit;
+}
+.ghost-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ghost-btn[disabled] {
+  opacity: 0.55;
+  cursor: wait;
+}
+.panel-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+}
+.call-dialog {
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 0;
+  width: min(760px, calc(100vw - 1.5rem));
+  background: #102420;
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+.call-dialog::backdrop {
+  background: rgba(4, 12, 10, 0.72);
+  backdrop-filter: blur(4px);
+}
+.call-dialog-inner {
+  margin: 0;
+  padding: 1rem 1.15rem 1.25rem;
+  display: grid;
+  gap: 0.9rem;
+}
+.call-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: start;
+}
+.call-dialog-head h2 {
+  margin: 0.15rem 0;
+  font-size: 1.2rem;
+}
+.call-dialog-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.call-dialog-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.call-dialog-audio {
+  display: grid;
+  gap: 0.55rem;
+}
+.call-dialog-audio audio {
+  width: 100%;
+}
+.call-dialog-audio .field {
+  display: grid;
+  gap: 0.35rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.call-speakers {
+  display: grid;
+  gap: 0.65rem;
+  max-height: 48vh;
+  overflow: auto;
+}
+.speaker-turn {
+  border: 1px solid rgba(61, 214, 198, 0.14);
+  border-radius: 12px;
+  padding: 0.7rem 0.8rem;
+  background: rgba(0, 0, 0, 0.18);
+}
+.speaker-turn.caller {
+  border-color: rgba(240, 164, 93, 0.35);
+}
+.speaker-turn.agent {
+  border-color: rgba(61, 214, 198, 0.35);
+}
+.speaker-turn .who {
+  color: var(--muted);
+  font-size: 0.78rem;
+  margin-bottom: 0.25rem;
+}
+.speaker-turn p {
+  margin: 0;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.call-raw summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.call-raw pre {
+  white-space: pre-wrap;
+  margin: 0.5rem 0 0;
+  color: var(--ink);
+  font-family: var(--font-body);
+  line-height: 1.55;
+}
+.live-empty {
+  margin: 0;
+  color: var(--muted);
+}
 .card-meta {
   display: flex;
   flex-wrap: wrap;
@@ -231,6 +364,62 @@ body {
 }
 .ideas-card h3 { margin: 0 0 0.5rem; }
 .ideas-card ul { margin: 0; padding-inline-start: 1.1rem; color: var(--muted); line-height: 1.7; }
+
+.lexicon-form {
+  margin-bottom: 0.85rem;
+}
+.lexicon-row {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.lexicon-row .kind-pill {
+  border: 1px solid var(--line);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.78rem;
+}
+.card-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.card-actions button,
+.inline-edit {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  border-radius: 10px;
+  padding: 0.35rem 0.6rem;
+  cursor: pointer;
+  font: inherit;
+}
+.card-actions button:hover,
+.inline-edit:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.customer-edit-grid {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.55rem;
+}
+.customer-edit-grid input {
+  border: 1px solid var(--line);
+  background: rgba(0,0,0,0.2);
+  color: var(--ink);
+  border-radius: 10px;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+}
+.persist-note {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0.4rem 0 0;
+}
 
 @media (max-width: 900px) {
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }

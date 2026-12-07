@@ -1105,6 +1105,175 @@ function setLiveCallsStatus(text, mode = "") {
   liveCallsStatus.className = mode ? `status ${mode}` : "status";
 }
 
+const callDetailDialog = document.getElementById("callDetailDialog");
+const callDetailTitle = document.getElementById("callDetailTitle");
+const callDetailMeta = document.getElementById("callDetailMeta");
+const callDetailAudio = document.getElementById("callDetailAudio");
+const callDetailSpeakers = document.getElementById("callDetailSpeakers");
+const callDetailRaw = document.getElementById("callDetailRaw");
+const retranscribeBtn = document.getElementById("retranscribeBtn");
+const callDetailRetranscribeStatus = document.getElementById(
+  "callDetailRetranscribeStatus"
+);
+let activeCallDetailId = "";
+
+function speakerLabel(speaker) {
+  if (speaker === "caller") return "לקוח";
+  if (speaker === "agent") return "נציג";
+  return "משולב";
+}
+
+function renderCallDetail(call, callId) {
+  const id = call.call_id || callId;
+  activeCallDetailId = id;
+  const who = call.caller || call.source_phone || call.channel || id;
+  callDetailTitle.textContent = who;
+  callDetailMeta.textContent = [
+    call.started_at || "",
+    call.connected_line ? `שלוחה/יעד ${call.connected_line}` : "",
+    call.status || "",
+    (call.speakers || []).map(speakerLabel).join(" · "),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const audio = call.audio || {};
+  const kinds = [
+    ["mixed", "הקלטה מלאה (מקומית)"],
+    ["caller", "ערוץ לקוח"],
+    ["agent", "ערוץ נציג"],
+  ];
+  const hasAudio = Boolean(audio.mixed || audio.caller || audio.agent);
+  if (retranscribeBtn) {
+    retranscribeBtn.disabled = !hasAudio;
+    retranscribeBtn.title = hasAudio
+      ? "תמלול מחדש לפי ערוץ לקוח/נציג (הפרדת דוברים)"
+      : "אין הקלטה מקומית לתמלול מחדש";
+  }
+  callDetailAudio.innerHTML = kinds
+    .filter(([k]) => audio[k])
+    .map(
+      ([k, label]) => `
+        <label class="field">
+          ${label}
+          <audio controls preload="metadata" src="/api/calls/${encodeURIComponent(id)}/audio/${k}"></audio>
+        </label>`
+    )
+    .join("") ||
+    `<p class="live-empty">ההקלטה המקומית תישמר בסיום השיחה לשיפור תמלול לאורך זמן.</p>`;
+
+  const segments = Array.isArray(call.segments) ? call.segments : [];
+  if (segments.length) {
+    const turns = [];
+    for (const seg of segments) {
+      const speaker = seg.speaker || "mixed";
+      const text = (seg.text || "").trim();
+      if (!text) continue;
+      const last = turns[turns.length - 1];
+      const isFinal = !!seg.final;
+      if (last && last.speaker === speaker) {
+        if (!isFinal && !last.final) {
+          last.text = text;
+          last.t1 = seg.t1 ?? last.t1;
+        } else if (isFinal && last.final) {
+          last.text = `${last.text} ${text}`.trim();
+          last.t1 = seg.t1 ?? last.t1;
+        } else if (isFinal && !last.final) {
+          last.text = text;
+          last.final = true;
+          last.t1 = seg.t1 ?? last.t1;
+        } else {
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+        }
+      } else {
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+      }
+    }
+    callDetailSpeakers.innerHTML = turns
+      .map(
+        (t) => `
+        <article class="speaker-turn ${t.speaker}">
+          <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
+          <p dir="auto">${t.text.replace(/</g, "&lt;")}</p>
+        </article>`
+      )
+      .join("");
+  } else {
+    const text = call.text || call.final_text || call.partial_text || "";
+    callDetailSpeakers.innerHTML = text
+      ? `<article class="speaker-turn mixed"><div class="who">משולב</div><p dir="auto">${String(text).replace(/</g, "&lt;")}</p></article>`
+      : `<p class="live-empty">אין תמליל עדיין.</p>`;
+  }
+  callDetailRaw.textContent = call.text || call.final_text || call.partial_text || "";
+}
+
+async function openCallDetail(callId) {
+  if (!callDetailDialog || !callId) return;
+  activeCallDetailId = callId;
+  callDetailTitle.textContent = "טוען שיחה…";
+  callDetailMeta.textContent = "";
+  if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = "";
+  callDetailAudio.innerHTML = "";
+  callDetailSpeakers.innerHTML = `<p class="live-empty">טוען תמליל מלא…</p>`;
+  callDetailRaw.textContent = "";
+  callDetailDialog.showModal();
+  try {
+    const res = await fetch(`/api/calls/live/${encodeURIComponent(callId)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const call = await res.json();
+    renderCallDetail(call, callId);
+  } catch (err) {
+    callDetailSpeakers.innerHTML = `<p class="live-empty">לא ניתן לפתוח את השיחה.</p>`;
+  }
+}
+
+async function retranscribeActiveCall() {
+  if (!activeCallDetailId || !retranscribeBtn) return;
+  retranscribeBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "מתמלל מחדש מההקלטה המקומית…";
+  }
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const result = await res.json();
+    renderCallDetail(
+      {
+        call_id: result.call_id || activeCallDetailId,
+        text: result.text,
+        final_text: result.text,
+        segments: result.segments || [],
+        audio: result.audio || {},
+        speakers: ["mixed"],
+        status: "ended",
+        ...(result.manifest || {}),
+      },
+      activeCallDetailId
+    );
+    if (callDetailRetranscribeStatus) {
+      const ms = result.processing_ms != null ? ` · ${Math.round(result.processing_ms)}ms` : "";
+      callDetailRetranscribeStatus.textContent = `תמלול מחדש הושלם${ms}`;
+    }
+  } catch (err) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "תמלול מחדש נכשל — נסה שוב.";
+    }
+    retranscribeBtn.disabled = false;
+  }
+}
+
+retranscribeBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  retranscribeActiveCall();
+});
+
 function renderLiveCall(call) {
   if (!liveCallsList || !call?.call_id) return;
   liveCallsEmpty?.classList.add("hidden");
@@ -1115,13 +1284,23 @@ function renderLiveCall(call) {
     card = document.createElement("article");
     card.className = "live-call";
     card.dataset.callId = call.call_id;
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
     card.innerHTML = `
       <div class="live-call-meta">
         <span class="live-call-who"></span>
         <span class="live-call-state"></span>
       </div>
       <p class="live-call-text pending" dir="auto"></p>
+      <p class="live-call-hint">לחץ לפתיחת תמליל מלא + דוברים + הקלטה מקומית</p>
     `;
+    card.addEventListener("click", () => openCallDetail(call.call_id));
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        openCallDetail(call.call_id);
+      }
+    });
     liveCallsList.prepend(card);
     liveCallCards.set(call.call_id, card);
   }
@@ -1140,7 +1319,7 @@ function renderLiveCall(call) {
         : call.status === "error"
           ? "שגיאה"
           : "מתחיל…";
-  const text = call.text || call.partial_text || call.final_text || "";
+  const text = call.preview || call.text || call.partial_text || call.final_text || "";
   if (text) {
     textEl.textContent = text;
     textEl.classList.remove("pending");

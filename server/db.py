@@ -91,12 +91,22 @@ CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
 CREATE INDEX IF NOT EXISTS idx_problems_norm ON problems(normalized);
 """
 
+MIGRATIONS = (
+    "ALTER TABLE calls ADD COLUMN speakers_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE calls ADD COLUMN audio_json TEXT NOT NULL DEFAULT '{}'",
+)
+
 
 def ensure_db(path: Path | None = None) -> Path:
     db_path = path or DB_PATH
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        for stmt in MIGRATIONS:
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
     return db_path
 

@@ -4,13 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>WhisperASR — Live</title>
+    <meta name="theme-color" content="#0f1c1a" />
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="icon" href="/static/favicon-16.png" type="image/png" sizes="16x16" />
+    <link rel="apple-touch-icon" href="/static/favicon-192.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=13" />
+    <link rel="stylesheet" href="/static/styles.css?v=14" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -90,9 +95,32 @@
           <span class="panel-label">שיחות PBX חיות</span>
           <span id="liveCallsStatus" class="status">מתחבר ל-PBX…</span>
         </div>
-        <p id="liveCallsEmpty" class="live-empty">ממתין לשיחה שנענית במרכזייה — התמליל יופיע כאן בזמן אמת.</p>
+        <p id="liveCallsEmpty" class="live-empty">ממתין לשיחה שנענית במרכזייה — לחץ על שיחה לפתיחת תמליל מלא, דוברים והקלטה מקומית.</p>
         <div id="liveCallsList" class="live-calls-list"></div>
       </section>
+
+      <dialog id="callDetailDialog" class="call-dialog">
+        <form method="dialog" class="call-dialog-inner">
+          <header class="call-dialog-head">
+            <div>
+              <p class="panel-label">פרטי שיחה</p>
+              <h2 id="callDetailTitle">שיחה</h2>
+              <p id="callDetailMeta" class="call-dialog-meta"></p>
+            </div>
+            <div class="call-dialog-actions">
+              <button id="retranscribeBtn" class="ghost-btn" type="button">תמלל מחדש</button>
+              <button value="cancel" class="ghost-btn" type="submit">סגור</button>
+            </div>
+          </header>
+          <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
+          <div class="call-dialog-audio" id="callDetailAudio"></div>
+          <div id="callDetailSpeakers" class="call-speakers" aria-label="Speakers transcript"></div>
+          <details class="call-raw">
+            <summary>תמליל מלא (גולמי)</summary>
+            <pre id="callDetailRaw" dir="auto"></pre>
+          </details>
+        </form>
+      </dialog>
 
       <section class="history-panel" aria-label="Conversation history">
         <div class="panel-head">
@@ -102,6 +130,6 @@
         <div id="historyList" class="history-list"></div>
       </section>
     </main>
-    <script src="/static/app.js?v=13" type="module"></script>
+    <script src="/static/app.js?v=17" type="module"></script>
   </body>
 </html>

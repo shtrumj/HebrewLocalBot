@@ -4,13 +4,18 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>HebrewLocalBot — ניהול</title>
+    <meta name="theme-color" content="#0f1c1a" />
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="icon" href="/static/favicon-16.png" type="image/png" sizes="16x16" />
+    <link rel="apple-touch-icon" href="/static/favicon-192.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=1" />
+    <link rel="stylesheet" href="/static/admin.css?v=3" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -33,6 +38,7 @@
         <button class="tab" role="tab" aria-selected="false" data-tab="pbx">PBX</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="calls">שיחות</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
       </nav>
 
@@ -65,7 +71,7 @@
         <header class="panel-head">
           <div>
             <h2>כל השיחות</h2>
-            <p>חיפוש לפי לקוח, נושא אחרי תמלול, טלפון, שלוחה וטון.</p>
+            <p>חיפוש לפי לקוח, נושא אחרי תמלול, טלפון, שלוחה וטון. לחץ על שיחה לפתיחת הקלטה ותמליל.</p>
           </div>
         </header>
         <form id="callsSearch" class="search-bar" aria-label="חיפוש שיחות">
@@ -89,14 +95,46 @@
         <header class="panel-head">
           <div>
             <h2>לקוחות ואנשי קשר</h2>
-            <p>המערכת לומדת שמות, מספרים וטון כללי מתוך השיחות.</p>
+            <p>שמות וחברות כאן נכנסים ל-lexicon של Whisper (הטיה לתמלול). נשמר ב-SQLite המקומי.</p>
           </div>
         </header>
+        <form id="customerCreate" class="search-bar lexicon-form" aria-label="הוספת לקוח">
+          <input name="name" type="text" placeholder="שם לקוח (למשל יונתן שטרום)" required />
+          <input name="company" type="text" placeholder="חברה / מותג (למשל טרוט)" />
+          <input name="phone" type="tel" placeholder="טלפון" />
+          <button class="primary-btn" type="submit">הוסף לקוח</button>
+        </form>
+        <p id="customersMsg" class="form-msg" aria-live="polite"></p>
         <form id="customersSearch" class="search-bar">
           <input name="q" type="search" placeholder="שם / חברה / טלפון" />
           <button class="primary-btn" type="submit">חפש</button>
         </form>
         <div id="customersResults" class="results"></div>
+      </section>
+
+      <section id="panel-lexicon" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>מילון מילים חוזרות ל-ASR</h2>
+            <p>
+              מותג, ברכות, שמות ושגיאות נפוצות — נשמר ב-DB המקומי ומשפיע על prompt + תיקון אחרי Whisper.
+              דוגמאות: <strong>טרוט שלום</strong>, <strong>קול המועצה</strong>, שמות עובדים.
+            </p>
+          </div>
+        </header>
+        <form id="lexiconForm" class="search-bar lexicon-form" aria-label="הוספת מונח">
+          <input name="term" type="text" placeholder="מילה או ביטוי (למשל טרוט שלום)" required />
+          <select name="kind">
+            <option value="brand">מותג / ברכה</option>
+            <option value="name">שם</option>
+            <option value="phrase">ביטוי</option>
+            <option value="term">מונח</option>
+          </select>
+          <input name="notes" type="text" placeholder="הערה (אופציונלי)" />
+          <button class="primary-btn" type="submit">הוסף למילון</button>
+        </form>
+        <p id="lexiconMsg" class="form-msg" aria-live="polite"></p>
+        <div id="lexiconResults" class="results"></div>
       </section>
 
       <section id="panel-insights" class="panel" role="tabpanel" hidden>
@@ -121,6 +159,30 @@
         </aside>
       </section>
     </div>
-    <script src="/static/admin.js?v=1" type="module"></script>
+
+    <dialog id="callDetailDialog" class="call-dialog">
+      <form method="dialog" class="call-dialog-inner">
+        <header class="call-dialog-head">
+          <div>
+            <p class="panel-label">פרטי שיחה</p>
+            <h2 id="callDetailTitle">שיחה</h2>
+            <p id="callDetailMeta" class="call-dialog-meta"></p>
+          </div>
+          <div class="call-dialog-actions">
+            <button id="retranscribeBtn" class="ghost-btn" type="button">תמלל מחדש</button>
+            <button value="cancel" class="ghost-btn" type="submit">סגור</button>
+          </div>
+        </header>
+        <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
+        <div class="call-dialog-audio" id="callDetailAudio"></div>
+        <div id="callDetailSpeakers" class="call-speakers" aria-label="Speakers transcript"></div>
+        <details class="call-raw">
+          <summary>תמליל מלא (גולמי)</summary>
+          <pre id="callDetailRaw" dir="auto"></pre>
+        </details>
+      </form>
+    </dialog>
+
+    <script src="/static/admin.js?v=4" type="module"></script>
   </body>
 </html>

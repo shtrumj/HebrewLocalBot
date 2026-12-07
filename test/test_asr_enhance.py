@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from server.asr_enhance import (
+    build_initial_prompt,
+    enhance_transcript,
+    choose_contextual_neighbor,
+    confusable_substitution,
+    filter_whisper_segments,
+    lexicon_correct,
+    maybe_swap_leg_labels,
+    strip_leading_background,
+)
+from server.voice_catalog import (
+    catalog_dir,
+    finalize_call_audio,
+    save_segments,
+    write_wav_pcm16,
+)
+
+
+def test_build_initial_prompt_includes_terms():
+    prompt = build_initial_prompt(
+        language="he",
+        customer_name="יונתן שטרום",
+        known_terms=["פרוט", "801"],
+        previous_text="שלום מה נשמע",
+    )
+    assert "יונתן" in prompt
+    assert "פרוט" in prompt
+    assert len(prompt) <= 180
+
+
+def test_prompt_does_not_become_an_ivr_script():
+    from server.asr_enhance import domain_lexicon
+
+    prompt = build_initial_prompt(language="he", known_terms=domain_lexicon())
+    assert "נא להשאיר שם" not in prompt
+    assert "הינכם מועברים" not in prompt
+    assert len(prompt) <= 180
+
+
+def test_lexicon_correct_phone_and_name():
+    fixed = lexicon_correct(
+        "הלקוח בטלפון 052-1234567",
+        lexicon=["יונתן שטרום", "0521234567"],
+    )
+    assert "0521234567" in fixed
+
+
+def test_lexicon_correct_latin_to_hebrew_term():
+    fixed = lexicon_correct(
+        "שלום prot מה נשמע",
+        lexicon=["פרוט", "יונתן שטרום"],
+    )
+    assert "פרוט" in fixed
+    assert "prot" not in fixed.lower()
+
+
+def test_lexicon_correct_name_company_near_miss():
+    fixed = lexicon_correct(
+        "תורם יונתן, חברת רוט, תחזרו עליי",
+        lexicon=["יונתן שטרום", "שטרום", "יונתן", "טרוט"],
+    )
+    assert "יונתן שטרום" in fixed
+    assert "טרוט" in fixed
+    assert "תורם" not in fixed
+    assert "רוט" not in fixed.replace("טרוט", "")
+
+
+def test_enhance_transcript_noop_without_bert():
+    text = "שלום מה נשמע"
+    assert enhance_transcript(text, use_bert=False) == text
+
+
+def test_trot_shalom_greeting_repair():
+    fixed = enhance_transcript("תודה שלום. שלום, מה נשמע?", use_bert=False)
+    assert "טרוט שלום" in fixed
+    assert "תודה שלום" not in fixed
+
+
+def test_ma_nishma_not_ma_shalom():
+    fixed = enhance_transcript(
+        "טרוט שלום, טרוט שלום, מה שלום שרון? כן, תחזרו אליי",
+        use_bert=False,
+    )
+    assert "מה נשמע שרון" in fixed
+    assert "מה שלום שרון" not in fixed
+    # Do not rewrite valid "מה שלומך"
+    keep = enhance_transcript("מה שלומך היום?", use_bert=False)
+    assert "מה שלומך" in keep
+
+
+def test_context_neighbor_only_confusable_weak_fit():
+    assert confusable_substitution("אלו", "הלו")
+    assert not confusable_substitution("אלו", "אוו")
+    assert not confusable_substitution("אלו", "אושר")
+    assert not confusable_substitution("אז", "אל")
+    # Greeting: הלו is the confusable neighbor. אוו scores higher but ל/ו is
+    # not an ASR confusion, so it cannot replace the recognized word.
+    greeting = {"אלו": 2.5, "הלו": 6.1, "אוו": 7.9, "עלו": 3.0}
+    assert choose_contextual_neighbor("אלו", greeting) == "הלו"
+    # The recognized word already fits, even if another word scores higher.
+    assert choose_contextual_neighbor("אז", {"אז": 9.8, "אל": 14.6}) == "אז"
+    assert choose_contextual_neighbor("אלו", {"אלו": 5.0, "הלו": 8.0}) == "אלו"
+    # A small edge is not enough to rewrite a weak word.
+    assert choose_contextual_neighbor("אלו", {"אלו": 1.0, "הלו": 2.0}) == "אלו"
+
+
+def test_filter_drops_leading_non_hebrew():
+    kept = filter_whisper_segments(
+        [
+            {"text": "Unterschied", "no_speech_prob": 0.1, "avg_logprob": -0.2},
+            {"text": "הלו", "no_speech_prob": 0.1, "avg_logprob": -0.2},
+        ]
+    )
+    assert [s["text"] for s in kept] == ["הלו"]
+
+
+def test_strip_leading_background_before_hello():
+    raw = "בברק מעבר בין... הלו. בוקר טוב. משה?"
+    assert strip_leading_background(raw).startswith("הלו")
+    fixed = enhance_transcript(raw, use_bert=False)
+    assert "בברק" not in fixed
+    assert "הלו" in fixed
+
+
+def test_elizabeth_and_enginirike_repair():
+    fixed = enhance_transcript(
+        "אני בחברת אינג. כן. איפה אליזבד הזה?",
+        use_bert=False,
+        lexicon=["אליזבת", "Enginirike", "אינג'ינירייק"],
+    )
+    assert "אליזבת" in fixed
+    assert "אליזבד" not in fixed
+    assert "אינג'ינירייק" in fixed or "Enginirike" in fixed
+
+
+def test_maybe_swap_leg_labels_detects_reversed_files():
+    agent_file = "יש לי תקלה במחשב, המייל שלי לא עובד, אני בחברת אינג"
+    caller_file = "אוקיי, שלום בעיה ואנו פותחת לך קריאה. בשמחה. יאללה ביי"
+    assert maybe_swap_leg_labels(agent_file, caller_file) is True
+    assert maybe_swap_leg_labels(caller_file, agent_file) is False
+
+
+def test_ivr_garble_memuchshav_and_natkhem():
+    raw = (
+        "הינכם מועברים לשירות ממוכשב. נא להשאיר שם, שם חברה ומספר טלפון, "
+        "ואנו נחזור אליכם. נתכם בהקדם."
+    )
+    fixed = enhance_transcript(raw, use_bert=False)
+    assert "ממוחשב" in fixed
+    assert "ממוכשב" not in fixed
+    assert "נתכם" not in fixed
+    assert "נחזור אליכם בהקדם" in fixed
+
+
+def test_enhance_saved_bad_call_string():
+    raw = "הינכם מועברים לשירות ממוכשב. נא להשאיר שם, שם חברה ומספר טלפון, ואנו נחזור אליכם. נתכם בהקדם."
+    fixed = enhance_transcript(raw, use_bert=False)
+    assert fixed.count("ממוחשב") >= 1
+    assert "בהקדם" in fixed
+
+
+def test_voice_catalog_roundtrip(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    call_id = "call-1"
+    # 0.1s of silence @16k
+    pcm = b"\x00\x00" * 1600
+    base = catalog_dir(call_id)
+    (base / "mixed.pcm").write_bytes(pcm)
+    (base / "caller.pcm").write_bytes(pcm)
+    audio = finalize_call_audio(call_id)
+    assert "mixed" in audio
+    assert (tmp_path / "catalog" / call_id / "mixed.wav").exists()
+    save_segments(call_id, [{"speaker": "caller", "text": "שלום", "t0": 0, "t1": 1}])
+    write_wav_pcm16(base / "agent.wav", pcm)
