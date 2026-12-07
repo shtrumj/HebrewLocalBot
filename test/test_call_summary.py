@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from server.call_summary import (
+    discover_recordings,
+    extension_from_channel,
+    list_summaries,
+    save_call_record,
+    save_summary,
+    summarize_transcript,
+)
+
+
+def test_save_and_list_summaries(tmp_path: Path):
+    path = tmp_path / "call_summaries.jsonl"
+    first = save_summary(
+        {
+            "source_name": "a.wav",
+            "transcript": "שלום",
+            "summary": "שיחת ברכה",
+            "language": "he",
+        },
+        path=path,
+    )
+    second = save_summary(
+        {
+            "source_name": "b.wav",
+            "transcript": "hello",
+            "summary": "greeting call",
+            "language": "en",
+        },
+        path=path,
+    )
+    rows = list_summaries(limit=10, path=path)
+    assert len(rows) == 2
+    assert rows[0]["id"] == second["id"]
+    assert rows[1]["id"] == first["id"]
+    assert first["summary"] == "שיחת ברכה"
+
+
+def test_discover_recordings(tmp_path: Path):
+    (tmp_path / "keep.txt").write_text("x", encoding="utf-8")
+    wav = tmp_path / "call-1.wav"
+    wav.write_bytes(b"RIFF")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    mp3 = nested / "call-2.mp3"
+    mp3.write_bytes(b"ID3")
+
+    found = discover_recordings(tmp_path)
+    names = {p.name for p in found}
+    assert names == {"call-1.wav", "call-2.mp3"}
+
+
+def test_extension_from_channel():
+    assert extension_from_channel("SIP/100-0000001") == "100"
+    assert extension_from_channel("DAHDI/1-1") == "1"
+    assert extension_from_channel("") == ""
+
+
+def test_save_call_record_local_fields(tmp_path: Path):
+    path = tmp_path / "call_summaries.jsonl"
+    row = save_call_record(
+        text="שלום מה נשמע",
+        source_phone="0521234567",
+        extension="100",
+        started_at="2026-12-07T05:00:00+00:00",
+        ended_at="2026-12-07T05:01:10+00:00",
+        channel="SIP/100-0001",
+        uniqueid="1.2",
+        path=path,
+    )
+    assert row["stored_on"] == "local"
+    assert row["kind"] == "pbx_call"
+    assert row["source_phone"] == "0521234567"
+    assert row["extension"] == "100"
+    assert row["text"] == "שלום מה נשמע"
+    assert row["started_at"].startswith("2026-12-07")
+    listed = list_summaries(limit=5, path=path)
+    assert listed[0]["extension"] == "100"
+
+
+def test_summarize_transcript_fallback_hebrew(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    result = summarize_transcript("לקוח ביקש עדכון על הזמנה", language="he")
+    assert result["provider"] == "fallback"
+    assert "סיכום" in result["summary"] or "לקוח" in result["summary"]
+    assert result["processing_ms"] >= 0

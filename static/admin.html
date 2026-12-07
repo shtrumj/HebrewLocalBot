@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HebrewLocalBot — ניהול</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/admin.css?v=1" />
+  </head>
+  <body>
+    <div class="atmosphere" aria-hidden="true"></div>
+    <div class="admin-shell">
+      <header class="admin-top">
+        <div>
+          <p class="brand-mark">HebrewLocalBot</p>
+          <h1>מרכז ניהול שיחות ו-CRM</h1>
+        </div>
+        <nav class="top-links" aria-label="ניווט ראשי">
+          <a href="/">שיחה חיה</a>
+          <a href="/admin" aria-current="page">ניהול</a>
+        </nav>
+      </header>
+
+      <section class="stats" id="statsRow" aria-label="מדדים"></section>
+
+      <nav class="tabs" role="tablist" aria-label="טאבים">
+        <button class="tab active" role="tab" aria-selected="true" data-tab="models">מודלים</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="pbx">PBX</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="calls">שיחות</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
+      </nav>
+
+      <section id="panel-models" class="panel active" role="tabpanel">
+        <header class="panel-head">
+          <div>
+            <h2>הגדרות מודלים</h2>
+            <p>Whisper, LLM ו-TTS — נשמר מקומית ומשפיע על הריצה הנוכחית.</p>
+          </div>
+          <button id="saveModelsBtn" class="primary-btn" type="button">שמירה</button>
+        </header>
+        <form id="modelsForm" class="settings-grid"></form>
+        <p id="modelsMsg" class="form-msg" aria-live="polite"></p>
+      </section>
+
+      <section id="panel-pbx" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>הגדרות מרכזייה</h2>
+            <p>AMI, שידור חי, SSH. סיסמאות נשמרות רק במסד המקומי.</p>
+          </div>
+          <button id="savePbxBtn" class="primary-btn" type="button">שמירה</button>
+        </header>
+        <form id="pbxForm" class="settings-grid"></form>
+        <p id="pbxMsg" class="form-msg" aria-live="polite"></p>
+        <div id="pbxStatus" class="status-card"></div>
+      </section>
+
+      <section id="panel-calls" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>כל השיחות</h2>
+            <p>חיפוש לפי לקוח, נושא אחרי תמלול, טלפון, שלוחה וטון.</p>
+          </div>
+        </header>
+        <form id="callsSearch" class="search-bar" aria-label="חיפוש שיחות">
+          <input name="q" type="search" placeholder="חיפוש חופשי בתמליל / נושא / טלפון" />
+          <input name="customer" type="search" placeholder="לקוח" />
+          <input name="subject" type="search" placeholder="נושא" />
+          <input name="phone" type="search" placeholder="טלפון מקור" />
+          <input name="extension" type="search" placeholder="שלוחה" />
+          <select name="vibe">
+            <option value="">כל הטון</option>
+            <option value="חיובי">חיובי</option>
+            <option value="ניטרלי">ניטרלי</option>
+            <option value="שלילי">שלילי</option>
+          </select>
+          <button class="primary-btn" type="submit">חפש</button>
+        </form>
+        <div id="callsResults" class="results"></div>
+      </section>
+
+      <section id="panel-customers" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>לקוחות ואנשי קשר</h2>
+            <p>המערכת לומדת שמות, מספרים וטון כללי מתוך השיחות.</p>
+          </div>
+        </header>
+        <form id="customersSearch" class="search-bar">
+          <input name="q" type="search" placeholder="שם / חברה / טלפון" />
+          <button class="primary-btn" type="submit">חפש</button>
+        </form>
+        <div id="customersResults" class="results"></div>
+      </section>
+
+      <section id="panel-insights" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>תובנות ולמידה</h2>
+            <p>בעיות חוזרות, טון לקוחות, והצעות להמשך.</p>
+          </div>
+        </header>
+        <div id="insightsResults" class="results"></div>
+        <div id="problemsResults" class="results"></div>
+        <aside class="ideas-card">
+          <h3>רעיונות נוספים מומלצים</h3>
+          <ul>
+            <li>משימות המשך אוטומטיות אחרי שיחה שלילית / בעיה פתוחה</li>
+            <li>קישור לכרטיס לקוח ב-CRM חיצוני (HubSpot / Salesforce)</li>
+            <li>התראות Slack/WhatsApp על לקוח כועס או בעיה שחוזרת 3+ פעמים</li>
+            <li>דירוג נציגים לפי זמן טיפול וטון בסיום שיחה</li>
+            <li>זיהוי הזדמנויות upsell מתוך נושאי שיחה</li>
+            <li>תמלול דו-ערוצי (לקוח מול נציג) להפרדת דוברים</li>
+          </ul>
+        </aside>
+      </section>
+    </div>
+    <script src="/static/admin.js?v=1" type="module"></script>
+  </body>
+</html>

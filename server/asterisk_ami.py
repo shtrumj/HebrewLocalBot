@@ -1,0 +1,797 @@
+"""Asterisk Manager Interface (AMI) client + recording watcher for call summaries."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+
+from server.call_summary import discover_recordings, process_recording
+from server.config import load_asterisk_config
+
+logger = logging.getLogger(__name__)
+
+EventHandler = Callable[[dict[str, str]], Awaitable[None] | None]
+
+
+@dataclass
+class AmiStatus:
+    connected: bool = False
+    host: str = ""
+    last_error: str = ""
+    events_seen: int = 0
+    hangups_seen: int = 0
+    summaries_created: int = 0
+    last_event: dict[str, str] = field(default_factory=dict)
+
+
+class AsteriskAmiClient:
+    """Async AMI client with ActionID demux (actions + events together)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        secret: str,
+        *,
+        on_event: Optional[EventHandler] = None,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.username = username
+        self.secret = secret
+        self.on_event = on_event
+        self.status = AmiStatus(host=host)
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._action_id = 0
+        self._running = False
+        self._pending: dict[str, asyncio.Future] = {}
+        self._read_task: Optional[asyncio.Task] = None
+        self._write_lock = asyncio.Lock()
+        self._event_tasks: set[asyncio.Task] = set()
+
+    async def connect(self) -> None:
+        self._reader, self._writer = await asyncio.open_connection(
+            self.host, self.port
+        )
+        banner = await self._reader.readline()
+        logger.info("ami banner: %s", banner.decode(errors="replace").strip())
+        self._running = True
+        self._read_task = asyncio.create_task(self._read_loop(), name="ami-read")
+        response = await self.send_action(
+            {
+                "Action": "Login",
+                "Username": self.username,
+                "Secret": self.secret,
+                "Events": "on",
+            }
+        )
+        if response.get("Response", "").lower() != "success":
+            self.status.connected = False
+            self.status.last_error = response.get("Message", "login failed")
+            raise RuntimeError(f"AMI login failed: {self.status.last_error}")
+        self.status.connected = True
+        self.status.last_error = ""
+        logger.info("ami connected to %s:%s", self.host, self.port)
+
+    async def send_action(
+        self, fields: dict[str, str], *, timeout: float = 10.0
+    ) -> dict[str, str]:
+        if self._writer is None:
+            raise RuntimeError("AMI not connected")
+        self._action_id += 1
+        action_id = str(self._action_id)
+        payload = dict(fields)
+        payload["ActionID"] = action_id
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._pending[action_id] = fut
+        body = "".join(f"{key}: {value}\r\n" for key, value in payload.items())
+        body += "\r\n"
+        async with self._write_lock:
+            self._writer.write(body.encode("utf-8"))
+            await self._writer.drain()
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            self._pending.pop(action_id, None)
+            raise
+
+    async def _read_message(self) -> dict[str, str]:
+        assert self._reader is not None
+        message: dict[str, str] = {}
+        while True:
+            line = await self._reader.readline()
+            if not line:
+                raise ConnectionError("AMI connection closed")
+            text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if text == "":
+                break
+            if ": " in text:
+                key, value = text.split(": ", 1)
+                message[key] = value
+            elif ":" in text:
+                key, value = text.split(":", 1)
+                message[key.strip()] = value.strip()
+        return message
+
+    async def _dispatch_event(self, message: dict[str, str]) -> None:
+        if self.on_event is None:
+            return
+        try:
+            result = self.on_event(message)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:
+            logger.exception(
+                "AMI event handler failed for %s", message.get("Event", "?")
+            )
+
+    def _resolve_pending(self, message: dict[str, str]) -> bool:
+        action_id = message.get("ActionID", "")
+        if action_id and action_id in self._pending:
+            fut = self._pending.pop(action_id)
+            if not fut.done():
+                fut.set_result(message)
+            return True
+        # Fallback for rare responses without ActionID: complete oldest waiter.
+        if message.get("Response") and self._pending and not action_id:
+            oldest_id = next(iter(self._pending))
+            fut = self._pending.pop(oldest_id)
+            if not fut.done():
+                fut.set_result(message)
+            return True
+        return False
+
+    async def _read_loop(self) -> None:
+        try:
+            while self._running:
+                message = await self._read_message()
+                if not message:
+                    continue
+                # Prefer completing pending actions first so handlers can send_action
+                # without deadlocking the reader.
+                if "Response" in message or (
+                    "ActionID" in message and "Event" not in message
+                ):
+                    if self._resolve_pending(message):
+                        continue
+                if "Event" in message:
+                    self.status.events_seen += 1
+                    self.status.last_event = message
+                    if message.get("Event", "").lower() == "hangup":
+                        self.status.hangups_seen += 1
+                    # NEVER await handlers here — they often call send_action.
+                    task = asyncio.create_task(
+                        self._dispatch_event(message),
+                        name=f"ami-event-{message.get('Event', 'x')}",
+                    )
+                    self._event_tasks.add(task)
+                    task.add_done_callback(self._event_tasks.discard)
+                    continue
+                self._resolve_pending(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.status.connected = False
+            self.status.last_error = str(exc)
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(exc)
+            self._pending.clear()
+            raise
+
+    async def run_forever(self) -> None:
+        await self.connect()
+        assert self._read_task is not None
+        await self._read_task
+
+    async def close(self) -> None:
+        self._running = False
+        for task in list(self._event_tasks):
+            task.cancel()
+        if self._writer is not None:
+            try:
+                await self.send_action({"Action": "Logoff"}, timeout=3.0)
+            except Exception:
+                pass
+            self._writer.close()
+            try:
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+        if self._read_task is not None:
+            self._read_task.cancel()
+            try:
+                await self._read_task
+            except Exception:
+                pass
+        self.status.connected = False
+
+
+def _expect_brace(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace("{", "\\{")
+        .replace("}", "\\}")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("$", "\\$")
+    )
+    return "{" + escaped + "}"
+
+
+def _ssh_env(password: str = "") -> dict[str, str]:
+    import os
+
+    env = {k: v for k, v in os.environ.items()}
+    if password:
+        env["SSHPASS"] = password
+    # Avoid GUI askpass popups when password auth is intended.
+    env.pop("SSH_ASKPASS", None)
+    env["SSH_ASKPASS_REQUIRE"] = "never"
+    return env
+
+
+def _run_ssh_command(
+    argv: list[str],
+    *,
+    password: str = "",
+) -> subprocess.CompletedProcess:
+    """Run ssh/scp, preferring sshpass -e when a password is provided."""
+    cmd = list(argv)
+    if password:
+        sshpass = shutil.which("sshpass")
+        if not sshpass:
+            raise RuntimeError(
+                "sshpass is required for PBX password auth (brew install sshpass)"
+            )
+        cmd = [sshpass, "-e", *cmd]
+
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_ssh_env(password),
+    )
+
+
+def delete_remote_file(
+    remote_path: str,
+    *,
+    host: str,
+    user: str,
+    port: int = 22,
+    key_path: str = "",
+    password: str = "",
+) -> bool:
+    """Delete a temporary MixMonitor file from the PBX over SSH."""
+    import shlex
+
+    ssh = shutil.which("ssh")
+    if not ssh or not remote_path:
+        return False
+    password = (password or "").strip().strip("'").strip('"')
+    use_password = bool(password) and not key_path
+    cmd = [
+        ssh,
+        "-p",
+        str(port),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "PreferredAuthentications=password" if use_password else "PreferredAuthentications=publickey",
+        "-o",
+        "PubkeyAuthentication=no" if use_password else "PubkeyAuthentication=yes",
+    ]
+    if key_path:
+        cmd.extend(["-i", key_path])
+    cmd.extend(
+        [
+            f"{user}@{host}",
+            f"rm -f {shlex.quote(remote_path)} && echo DELETED || echo FAIL",
+        ]
+    )
+    completed = _run_ssh_command(cmd, password=password if use_password else "")
+    return completed.returncode == 0 and "DELETED" in (completed.stdout or "")
+
+
+def remote_file_exists(
+    remote_path: str,
+    *,
+    host: str,
+    user: str,
+    port: int = 22,
+    key_path: str = "",
+    password: str = "",
+) -> bool:
+    import shlex
+
+    ssh = shutil.which("ssh")
+    if not ssh:
+        return False
+    use_password = bool(password) and not key_path
+    cmd = [
+        ssh,
+        "-p",
+        str(port),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "PreferredAuthentications=password" if use_password else "PreferredAuthentications=publickey",
+        "-o",
+        "PubkeyAuthentication=no" if use_password else "PubkeyAuthentication=yes",
+    ]
+    if key_path:
+        cmd.extend(["-i", key_path])
+    cmd.extend(
+        [
+            f"{user}@{host}",
+            f"test -f {shlex.quote(remote_path)} && echo YES || echo NO",
+        ]
+    )
+    completed = _run_ssh_command(cmd, password=password if use_password else "")
+    return completed.returncode == 0 and "YES" in (completed.stdout or "")
+
+
+def fetch_recording_via_ssh(
+    remote_path: str,
+    local_path: Path,
+    *,
+    host: str,
+    user: str,
+    port: int = 22,
+    key_path: str = "",
+    password: str = "",
+) -> Path:
+    """Copy one recording from the PBX with scp (key or password)."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    scp = shutil.which("scp")
+    if not scp:
+        raise RuntimeError("scp not found; install OpenSSH client")
+
+    password = (password or "").strip().strip("'").strip('"')
+    if not remote_file_exists(
+        remote_path,
+        host=host,
+        user=user,
+        port=port,
+        key_path=key_path,
+        password=password,
+    ):
+        raise FileNotFoundError(f"remote recording missing: {remote_path}")
+
+    target = f"{user}@{host}:{remote_path}"
+    use_password = bool(password) and not key_path
+    base = [
+        scp,
+        "-P",
+        str(port),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "PreferredAuthentications=password,publickey",
+        "-o",
+        "PubkeyAuthentication=no" if use_password else "PubkeyAuthentication=yes",
+    ]
+    if key_path:
+        base.extend(["-i", key_path])
+    base.extend([target, str(local_path)])
+
+    completed = _run_ssh_command(base, password=password if use_password else "")
+    if completed.returncode != 0:
+        err = (completed.stderr or completed.stdout or "scp failed").strip()
+        # Drop noisy OpenSSH banner lines from the raised error.
+        lines = [
+            line
+            for line in err.splitlines()
+            if "post-quantum" not in line and "store now" not in line
+        ]
+        raise RuntimeError("\n".join(lines) or "scp failed")
+    return local_path
+
+
+class CallSummaryService:
+    """AMI listener: live MixMonitor→ASR for answered calls + offline summaries."""
+
+    def __init__(self, config: Optional[dict[str, Any]] = None) -> None:
+        self.config = config or load_asterisk_config()
+        self.ami: Optional[AsteriskAmiClient] = None
+        self.status = AmiStatus(host=self.config["host"])
+        self._tasks: list[asyncio.Task] = []
+        self._seen_files: set[str] = set()
+        self._lock = asyncio.Lock()
+        self._live_by_channel: dict[str, Any] = {}
+        self._live_by_uniqueid: dict[str, str] = {}
+
+    async def start(self) -> None:
+        from server.live_calls import live_hub
+
+        self._hub = live_hub
+        local_dir = Path(self.config["recordings_local_dir"])
+        local_dir.mkdir(parents=True, exist_ok=True)
+        for path in discover_recordings(local_dir):
+            self._seen_files.add(str(path.resolve()))
+
+        if self.config.get("enabled"):
+            self.ami = AsteriskAmiClient(
+                self.config["host"],
+                int(self.config["ami_port"]),
+                self.config["ami_user"],
+                self.config["ami_secret"],
+                on_event=self._on_ami_event,
+            )
+            self._tasks.append(asyncio.create_task(self._run_ami(), name="ami"))
+        self._tasks.append(
+            asyncio.create_task(self._poll_recordings(), name="recordings-poll")
+        )
+        logger.info(
+            "call summary service started (ami=%s live=%s host=%s)",
+            bool(self.config.get("enabled")),
+            bool(self.config.get("live_stream")),
+            self.config["host"],
+        )
+
+    async def stop(self) -> None:
+        for streamer in list(self._live_by_channel.values()):
+            try:
+                await streamer.stop()
+            except Exception:
+                pass
+        self._live_by_channel.clear()
+        self._live_by_uniqueid.clear()
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._tasks.clear()
+        if self.ami is not None:
+            await self.ami.close()
+
+    async def _run_ami(self) -> None:
+        assert self.ami is not None
+        while True:
+            try:
+                await self.ami.run_forever()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.status.connected = False
+                self.status.last_error = str(exc)
+                if self.ami is not None:
+                    self.ami.status.connected = False
+                    self.ami.status.last_error = str(exc)
+                logger.exception("ami disconnected; retrying in 5s")
+                await asyncio.sleep(5)
+
+    async def _on_ami_event(self, event: dict[str, str]) -> None:
+        self.status.events_seen += 1
+        self.status.last_event = event
+        if self.ami is not None:
+            self.status.connected = self.ami.status.connected
+            self.status.hangups_seen = self.ami.status.hangups_seen
+
+        event_name = event.get("Event", "").lower()
+
+        if self.config.get("live_stream"):
+            if event_name == "dial" and event.get("SubEvent", "").lower() == "end":
+                # Ast 11: Dial/End + ANSWER is the clean "call accepted" signal.
+                if event.get("DialStatus", "").upper() == "ANSWER":
+                    dest = event.get("Destination") or ""
+                    if dest:
+                        await self._maybe_start_live(
+                            event, channel_key="Destination"
+                        )
+                    else:
+                        await self._maybe_start_live(event, channel_key="Channel")
+            elif event_name == "bridge" and event.get(
+                "Bridgestate", event.get("BridgeState", "Link")
+            ).lower() in {"link", ""}:
+                await self._maybe_start_live(
+                    event, channel_key="Channel1" if event.get("Channel1") else "Channel"
+                )
+            elif event_name == "newstate" and event.get(
+                "ChannelStateDesc", ""
+            ).lower() == "up":
+                # Fallback when Dial/Bridge events are missing on some trunks.
+                await self._maybe_start_live(event)
+            elif event_name == "hangup":
+                await self._stop_live(event)
+
+        if event_name == "hangup" and self.config.get("ssh_enabled"):
+            await self._fetch_on_hangup(event)
+
+    async def _maybe_start_live(
+        self, event: dict[str, str], *, channel_key: str = "Channel"
+    ) -> None:
+        from server.live_calls import (
+            LiveCallState,
+            LiveCallStreamer,
+            is_monitorable_channel,
+        )
+
+        if self.ami is None:
+            return
+        channel = event.get(channel_key) or event.get("Channel") or ""
+        if not is_monitorable_channel(channel):
+            return
+        if channel in self._live_by_channel:
+            return
+
+        if channel_key == "Destination":
+            uniqueid = (
+                event.get("DestUniqueid")
+                or event.get("Uniqueid")
+                or event.get("Linkedid")
+                or channel.replace("/", "-")
+            )
+        else:
+            uniqueid = (
+                event.get("Uniqueid")
+                or event.get("Linkedid")
+                or event.get("DestUniqueid")
+                or channel.replace("/", "-")
+            )
+        # Prefer one live stream per uniqueid (avoid double-monitor both legs).
+        if uniqueid in self._live_by_uniqueid:
+            return
+        # Also skip if this exact channel is already covered under another id.
+        if channel in self._live_by_channel:
+            return
+
+        safe_id = "".join(
+            ch if ch.isalnum() or ch in "._-" else "-" for ch in uniqueid
+        )
+        filename = f"live-{safe_id}.sln"
+        remote_file = f"{self.config['recordings_remote_dir'].rstrip('/')}/{filename}"
+
+        try:
+            response = await self.ami.send_action(
+                {
+                    "Action": "MixMonitor",
+                    "Channel": channel,
+                    "File": filename,
+                }
+            )
+        except Exception:
+            logger.exception("MixMonitor failed for %s", channel)
+            return
+
+        if response.get("Response", "").lower() != "success":
+            logger.warning(
+                "MixMonitor rejected for %s: %s",
+                channel,
+                response.get("Message", response),
+            )
+            return
+
+        call = LiveCallState(
+            call_id=safe_id,
+            channel=channel,
+            uniqueid=uniqueid,
+            caller=event.get("CallerIDNum")
+            or event.get("CallerID")
+            or event.get("ConnectedLineNum")
+            or "",
+            connected_line=event.get("ConnectedLineNum")
+            or event.get("Exten")
+            or "",
+            remote_file=remote_file,
+            status="starting",
+        )
+        streamer = LiveCallStreamer(
+            call=call,
+            config=self.config,
+            hub=self._hub,
+            language=self.config.get("summary_language", "he"),
+        )
+        self._live_by_channel[channel] = streamer
+        self._live_by_uniqueid[uniqueid] = channel
+        await self._hub.upsert_call(call)
+        streamer.start()
+        logger.info("live ASR started for %s → %s", channel, remote_file)
+
+    async def _stop_live(self, event: dict[str, str]) -> None:
+        channel = event.get("Channel") or ""
+        uniqueid = event.get("Uniqueid") or ""
+        streamer = self._live_by_channel.pop(channel, None)
+        if streamer is None and uniqueid:
+            mapped = self._live_by_uniqueid.get(uniqueid)
+            if mapped:
+                streamer = self._live_by_channel.pop(mapped, None)
+                channel = mapped
+        if streamer is None:
+            return
+
+        call_id = streamer.call.call_id
+        try:
+            if self.ami is not None:
+                await self.ami.send_action(
+                    {"Action": "StopMixMonitor", "Channel": channel}
+                )
+        except Exception:
+            logger.exception("StopMixMonitor failed for %s", channel)
+
+        await streamer.stop()
+        self._live_by_uniqueid.pop(streamer.call.uniqueid, None)
+        ended = await self._hub.end_call(call_id)
+        logger.info("live ASR ended for %s", channel)
+
+        if ended:
+            await self._persist_local_call_record(ended)
+            # Temporary MixMonitor audio is only for live ASR — remove from PBX.
+            if self.config.get("ssh_enabled") and ended.remote_file:
+                try:
+                    deleted = await asyncio.to_thread(
+                        delete_remote_file,
+                        ended.remote_file,
+                        host=self.config["host"],
+                        user=self.config["ssh_user"],
+                        port=int(self.config["ssh_port"]),
+                        key_path=self.config.get("ssh_key") or "",
+                        password=self.config.get("ssh_password") or "",
+                    )
+                    if deleted:
+                        logger.info("removed temp PBX recording %s", ended.remote_file)
+                    else:
+                        logger.warning(
+                            "could not remove temp PBX recording %s",
+                            ended.remote_file,
+                        )
+                except Exception:
+                    logger.exception(
+                        "failed deleting temp PBX recording %s", ended.remote_file
+                    )
+
+    async def _persist_local_call_record(self, ended: Any) -> None:
+        """Save time/extension/source/text locally — never as the PBX system of record."""
+        from datetime import datetime, timezone
+
+        from server.call_summary import extension_from_channel, save_call_record
+
+        text = (ended.final_text or ended.partial_text or "").strip()
+        try:
+            row = await asyncio.to_thread(
+                save_call_record,
+                text=text,
+                source_phone=ended.caller or "",
+                extension=extension_from_channel(ended.channel)
+                or (ended.connected_line or ""),
+                started_at=ended.started_at,
+                ended_at=datetime.now(timezone.utc).isoformat(),
+                channel=ended.channel,
+                uniqueid=ended.uniqueid,
+                language=self.config.get("summary_language", "he"),
+                extra={
+                    "connected_line": ended.connected_line,
+                    "status": ended.status,
+                    "error": ended.error,
+                },
+            )
+            logger.info(
+                "saved local call record %s ext=%s from=%s chars=%d",
+                row.get("id"),
+                row.get("extension"),
+                row.get("source_phone"),
+                len(text),
+            )
+        except Exception:
+            logger.exception("failed saving local call record for %s", ended.call_id)
+
+    async def _fetch_on_hangup(self, event: dict[str, str]) -> None:
+        # Only pull an explicit recording path from AMI. Guessing
+        # `{uniqueid}.wav` floods errors when Elastix did not record.
+        recording = (
+            event.get("Recording")
+            or event.get("Filename")
+            or event.get("MixMonitorFile")
+            or ""
+        )
+        if not recording:
+            return
+        if not recording.startswith("/"):
+            recording = (
+                f"{self.config['recordings_remote_dir'].rstrip('/')}/{recording}"
+            )
+        await self._fetch_file(recording)
+
+    async def _fetch_file(self, recording: str) -> None:
+        if not recording:
+            return
+        local_name = Path(recording).name
+        local_path = Path(self.config["recordings_local_dir"]) / local_name
+        try:
+            await asyncio.to_thread(
+                fetch_recording_via_ssh,
+                recording,
+                local_path,
+                host=self.config["host"],
+                user=self.config["ssh_user"],
+                port=int(self.config["ssh_port"]),
+                key_path=self.config.get("ssh_key") or "",
+                password=self.config.get("ssh_password") or "",
+            )
+            logger.info("fetched recording via ssh: %s", local_path)
+        except FileNotFoundError:
+            logger.debug("remote recording not present yet: %s", recording)
+        except Exception as exc:
+            logger.warning("fetch failed for %s: %s", recording, exc)
+
+    async def _poll_recordings(self) -> None:
+        poll_s = max(1, int(self.config.get("recordings_poll_s", 5)))
+        while True:
+            try:
+                await self._process_new_recordings()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("recording poll failed")
+            await asyncio.sleep(poll_s)
+
+    async def _process_new_recordings(self) -> None:
+        if not self.config.get("auto_summarize", True):
+            return
+        directory = Path(self.config["recordings_local_dir"])
+        for path in discover_recordings(directory):
+            key = str(path.resolve())
+            if key in self._seen_files:
+                continue
+            # Skip in-progress live .sln files still being written.
+            if path.suffix.lower() == ".sln" and any(
+                s.call.remote_file.endswith(path.name)
+                for s in self._live_by_channel.values()
+            ):
+                continue
+            async with self._lock:
+                if key in self._seen_files:
+                    continue
+                self._seen_files.add(key)
+                try:
+                    row = await asyncio.to_thread(
+                        process_recording,
+                        path,
+                        language=self.config.get(
+                            "summary_language", "he"
+                        ),
+                        metadata={"source": "pbx", "host": self.config["host"]},
+                    )
+                    self.status.summaries_created += 1
+                    if self.ami is not None:
+                        self.ami.status.summaries_created = (
+                            self.status.summaries_created
+                        )
+                    logger.info(
+                        "created call summary %s for %s",
+                        row.get("id"),
+                        path.name,
+                    )
+                except Exception:
+                    self._seen_files.discard(key)
+                    logger.exception("failed summarizing %s", path)
+
+    def snapshot(self) -> dict[str, Any]:
+        ami_status = self.ami.status if self.ami is not None else self.status
+        return {
+            "enabled": bool(self.config.get("enabled")),
+            "live_stream": bool(self.config.get("live_stream")),
+            "host": self.config.get("host"),
+            "ami_port": self.config.get("ami_port"),
+            "connected": ami_status.connected,
+            "last_error": ami_status.last_error,
+            "events_seen": ami_status.events_seen,
+            "hangups_seen": ami_status.hangups_seen,
+            "summaries_created": self.status.summaries_created,
+            "live_calls": len(self._live_by_channel),
+            "recordings_local_dir": str(self.config.get("recordings_local_dir")),
+            "last_event": ami_status.last_event,
+        }

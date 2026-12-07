@@ -266,6 +266,58 @@ body {
   min-height: 4.5rem;
 }
 
+.live-calls-panel {
+  border: 1px solid var(--line);
+  background: rgba(12, 28, 26, 0.7);
+  border-radius: 18px;
+  padding: 1rem 1.15rem 1.25rem;
+  box-shadow: var(--shadow);
+  animation: rise 800ms ease both;
+}
+
+.live-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.live-calls-list {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.live-call {
+  border-top: 1px solid rgba(61, 214, 198, 0.14);
+  padding-top: 0.75rem;
+}
+
+.live-call:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.live-call-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin-bottom: 0.35rem;
+}
+
+.live-call-text {
+  margin: 0;
+  font-size: clamp(1.05rem, 2.2vw, 1.35rem);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  min-height: 2.5rem;
+}
+
+.live-call-text.pending {
+  color: var(--muted);
+}
+
 .history-panel {
   border: 1px solid var(--line);
   background: rgba(10, 22, 20, 0.55);

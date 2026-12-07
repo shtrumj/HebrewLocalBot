@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from server.crm import (
+    analyze_vibe,
+    extract_subject,
+    list_customers,
+    save_analyzed_call,
+    search_calls,
+)
+from server.db import ensure_db
+from server.settings_store import get_all_settings, update_settings
+
+
+def test_analyze_vibe_and_subject():
+    vibe = analyze_vibe("תודה רבה היה מעולה")
+    assert vibe["label"] == "חיובי"
+    bad = analyze_vibe("יש תקלה חמורה ואני כועס")
+    assert bad["label"] == "שלילי"
+    subject = extract_subject("שלום. יש בעיה בחשבונית של החודש. תודה")
+    assert "חשבונית" in subject or "בעיה" in subject
+
+
+def test_save_call_learns_customer_and_search(tmp_path: Path):
+    db = tmp_path / "t.db"
+    ensure_db(db)
+    row = save_analyzed_call(
+        started_at="2026-12-07T05:00:00+00:00",
+        ended_at="2026-12-07T05:05:00+00:00",
+        extension="100",
+        source_phone="052-1234567",
+        channel="SIP/100-1",
+        uniqueid="1.1",
+        transcript="שלום שמי יונתן. יש תקלה באינטרנט ולא עובד.",
+        language="he",
+        path=db,
+    )
+    assert row["subject"]
+    assert row["source_phone"] == "0521234567"
+    assert row["vibe_label"] in {"שלילי", "ניטרלי", "חיובי"}
+
+    found = search_calls(q="אינטרנט", path=db)
+    assert len(found) == 1
+    assert found[0]["extension"] == "100"
+
+    by_subject = search_calls(subject="תקלה", path=db)
+    assert len(by_subject) >= 1
+
+    customers = list_customers(q="052", path=db)
+    assert len(customers) == 1
+    assert "0521234567" in (customers[0].get("phones") or "")
+
+
+def test_settings_roundtrip(tmp_path: Path):
+    db = tmp_path / "settings.db"
+    ensure_db(db)
+    all_settings = get_all_settings(path=db)
+    assert "models" in all_settings["groups"]
+    assert "pbx" in all_settings["groups"]
+    updated = update_settings(
+        {"whisper_model": "test-model", "asterisk_host": "15.21.17.199"},
+        path=db,
+    )
+    assert updated["flat"]["whisper_model"] == "test-model"
+    assert updated["flat"]["asterisk_host"] == "15.21.17.199"

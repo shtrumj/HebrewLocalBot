@@ -1090,3 +1090,155 @@ replyEl.classList.add("placeholder");
 drawLevel(0);
 refreshMicrophones({ requestPermission: false });
 loadHistory();
+
+/* ---- Live PBX call transcripts ---- */
+const liveCallsStatus = document.getElementById("liveCallsStatus");
+const liveCallsEmpty = document.getElementById("liveCallsEmpty");
+const liveCallsList = document.getElementById("liveCallsList");
+const liveCallCards = new Map();
+let liveCallsWs = null;
+let liveCallsRetryMs = 1500;
+
+function setLiveCallsStatus(text, mode = "") {
+  if (!liveCallsStatus) return;
+  liveCallsStatus.textContent = text;
+  liveCallsStatus.className = mode ? `status ${mode}` : "status";
+}
+
+function renderLiveCall(call) {
+  if (!liveCallsList || !call?.call_id) return;
+  liveCallsEmpty?.classList.add("hidden");
+  if (liveCallsEmpty) liveCallsEmpty.style.display = "none";
+
+  let card = liveCallCards.get(call.call_id);
+  if (!card) {
+    card = document.createElement("article");
+    card.className = "live-call";
+    card.dataset.callId = call.call_id;
+    card.innerHTML = `
+      <div class="live-call-meta">
+        <span class="live-call-who"></span>
+        <span class="live-call-state"></span>
+      </div>
+      <p class="live-call-text pending" dir="auto"></p>
+    `;
+    liveCallsList.prepend(card);
+    liveCallCards.set(call.call_id, card);
+  }
+
+  const who = card.querySelector(".live-call-who");
+  const state = card.querySelector(".live-call-state");
+  const textEl = card.querySelector(".live-call-text");
+  const caller = call.caller || call.channel || call.call_id;
+  const dest = call.connected_line ? ` → ${call.connected_line}` : "";
+  who.textContent = `${caller}${dest}`;
+  state.textContent =
+    call.status === "live"
+      ? "חי"
+      : call.status === "ended"
+        ? "הסתיים"
+        : call.status === "error"
+          ? "שגיאה"
+          : "מתחיל…";
+  const text = call.text || call.partial_text || call.final_text || "";
+  if (text) {
+    textEl.textContent = text;
+    textEl.classList.remove("pending");
+  } else {
+    textEl.textContent = "מקשיב לשיחה…";
+    textEl.classList.add("pending");
+  }
+}
+
+function applyLiveSnapshot(calls) {
+  if (!Array.isArray(calls) || !calls.length) {
+    if (liveCallsEmpty) liveCallsEmpty.style.display = "";
+    return;
+  }
+  for (const call of calls) renderLiveCall(call);
+}
+
+let livePollTimer = null;
+
+function handleLiveMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "snapshot") {
+    applyLiveSnapshot(msg.calls || []);
+    const n = (msg.calls || []).filter((c) => c.status === "live" || c.status === "starting").length;
+    setLiveCallsStatus(n ? `${n} שיחות חיות` : "ממתין לשיחות", "live");
+  } else if (msg.type === "call_started" || msg.type === "call_live" || msg.type === "call_ended") {
+    renderLiveCall(msg.call);
+    if (msg.type === "call_ended") {
+      setLiveCallsStatus("שיחה הסתיימה — ממתין להבא", "live");
+    } else {
+      setLiveCallsStatus("שיחה חיה", "live");
+    }
+  } else if (msg.type === "partial" || msg.type === "final") {
+    renderLiveCall(msg.call || { call_id: msg.call_id, text: msg.text, status: "live" });
+    setLiveCallsStatus("מתמלל בזמן אמת", "live");
+  }
+}
+
+async function pollLiveCallsOnce() {
+  try {
+    const res = await fetch("/api/calls/live");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    handleLiveMessage({ type: "snapshot", calls: data.items || [] });
+  } catch (_) {
+    setLiveCallsStatus("ממתין לשרת…", "busy");
+  }
+}
+
+function startLivePolling() {
+  if (livePollTimer) return;
+  setLiveCallsStatus("שידור חי דרך HTTP…", "busy");
+  pollLiveCallsOnce();
+  livePollTimer = setInterval(pollLiveCallsOnce, 1500);
+}
+
+function stopLivePolling() {
+  if (!livePollTimer) return;
+  clearInterval(livePollTimer);
+  livePollTimer = null;
+}
+
+function connectLiveCallsWs() {
+  if (!liveCallsStatus) return;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const url = `${proto}://${location.host}/ws/live-calls`;
+  setLiveCallsStatus("מתחבר ל-PBX…", "busy");
+  try {
+    liveCallsWs?.close();
+  } catch (_) {}
+  liveCallsWs = new WebSocket(url);
+  liveCallsWs.addEventListener("open", () => {
+    liveCallsRetryMs = 1500;
+    stopLivePolling();
+    setLiveCallsStatus("ממתין לשיחות", "live");
+    liveCallsWs.send(JSON.stringify({ type: "ping" }));
+  });
+  liveCallsWs.addEventListener("message", (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    handleLiveMessage(msg);
+  });
+  liveCallsWs.addEventListener("close", () => {
+    startLivePolling();
+    setLiveCallsStatus("נותק — מתחבר מחדש…", "busy");
+    setTimeout(connectLiveCallsWs, liveCallsRetryMs);
+    liveCallsRetryMs = Math.min(liveCallsRetryMs * 1.6, 10000);
+  });
+  liveCallsWs.addEventListener("error", () => {
+    startLivePolling();
+    try {
+      liveCallsWs.close();
+    } catch (_) {}
+  });
+}
+
+connectLiveCallsWs();

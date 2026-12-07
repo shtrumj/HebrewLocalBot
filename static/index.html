@@ -10,7 +10,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/styles.css?v=11" />
+    <link rel="stylesheet" href="/static/styles.css?v=13" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -19,6 +19,7 @@
         <p class="brand-mark">WhisperASR</p>
         <h1>שיחה קולית חיה</h1>
         <p class="lede">דבר באופן חופשי — כשתסיים משפט, המערכת תענה ותמשיך להקשיב.</p>
+        <p class="lede"><a href="/admin" style="color: var(--accent)">מרכז ניהול · הגדרות · שיחות · לקוחות</a></p>
       </header>
 
       <section class="controls" aria-label="Recording controls">
@@ -84,6 +85,15 @@
         <p id="reply" class="transcript reply" dir="auto">התשובה הקולית תופיע כאן…</p>
       </section>
 
+      <section class="live-calls-panel" aria-label="Live PBX calls" aria-live="polite">
+        <div class="panel-head">
+          <span class="panel-label">שיחות PBX חיות</span>
+          <span id="liveCallsStatus" class="status">מתחבר ל-PBX…</span>
+        </div>
+        <p id="liveCallsEmpty" class="live-empty">ממתין לשיחה שנענית במרכזייה — התמליל יופיע כאן בזמן אמת.</p>
+        <div id="liveCallsList" class="live-calls-list"></div>
+      </section>
+
       <section class="history-panel" aria-label="Conversation history">
         <div class="panel-head">
           <span class="panel-label">היסטוריה לחקירה</span>
@@ -92,6 +102,6 @@
         <div id="historyList" class="history-list"></div>
       </section>
     </main>
-    <script src="/static/app.js?v=11" type="module"></script>
+    <script src="/static/app.js?v=13" type="module"></script>
   </body>
 </html>

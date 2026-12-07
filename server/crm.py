@@ -1,0 +1,528 @@
+"""CRM learning from PBX transcripts: customers, contacts, subjects, vibe, problems."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from server.db import connect, row_to_dict
+
+logger = logging.getLogger(__name__)
+
+POSITIVE = (
+    "תודה",
+    "מעולה",
+    "יופי",
+    "סבבה",
+    "אש",
+    "נהדר",
+    "מצוין",
+    "שמח",
+    "thanks",
+    "great",
+    "perfect",
+    "awesome",
+)
+NEGATIVE = (
+    "כועס",
+    "עצבני",
+    "גרוע",
+    "בעיה",
+    "תקלה",
+    "לא עובד",
+    "מאוכזב",
+    "תביעה",
+    "לבטל",
+    "angry",
+    "terrible",
+    "broken",
+    "urgent",
+    "complaint",
+)
+PROBLEM_HINTS = (
+    "תקלה",
+    "לא עובד",
+    "בעיה",
+    "שגיאה",
+    "נתק",
+    "אינטרנט",
+    "חשבונית",
+    "תשלום",
+    "משלוח",
+    "איחור",
+    "ביטול",
+    "החזר",
+    "תמיכה",
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_phone(phone: str) -> str:
+    digits = re.sub(r"\D+", "", phone or "")
+    if digits.startswith("972") and len(digits) >= 11:
+        digits = "0" + digits[3:]
+    return digits
+
+
+def normalize_problem(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return cleaned[:120]
+
+
+def analyze_vibe(transcript: str) -> dict[str, Any]:
+    text = (transcript or "").lower()
+    pos = sum(1 for w in POSITIVE if w in text)
+    neg = sum(1 for w in NEGATIVE if w in text)
+    score = 0.0
+    if pos or neg:
+        score = (pos - neg) / max(pos + neg, 1)
+    if score >= 0.35:
+        label = "חיובי"
+    elif score <= -0.35:
+        label = "שלילי"
+    else:
+        label = "ניטרלי"
+    return {"score": round(score, 3), "label": label, "positive_hits": pos, "negative_hits": neg}
+
+
+def extract_subject(transcript: str, language: str = "he") -> str:
+    text = re.sub(r"\s+", " ", (transcript or "").strip())
+    if not text:
+        return "שיחה ללא תוכן" if language == "he" else "Empty call"
+    parts = [part.strip(" -–—") for part in re.split(r"[.!?؟\n]+", text) if part.strip()]
+    # Prefer a sentence that looks like the actual issue/request.
+    for part in parts:
+        low = part.lower()
+        if len(part) >= 8 and any(hint in low for hint in PROBLEM_HINTS):
+            return part[:80]
+    for part in parts:
+        if len(part) >= 12 and part not in {"שלום", "hello", "hi"}:
+            return part[:80]
+    for part in parts:
+        if len(part) >= 8:
+            return part[:80]
+    return text[:80]
+
+
+def extract_customer_name(transcript: str) -> str:
+    patterns = [
+        r"(?:שמי|שמי הוא|אני)\s+([א-ת]{2,}(?:\s+[א-ת]{2,}){0,2})",
+        r"(?:my name is|this is)\s+([A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){0,2})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, transcript or "", flags=re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def extract_problems(transcript: str) -> list[str]:
+    text = transcript or ""
+    found: list[str] = []
+    for hint in PROBLEM_HINTS:
+        if hint in text.lower():
+            # Grab a short window around the hint.
+            idx = text.lower().find(hint)
+            window = text[max(0, idx - 20) : idx + 60].strip()
+            window = re.sub(r"\s+", " ", window)
+            if window and window not in found:
+                found.append(window[:100])
+    return found[:5]
+
+
+def find_customer_by_phone(phone: str, path: Path | None = None) -> Optional[dict]:
+    norm = normalize_phone(phone)
+    if not norm:
+        return None
+    with connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT c.* FROM customers c
+            JOIN contacts ct ON ct.customer_id = c.id
+            WHERE ct.phone = ?
+            LIMIT 1
+            """,
+            (norm,),
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def upsert_customer_from_call(
+    *,
+    source_phone: str,
+    transcript: str,
+    path: Path | None = None,
+) -> Optional[dict]:
+    phone = normalize_phone(source_phone)
+    if not phone:
+        return None
+    name = extract_customer_name(transcript)
+    existing = find_customer_by_phone(phone, path=path)
+    now = _now()
+    with connect(path) as conn:
+        if existing:
+            customer_id = existing["id"]
+            if name and not existing.get("name"):
+                conn.execute(
+                    "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
+                    (name, now, customer_id),
+                )
+            conn.execute(
+                "UPDATE customers SET call_count = call_count + 1, updated_at = ? WHERE id = ?",
+                (now, customer_id),
+            )
+        else:
+            customer_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO customers(id, name, company, notes, vibe_avg, vibe_count, call_count, created_at, updated_at)
+                VALUES (?, ?, '', '', 0, 0, 1, ?, ?)
+                """,
+                (customer_id, name or f"לקוח {phone[-4:]}", now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO contacts(id, customer_id, phone, label, is_primary, created_at)
+                VALUES (?, ?, ?, 'ראשי', 1, ?)
+                """,
+                (str(uuid.uuid4()), customer_id, phone, now),
+            )
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def update_customer_vibe(customer_id: str, vibe_score: float, path: Path | None = None) -> None:
+    with connect(path) as conn:
+        row = conn.execute(
+            "SELECT vibe_avg, vibe_count FROM customers WHERE id = ?",
+            (customer_id,),
+        ).fetchone()
+        if row is None:
+            return
+        count = int(row["vibe_count"]) + 1
+        avg = ((float(row["vibe_avg"]) * int(row["vibe_count"])) + float(vibe_score)) / count
+        conn.execute(
+            "UPDATE customers SET vibe_avg = ?, vibe_count = ?, updated_at = ? WHERE id = ?",
+            (avg, count, _now(), customer_id),
+        )
+
+
+def record_problems(
+    *,
+    customer_id: Optional[str],
+    call_id: str,
+    problems: list[str],
+    path: Path | None = None,
+) -> list[dict]:
+    now = _now()
+    saved: list[dict] = []
+    with connect(path) as conn:
+        for title in problems:
+            norm = normalize_problem(title)
+            if not norm:
+                continue
+            existing = conn.execute(
+                """
+                SELECT * FROM problems
+                WHERE normalized = ? AND IFNULL(customer_id, '') = IFNULL(?, '')
+                """,
+                (norm, customer_id),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE problems
+                    SET occurrence_count = occurrence_count + 1,
+                        last_seen_at = ?,
+                        example_call_id = ?
+                    WHERE id = ?
+                    """,
+                    (now, call_id, existing["id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM problems WHERE id = ?", (existing["id"],)
+                ).fetchone()
+            else:
+                pid = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO problems(id, customer_id, title, normalized, occurrence_count, last_seen_at, first_seen_at, example_call_id)
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (pid, customer_id, title, norm, now, now, call_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM problems WHERE id = ?", (pid,)
+                ).fetchone()
+            saved.append(row_to_dict(row) or {})
+    return saved
+
+
+def save_analyzed_call(
+    *,
+    call_id: str | None = None,
+    started_at: str,
+    ended_at: str,
+    extension: str = "",
+    source_phone: str = "",
+    channel: str = "",
+    uniqueid: str = "",
+    transcript: str = "",
+    summary: str = "",
+    language: str = "he",
+    path: Path | None = None,
+) -> dict:
+    """Persist call + learn customer/contact/subject/vibe/problems."""
+    cid = call_id or str(uuid.uuid4())
+    subject = extract_subject(transcript, language=language)
+    vibe = analyze_vibe(transcript)
+    customer = upsert_customer_from_call(
+        source_phone=source_phone, transcript=transcript, path=path
+    )
+    customer_id = customer["id"] if customer else None
+    if customer_id:
+        update_customer_vibe(customer_id, vibe["score"], path=path)
+
+    tags = []
+    if vibe["label"] == "שלילי":
+        tags.append("tone:negative")
+    elif vibe["label"] == "חיובי":
+        tags.append("tone:positive")
+    problems = extract_problems(transcript)
+    if problems:
+        tags.append("has_problem")
+
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO calls(
+              id, started_at, ended_at, extension, source_phone, channel, uniqueid,
+              customer_id, subject, transcript, summary, vibe_score, vibe_label,
+              language, tags, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              ended_at=excluded.ended_at,
+              subject=excluded.subject,
+              transcript=excluded.transcript,
+              summary=excluded.summary,
+              vibe_score=excluded.vibe_score,
+              vibe_label=excluded.vibe_label,
+              tags=excluded.tags
+            """,
+            (
+                cid,
+                started_at,
+                ended_at,
+                extension,
+                normalize_phone(source_phone),
+                channel,
+                uniqueid,
+                customer_id,
+                subject,
+                transcript,
+                summary,
+                vibe["score"],
+                vibe["label"],
+                language,
+                json.dumps(tags, ensure_ascii=False),
+                _now(),
+            ),
+        )
+    record_problems(
+        customer_id=customer_id, call_id=cid, problems=problems, path=path
+    )
+    maybe_write_insights(path=path)
+    return get_call(cid, path=path) or {"id": cid}
+
+
+def maybe_write_insights(path: Path | None = None) -> None:
+    """Create lightweight recurring-problem insights for the admin dashboard."""
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT title, SUM(occurrence_count) AS total
+            FROM problems
+            GROUP BY normalized
+            HAVING total >= 2
+            ORDER BY total DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        for row in rows:
+            title = f"בעיה חוזרת: {row['title']}"
+            exists = conn.execute(
+                "SELECT id FROM insights WHERE kind = 'recurring_problem' AND title = ?",
+                (title,),
+            ).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                """
+                INSERT INTO insights(id, kind, title, detail, score, created_at, payload)
+                VALUES (?, 'recurring_problem', ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    title,
+                    f"הופיעה {row['total']} פעמים בשיחות",
+                    float(row["total"]),
+                    _now(),
+                    json.dumps({"count": row["total"]}, ensure_ascii=False),
+                ),
+            )
+
+
+def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
+    with connect(path) as conn:
+        row = conn.execute(
+            """
+            SELECT calls.*, customers.name AS customer_name, customers.company AS customer_company
+            FROM calls
+            LEFT JOIN customers ON customers.id = calls.customer_id
+            WHERE calls.id = ?
+            """,
+            (call_id,),
+        ).fetchone()
+    data = row_to_dict(row)
+    if data and isinstance(data.get("tags"), str):
+        try:
+            data["tags"] = json.loads(data["tags"])
+        except json.JSONDecodeError:
+            data["tags"] = []
+    return data
+
+
+def search_calls(
+    *,
+    q: str = "",
+    customer: str = "",
+    phone: str = "",
+    subject: str = "",
+    extension: str = "",
+    vibe: str = "",
+    limit: int = 50,
+    path: Path | None = None,
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if q:
+        clauses.append(
+            "(calls.transcript LIKE ? OR calls.subject LIKE ? OR calls.summary LIKE ? OR calls.source_phone LIKE ? OR customers.name LIKE ?)"
+        )
+        like = f"%{q}%"
+        params.extend([like, like, like, like, like])
+    if customer:
+        clauses.append("(customers.name LIKE ? OR customers.company LIKE ?)")
+        like = f"%{customer}%"
+        params.extend([like, like])
+    if phone:
+        clauses.append("calls.source_phone LIKE ?")
+        params.append(f"%{normalize_phone(phone)}%")
+    if subject:
+        clauses.append("calls.subject LIKE ?")
+        params.append(f"%{subject}%")
+    if extension:
+        clauses.append("calls.extension LIKE ?")
+        params.append(f"%{extension}%")
+    if vibe:
+        clauses.append("calls.vibe_label = ?")
+        params.append(vibe)
+
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = f"""
+        SELECT calls.*, customers.name AS customer_name, customers.company AS customer_company
+        FROM calls
+        LEFT JOIN customers ON customers.id = calls.customer_id
+        {where}
+        ORDER BY calls.started_at DESC
+        LIMIT ?
+    """
+    params.append(max(1, min(int(limit), 500)))
+    with connect(path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    out = []
+    for row in rows:
+        item = row_to_dict(row) or {}
+        try:
+            item["tags"] = json.loads(item.get("tags") or "[]")
+        except json.JSONDecodeError:
+            item["tags"] = []
+        out.append(item)
+    return out
+
+
+def list_customers(q: str = "", limit: int = 100, path: Path | None = None) -> list[dict]:
+    params: list[Any] = []
+    where = ""
+    if q:
+        where = "WHERE customers.name LIKE ? OR customers.company LIKE ? OR contacts.phone LIKE ?"
+        like = f"%{q}%"
+        params.extend([like, like, f"%{normalize_phone(q)}%"])
+    sql = f"""
+        SELECT customers.*,
+               GROUP_CONCAT(contacts.phone, ',') AS phones
+        FROM customers
+        LEFT JOIN contacts ON contacts.customer_id = customers.id
+        {where}
+        GROUP BY customers.id
+        ORDER BY customers.updated_at DESC
+        LIMIT ?
+    """
+    params.append(max(1, min(int(limit), 500)))
+    with connect(path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [row_to_dict(row) or {} for row in rows]
+
+
+def list_problems(limit: int = 50, path: Path | None = None) -> list[dict]:
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT problems.*, customers.name AS customer_name
+            FROM problems
+            LEFT JOIN customers ON customers.id = problems.customer_id
+            ORDER BY problems.occurrence_count DESC, problems.last_seen_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(int(limit), 200)),),
+        ).fetchall()
+    return [row_to_dict(row) or {} for row in rows]
+
+
+def list_insights(limit: int = 20, path: Path | None = None) -> list[dict]:
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM insights
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(int(limit), 100)),),
+        ).fetchall()
+    return [row_to_dict(row) or {} for row in rows]
+
+
+def dashboard_stats(path: Path | None = None) -> dict[str, Any]:
+    with connect(path) as conn:
+        calls = conn.execute("SELECT COUNT(*) AS n FROM calls").fetchone()["n"]
+        customers = conn.execute("SELECT COUNT(*) AS n FROM customers").fetchone()["n"]
+        problems = conn.execute("SELECT COUNT(*) AS n FROM problems").fetchone()["n"]
+        neg = conn.execute(
+            "SELECT COUNT(*) AS n FROM calls WHERE vibe_label = 'שלילי'"
+        ).fetchone()["n"]
+    return {
+        "calls": calls,
+        "customers": customers,
+        "problems": problems,
+        "negative_calls": neg,
+    }

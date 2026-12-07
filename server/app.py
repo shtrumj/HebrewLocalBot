@@ -16,9 +16,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from server.assistant import generate_reply, reply_meter, resolve_llm_config
-from server.config import DEFAULT_LANGUAGE, MIN_RMS, MODEL, load_credentials
+from server.asterisk_ami import CallSummaryService
+from server.call_summary import list_summaries, process_recording, summarize_transcript
+from server.config import (
+    DEFAULT_LANGUAGE,
+    MIN_RMS,
+    MODEL,
+    load_asterisk_config,
+    load_credentials,
+    load_dotenv,
+)
+from server.crm import (
+    dashboard_stats,
+    get_call,
+    list_customers,
+    list_insights,
+    list_problems,
+    search_calls,
+)
+from server.db import ensure_db
+from server.live_calls import live_hub
 from server.history import list_turns, save_turn, update_turn
 from server.performance import PerformanceMeter
+from server.settings_store import get_all_settings, seed_settings, settings_meta, update_settings
 from server.streaming import StreamingSession, TranscriptUpdate, warmup_model
 from server.blue_tts import blue_available, get_blue_client, list_blue_voices
 from server.tts import default_voice_for_language, resolve_engine, synthesize_speech
@@ -28,9 +48,12 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT / "static"
 
+load_dotenv()
+
 meter = PerformanceMeter()
 executor = ThreadPoolExecutor(max_workers=1)
 reply_executor = ThreadPoolExecutor(max_workers=2)
+call_summary_service = CallSummaryService()
 
 app = FastAPI(title="WhisperASR Streaming", version="0.1.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -38,6 +61,9 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    ensure_db()
+    seed_settings()
+    await call_summary_service.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
         logger.info("skipping model warmup")
         return
@@ -55,19 +81,185 @@ async def on_startup() -> None:
         await loop.run_in_executor(reply_executor, get_blue_client().start)
 
 
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    await call_summary_service.stop()
+
+
 @app.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/admin")
+async def admin() -> FileResponse:
+    return FileResponse(STATIC_DIR / "admin.html")
+
+
+@app.get("/api/admin/settings")
+async def admin_settings_get() -> dict:
+    return {**get_all_settings(), "meta": settings_meta()}
+
+
+class SettingsUpdateRequest(BaseModel):
+    values: dict = Field(default_factory=dict)
+
+
+@app.put("/api/admin/settings")
+async def admin_settings_put(body: SettingsUpdateRequest) -> dict:
+    return {**update_settings(body.values or {}), "meta": settings_meta()}
+
+
+@app.get("/api/admin/dashboard")
+async def admin_dashboard() -> dict:
+    return {
+        "stats": dashboard_stats(),
+        "insights": list_insights(limit=10),
+        "top_problems": list_problems(limit=10),
+        "asterisk": call_summary_service.snapshot(),
+    }
+
+
+@app.get("/api/admin/calls")
+async def admin_calls(
+    q: str = "",
+    customer: str = "",
+    phone: str = "",
+    subject: str = "",
+    extension: str = "",
+    vibe: str = "",
+    limit: int = 50,
+) -> dict:
+    rows = search_calls(
+        q=q,
+        customer=customer,
+        phone=phone,
+        subject=subject,
+        extension=extension,
+        vibe=vibe,
+        limit=limit,
+    )
+    return {"count": len(rows), "items": rows}
+
+
+@app.get("/api/admin/calls/{call_id}")
+async def admin_call_detail(call_id: str) -> dict:
+    row = get_call(call_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="call not found")
+    return row
+
+
+@app.get("/api/admin/customers")
+async def admin_customers(q: str = "", limit: int = 100) -> dict:
+    rows = list_customers(q=q, limit=limit)
+    return {"count": len(rows), "items": rows}
+
+
+@app.get("/api/admin/problems")
+async def admin_problems(limit: int = 50) -> dict:
+    rows = list_problems(limit=limit)
+    return {"count": len(rows), "items": rows}
+
+
 @app.get("/api/health")
 async def health() -> dict:
     creds = load_credentials()
+    pbx = call_summary_service.snapshot()
     return {
         "status": "ok",
         "model": creds.get("model", MODEL),
         "language": creds.get("language", DEFAULT_LANGUAGE),
+        "asterisk": {
+            "enabled": pbx["enabled"],
+            "host": pbx["host"],
+            "connected": pbx["connected"],
+            "live_stream": pbx.get("live_stream", False),
+            "live_calls": pbx.get("live_calls", 0),
+        },
     }
+
+
+@app.get("/api/asterisk/status")
+async def asterisk_status() -> dict:
+    cfg = load_asterisk_config()
+    snap = call_summary_service.snapshot()
+    return {
+        **snap,
+        "ami_user": cfg.get("ami_user"),
+        "ssh_enabled": cfg.get("ssh_enabled"),
+        "auto_summarize": cfg.get("auto_summarize"),
+    }
+
+
+@app.get("/api/calls/summaries")
+async def call_summaries(limit: int = 50) -> dict:
+    rows = list_summaries(limit=max(1, min(limit, 200)))
+    return {"count": len(rows), "items": rows}
+
+
+@app.get("/api/calls/live")
+async def live_calls() -> dict:
+    calls = live_hub.list_calls()
+    return {"count": len(calls), "items": calls}
+
+
+@app.websocket("/ws/live-calls")
+async def ws_live_calls(websocket: WebSocket) -> None:
+    await websocket.accept()
+    await live_hub.subscribe(websocket)
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            # Keepalive / ignore client chatter; snapshots are pushed from hub.
+            text = message.get("text")
+            if text:
+                try:
+                    payload = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if payload.get("type") == "ping":
+                    await websocket.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        live_hub.unsubscribe(websocket)
+
+
+class CallSummarizeRequest(BaseModel):
+    text: str = Field(default="", max_length=50_000)
+    language: str = Field(default=DEFAULT_LANGUAGE, max_length=16)
+    path: Optional[str] = Field(default=None, max_length=1024)
+
+
+@app.post("/api/calls/summarize")
+async def summarize_call(body: CallSummarizeRequest) -> dict:
+    language = body.language or DEFAULT_LANGUAGE
+    loop = asyncio.get_running_loop()
+    if body.path:
+        audio_path = Path(body.path)
+        if not audio_path.is_absolute():
+            audio_path = ROOT / audio_path
+        if not audio_path.exists():
+            raise HTTPException(status_code=404, detail="recording not found")
+        row = await loop.run_in_executor(
+            reply_executor,
+            lambda: process_recording(
+                audio_path,
+                language=language,
+                metadata={"source": "api"},
+            ),
+        )
+        return row
+    if not body.text.strip():
+        raise HTTPException(status_code=400, detail="text or path required")
+    result = await loop.run_in_executor(
+        reply_executor,
+        lambda: summarize_transcript(body.text, language=language),
+    )
+    return result
 
 
 @app.get("/api/metrics")
