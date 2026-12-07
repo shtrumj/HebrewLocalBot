@@ -410,6 +410,6 @@ def warmup_model(model: str = MODEL, language: str = DEFAULT_LANGUAGE) -> None:
 
 
 def _default_transcribe(audio: np.ndarray, **kwargs) -> dict:
-    import mlx_whisper
+    from server.asr_train.inference import transcribe_with_active_model
 
-    return mlx_whisper.transcribe(audio, **kwargs)
+    return transcribe_with_active_model(audio, **kwargs)

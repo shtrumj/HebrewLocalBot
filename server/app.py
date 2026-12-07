@@ -43,6 +43,13 @@ from server.lexicon_store import (
     list_terms,
     update_term,
 )
+from server.corrections import (
+    apply_correction,
+    correction_stats,
+    ensure_corrections_table,
+    latest_train_job,
+    list_corrections,
+)
 from server.db import ensure_db
 from server.live_calls import live_hub
 from server.voice_catalog import audio_path, list_catalog_calls, load_manifest, load_segments
@@ -73,6 +80,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 async def on_startup() -> None:
     ensure_db()
     ensure_lexicon_table()
+    ensure_corrections_table()
     seed_settings()
     await call_summary_service.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
@@ -296,6 +304,152 @@ async def admin_lexicon_delete(term_id: str) -> dict:
     if not ok:
         raise HTTPException(status_code=404, detail="term not found")
     return {"ok": True, "id": term_id}
+
+
+class CorrectionRequest(BaseModel):
+    text: str
+    speaker: str = "agent"
+    t0: float = 0.0
+    t1: float = 0.0
+    segment_index: Optional[int] = None
+
+
+@app.post("/api/calls/{call_id}/corrections")
+async def call_correction(call_id: str, body: CorrectionRequest) -> dict:
+    try:
+        return await asyncio.to_thread(
+            apply_correction,
+            call_id,
+            text=body.text,
+            speaker=body.speaker,
+            t0=body.t0,
+            t1=body.t1,
+            segment_index=body.segment_index,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("correction failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/corrections")
+async def admin_corrections(call_id: str = "", limit: int = 200) -> dict:
+    rows = list_corrections(call_id=call_id, limit=limit)
+    stats = correction_stats()
+    return {"count": len(rows), "items": rows, "stats": stats}
+
+
+@app.get("/api/admin/asr/train")
+async def admin_asr_train_status() -> dict:
+    from server.asr_train.inference import active_adapter_path
+    from server.asr_train.train import training_busy
+
+    return {
+        "stats": correction_stats(),
+        "job": latest_train_job(),
+        "busy": training_busy(),
+        "active_adapter": active_adapter_path(),
+    }
+
+
+@app.post("/api/admin/asr/train")
+async def admin_asr_train_start() -> dict:
+    from server.asr_train.train import start_train_job
+
+    try:
+        return start_train_job()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("ASR train failed to start")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/asr/adapter/clear")
+async def admin_asr_adapter_clear() -> dict:
+    from server.asr_train.inference import clear_active_adapter
+
+    clear_active_adapter()
+    return {"ok": True, "active_adapter": ""}
+
+
+@app.post("/api/calls/{call_id}/compare-elevenlabs")
+async def call_compare_elevenlabs(call_id: str, force: bool = False) -> dict:
+    """Diff local transcript vs ElevenLabs Scribe v3 for gold review."""
+    from server.asr_diff import find_deltas
+
+    try:
+        return await asyncio.to_thread(find_deltas, call_id, force_scribe=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("elevenlabs compare failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/calls/{call_id}/delta-audio")
+async def call_delta_audio(
+    call_id: str, t0: float = 0.0, t1: float = 1.0
+) -> FileResponse:
+    from server.asr_diff import cut_listen_clip
+
+    try:
+        path = await asyncio.to_thread(cut_listen_clip, call_id, t0, t1)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path, media_type="audio/wav", filename=f"{call_id}-delta.wav")
+
+
+class DeltaResolveRequest(BaseModel):
+    choice: str
+    ours: str = ""
+    theirs: str = ""
+    t0: float = 0.0
+    t1: float = 0.0
+    speaker: str = "agent"
+    custom_text: str = ""
+
+
+@app.post("/api/calls/{call_id}/deltas/resolve")
+async def call_delta_resolve(call_id: str, body: DeltaResolveRequest) -> dict:
+    from server.asr_diff import resolve_delta
+
+    try:
+        return await asyncio.to_thread(
+            resolve_delta,
+            call_id,
+            choice=body.choice,
+            ours=body.ours,
+            theirs=body.theirs,
+            t0=body.t0,
+            t1=body.t1,
+            speaker=body.speaker,
+            custom_text=body.custom_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("delta resolve failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/corrections/{correction_id}/audio")
+async def admin_correction_audio(correction_id: str) -> FileResponse:
+    rows = list_corrections(limit=5000)
+    match = next((r for r in rows if r.get("id") == correction_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail="correction not found")
+    clip = Path(match.get("clip_path") or "")
+    if not clip.is_absolute():
+        clip = ROOT / clip
+    if not clip.exists():
+        raise HTTPException(status_code=404, detail="clip not found")
+    return FileResponse(clip, media_type="audio/wav", filename=f"{correction_id}.wav")
 
 
 @app.get("/api/admin/problems")

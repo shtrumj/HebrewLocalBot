@@ -104,6 +104,38 @@ def test_ma_nishma_not_ma_shalom():
     assert "מה שלומך" in keep
 
 
+def test_choose_spoken_span_keeps_a_confident_word_and_replaces_a_non_word():
+    from server.asr_enhance import choose_spoken_span
+
+    def real(word: str) -> bool:
+        return word.strip("?.!,") != "זייץ"
+
+    kept = choose_spoken_span(
+        [{"text": "איפה", "probability": 0.9}],
+        [[{"text": "אצל", "probability": 0.4}]],
+        real_word=real,
+    )
+    assert kept[0]["text"] == "איפה"
+
+    replaced = choose_spoken_span(
+        [{"text": "זייץ", "probability": 0.8}],
+        [
+            [{"text": "יצא", "probability": 0.45}],
+            [{"text": "זה", "probability": 0.82}, {"text": "יהיה", "probability": 0.8}],
+        ],
+        real_word=real,
+    )
+    assert [word["text"] for word in replaced] == ["זה", "יהיה"]
+
+
+def test_ziyetz_is_not_a_whole_hebrew_word():
+    from server.asr_enhance import is_whole_hebrew_word
+
+    assert is_whole_hebrew_word("זייץ") is False
+    assert is_whole_hebrew_word("יהיה") is True
+    assert is_whole_hebrew_word("איפה") is True
+
+
 def test_context_neighbor_only_confusable_weak_fit():
     assert confusable_substitution("אלו", "הלו")
     assert not confusable_substitution("אלו", "אוו")

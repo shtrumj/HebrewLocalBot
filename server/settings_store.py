@@ -22,6 +22,8 @@ SETTINGS_GROUPS = {
         "tts_voice",
         "anthropic_api_key",
         "gemini_api_key",
+        "asr_active_adapter",
+        "elevenlabs_api_key",
     ],
     "pbx": [
         "asterisk_enabled",
@@ -72,6 +74,8 @@ def _defaults() -> dict[str, str]:
             or os.getenv("GOOGLE_API_KEY")
             or ""
         ),
+        "asr_active_adapter": "",
+        "elevenlabs_api_key": str(os.getenv("ELEVENLABS_API_KEY") or ""),
         "asterisk_enabled": "1" if pbx.get("enabled") else "0",
         "asterisk_host": str(pbx.get("host", "")),
         "asterisk_ami_port": str(pbx.get("ami_port", 5038)),
@@ -140,6 +144,7 @@ def update_settings(values: dict[str, Any], path: Path | None = None) -> dict[st
         "tts_voice": "WHISPER_TTS_VOICE",
         "anthropic_api_key": "ANTHROPIC_API_KEY",
         "gemini_api_key": "GEMINI_API_KEY",
+        "elevenlabs_api_key": "ELEVENLABS_API_KEY",
         "host": "HOST",
         "port": "PORT",
         "asterisk_enabled": "ASTERISK_ENABLED",
@@ -201,6 +206,14 @@ def settings_meta() -> dict[str, Any]:
             "tts_voice": {"label": "TTS voice", "type": "text"},
             "anthropic_api_key": {"label": "Anthropic API key", "type": "password"},
             "gemini_api_key": {"label": "Gemini API key", "type": "password"},
+            "asr_active_adapter": {
+                "label": "ASR LoRA adapter (ריק = מודל בסיס)",
+                "type": "text",
+            },
+            "elevenlabs_api_key": {
+                "label": "ElevenLabs API key (Scribe v3 diff)",
+                "type": "password",
+            },
             "asterisk_enabled": {"label": "Asterisk enabled", "type": "bool"},
             "asterisk_host": {"label": "PBX host", "type": "text"},
             "asterisk_ami_port": {"label": "AMI port", "type": "number"},

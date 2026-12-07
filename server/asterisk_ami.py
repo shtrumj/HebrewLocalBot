@@ -641,6 +641,7 @@ class CallSummaryService:
 
         if ended:
             await self._persist_local_call_record(ended)
+            asyncio.create_task(self._separate_speakers(call_id))
             # Temporary MixMonitor audio is only for live ASR — remove from PBX.
             # Permanent catalog stays under data/voice_catalog/ on this machine.
             if self.config.get("ssh_enabled"):
@@ -712,6 +713,27 @@ class CallSummaryService:
             )
         except Exception:
             logger.exception("failed saving local call record for %s", ended.call_id)
+
+    async def _separate_speakers(self, call_id: str) -> None:
+        """Transcribe the other bridge leg and store both speakers on this call."""
+        try:
+            from server.call_summary import retranscribe_call
+
+            result = await asyncio.to_thread(retranscribe_call, call_id)
+        except Exception:
+            logger.exception("speaker split failed for %s", call_id)
+            return
+        await self._hub.apply_retranscript(
+            call_id,
+            text=result.get("text") or "",
+            segments=list(result.get("segments") or []),
+            audio=result.get("audio") or {},
+        )
+        logger.info(
+            "speaker split saved %s speakers=%s",
+            call_id,
+            result.get("speakers"),
+        )
 
     async def _fetch_on_hangup(self, event: dict[str, str]) -> None:
         # Only pull an explicit recording path from AMI. Guessing

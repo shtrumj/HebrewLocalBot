@@ -14,6 +14,11 @@ const customersResults = document.getElementById("customersResults");
 const customersMsg = document.getElementById("customersMsg");
 const lexiconResults = document.getElementById("lexiconResults");
 const lexiconMsg = document.getElementById("lexiconMsg");
+const correctionsResults = document.getElementById("correctionsResults");
+const correctionsMsg = document.getElementById("correctionsMsg");
+const asrTrainStatus = document.getElementById("asrTrainStatus");
+const asrTrainBtn = document.getElementById("asrTrainBtn");
+const asrAdapterClearBtn = document.getElementById("asrAdapterClearBtn");
 const insightsResults = document.getElementById("insightsResults");
 const problemsResults = document.getElementById("problemsResults");
 
@@ -24,8 +29,12 @@ const callDetailAudio = document.getElementById("callDetailAudio");
 const callDetailSpeakers = document.getElementById("callDetailSpeakers");
 const callDetailRaw = document.getElementById("callDetailRaw");
 const callDetailRetranscribeStatus = document.getElementById("callDetailRetranscribeStatus");
+const callDetailDeltas = document.getElementById("callDetailDeltas");
 const retranscribeBtn = document.getElementById("retranscribeBtn");
+const compareElevenBtn = document.getElementById("compareElevenBtn");
 let activeCallDetailId = "";
+let activeCallDetail = null;
+let activeDeltas = [];
 
 const KIND_LABELS = {
   brand: "מותג",
@@ -200,6 +209,7 @@ function renderCallDetail(call, callId) {
       : "",
     call.subject || "",
     call.status || "",
+    call.vibe_label || "",
     (call.speakers || []).map(speakerLabel).join(" · "),
   ]
     .filter(Boolean)
@@ -240,7 +250,11 @@ function renderCallDetail(call, callId) {
       if (!text) continue;
       const last = turns[turns.length - 1];
       const isFinal = !!seg.final;
-      if (last && last.speaker === speaker) {
+      const gap =
+        last && seg.t0 != null && last.t1 != null
+          ? Number(seg.t0) - Number(last.t1)
+          : 0;
+      if (last && last.speaker === speaker && gap < 0.8) {
         if (!isFinal && !last.final) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
@@ -258,11 +272,16 @@ function renderCallDetail(call, callId) {
         turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
       }
     }
+    activeCallDetail = { ...call, _turns: turns };
+    stopTurnPlayback();
     callDetailSpeakers.innerHTML = turns
       .map(
-        (t) => `
-        <article class="speaker-turn ${t.speaker}">
-          <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
+        (t, index) => `
+        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}">
+          <div class="who-row">
+            <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
+            <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+          </div>
           <p dir="auto">${escapeHtml(t.text)}</p>
         </article>`
       )
@@ -270,36 +289,356 @@ function renderCallDetail(call, callId) {
   } else {
     const text =
       call.text || call.final_text || call.partial_text || call.transcript || "";
+    activeCallDetail = { ...call, _turns: [] };
     callDetailSpeakers.innerHTML = text
       ? `<article class="speaker-turn mixed"><div class="who">משולב</div><p dir="auto">${escapeHtml(text)}</p></article>`
       : `<p class="live-empty">אין תמליל עדיין.</p>`;
   }
   callDetailRaw.textContent =
     call.text || call.final_text || call.partial_text || call.transcript || "";
+  if (callDetailDeltas && !activeDeltas.length) {
+    callDetailDeltas.hidden = true;
+    callDetailDeltas.innerHTML = "";
+  }
 }
+
+function renderDeltas(payload) {
+  if (!callDetailDeltas) return;
+  activeDeltas = Array.isArray(payload?.deltas) ? payload.deltas : [];
+  if (!activeDeltas.length) {
+    callDetailDeltas.hidden = false;
+    callDetailDeltas.innerHTML = `<p class="live-empty">אין פערי תמלול מול ElevenLabs.</p>`;
+    return;
+  }
+  const audioKind = payload?.elevenlabs_audio_kind
+    ? ` · נשלח ל-ElevenLabs: ${payload.elevenlabs_audio_kind}`
+    : "";
+  callDetailDeltas.hidden = false;
+  callDetailDeltas.innerHTML = `
+    <header class="panel-head" style="padding:0">
+      <div>
+        <h3 style="margin:0">פערים מול Scribe v3 · ${activeDeltas.length}${audioKind}</h3>
+        <p style="margin:0.25rem 0 0">האזן ±5 שניות, בחר גרסה או כתוב תיקון ידני לאימון.</p>
+      </div>
+    </header>
+    ${activeDeltas
+      .map((d, index) => {
+        const audioSrc = `/api/calls/${encodeURIComponent(activeCallDetailId)}/delta-audio?t0=${encodeURIComponent(d.listen_t0)}&t1=${encodeURIComponent(d.listen_t1)}`;
+        return `
+      <article class="delta-card ${d.status === "resolved" ? "resolved" : ""}" data-delta-index="${index}">
+        <div class="delta-meta">${speakerLabel(d.speaker)} · ${Number(d.t0).toFixed(1)}–${Number(d.t1).toFixed(1)}s · האזנה ${Number(d.listen_t0).toFixed(1)}–${Number(d.listen_t1).toFixed(1)}s</div>
+        <div class="delta-options">
+          <div class="delta-option">
+            <div class="tag">שלנו (Whisper)</div>
+            <div dir="auto">${escapeHtml(d.ours || "—")}</div>
+          </div>
+          <div class="delta-option">
+            <div class="tag">ElevenLabs Scribe v3</div>
+            <div dir="auto">${escapeHtml(d.theirs || "—")}</div>
+          </div>
+          <label class="delta-option">
+            <div class="tag">תיקון ידני</div>
+            <textarea dir="auto" data-role="custom" rows="2" placeholder="למשל: טרוט שלום">${escapeHtml(d.custom || "")}</textarea>
+          </label>
+        </div>
+        <div class="delta-actions">
+          <audio controls preload="metadata" src="${audioSrc}"></audio>
+          <button type="button" class="primary-btn" data-choice="ours" ${d.ours ? "" : "disabled"}>שלנו מדויק</button>
+          <button type="button" class="ghost-btn" data-choice="theirs" ${d.theirs ? "" : "disabled"}>ElevenLabs מדויק</button>
+          <button type="button" class="primary-btn" data-choice="custom">שמור תיקון ידני</button>
+        </div>
+      </article>`;
+      })
+      .join("")}`;
+}
+
+async function compareActiveCallWithEleven() {
+  if (!activeCallDetailId || !compareElevenBtn) return;
+  compareElevenBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "מריץ ElevenLabs Scribe v3 ומחפש פערים…";
+  }
+  if (callDetailDeltas) {
+    callDetailDeltas.hidden = false;
+    callDetailDeltas.innerHTML = `<p class="live-empty">משווה תמלולים…</p>`;
+  }
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/compare-elevenlabs`,
+      { method: "POST" }
+    );
+    const detail = await res.text();
+    if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
+    const payload = JSON.parse(detail);
+    renderDeltas(payload);
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = `נמצאו ${payload.delta_count || 0} פערים מול Scribe v3.`;
+    }
+  } catch (err) {
+    if (callDetailDeltas) {
+      callDetailDeltas.hidden = false;
+      callDetailDeltas.innerHTML = `<p class="live-empty">ההשוואה נכשלה — בדוק מפתח ElevenLabs.</p>`;
+    }
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent =
+        err?.message?.slice?.(0, 180) || "השוואת ElevenLabs נכשלה.";
+    }
+  } finally {
+    compareElevenBtn.disabled = false;
+  }
+}
+
+let turnPlayTimer = null;
+let turnPlayAudio = null;
+
+function stopTurnPlayback() {
+  if (turnPlayTimer) {
+    clearTimeout(turnPlayTimer);
+    turnPlayTimer = null;
+  }
+  if (turnPlayAudio) {
+    try {
+      turnPlayAudio.pause();
+    } catch (_) {
+      /* ignore */
+    }
+    turnPlayAudio = null;
+  }
+  document.querySelectorAll(".turn-play.is-playing").forEach((btn) => {
+    btn.classList.remove("is-playing");
+    btn.textContent = "▶";
+    btn.setAttribute("aria-label", "השמע תור");
+    btn.title = "השמע תור";
+  });
+}
+
+function resolveTurnAudio(speaker) {
+  const audios = [...(callDetailAudio?.querySelectorAll("audio") || [])];
+  if (!audios.length) return null;
+  const preferred =
+    speaker === "agent" || speaker === "caller" ? speaker : "mixed";
+  return (
+    audios.find((a) => a.currentSrc.includes(`/audio/${preferred}`)) ||
+    audios.find((a) => a.src.includes(`/audio/${preferred}`)) ||
+    audios.find((a) => a.currentSrc.includes("/audio/mixed") || a.src.includes("/audio/mixed")) ||
+    audios[0]
+  );
+}
+
+function playTurnSegment(t0, t1, speaker, button) {
+  const audio = resolveTurnAudio(speaker);
+  if (!audio) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "אין הקלטה להשמעת התור.";
+    }
+    return;
+  }
+  if (button?.classList.contains("is-playing")) {
+    stopTurnPlayback();
+    return;
+  }
+  stopTurnPlayback();
+  const start = Math.max(0, Number(t0) || 0);
+  let end = Number(t1);
+  if (!Number.isFinite(end) || end <= start) end = start + 1.5;
+  // Tiny pad so short greetings are audible without swallowing the next turn.
+  const playStart = Math.max(0, start - 0.05);
+  const playEnd = end + 0.15;
+  if (button) {
+    button.classList.add("is-playing");
+    button.textContent = "■";
+    button.setAttribute("aria-label", "עצור");
+    button.title = "עצור";
+  }
+  turnPlayAudio = audio;
+  const startPlayback = () => {
+    try {
+      audio.currentTime = playStart;
+    } catch (_) {
+      /* ignore seek race */
+    }
+    const playPromise = audio.play();
+    if (playPromise?.catch) {
+      playPromise.catch(() => stopTurnPlayback());
+    }
+    const ms = Math.max(250, (playEnd - playStart) * 1000);
+    turnPlayTimer = setTimeout(() => {
+      try {
+        audio.pause();
+      } catch (_) {
+        /* ignore */
+      }
+      stopTurnPlayback();
+    }, ms);
+  };
+  if (audio.readyState >= 1) startPlayback();
+  else audio.addEventListener("loadedmetadata", startPlayback, { once: true });
+}
+
+function beginTurnEdit(article) {
+  if (!article || !activeCallDetail) return;
+  const index = Number(article.dataset.turnIndex);
+  const turn = activeCallDetail._turns?.[index];
+  if (!turn || article.classList.contains("editing")) return;
+  article.classList.add("editing");
+  article.innerHTML = `
+    <div class="who-row">
+      <div class="who">תיקון תור · ${speakerLabel(turn.speaker)}</div>
+      <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+    </div>
+    <div class="turn-edit">
+      <textarea dir="auto">${escapeHtml(turn.text)}</textarea>
+      <div class="turn-edit-row">
+        <select data-role="speaker">
+          <option value="caller" ${turn.speaker === "caller" ? "selected" : ""}>לקוח</option>
+          <option value="agent" ${turn.speaker === "agent" ? "selected" : ""}>נציג</option>
+          <option value="mixed" ${turn.speaker === "mixed" ? "selected" : ""}>משולב</option>
+        </select>
+        <label>מ־<input data-role="t0" type="number" step="0.1" value="${Number(turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
+        <label>עד־<input data-role="t1" type="number" step="0.1" value="${Number(turn.t1 || turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
+        <button type="button" class="primary-btn" data-role="save">שמור תיקון</button>
+        <button type="button" class="ghost-btn" data-role="cancel">ביטול</button>
+      </div>
+    </div>`;
+  article.querySelector('[data-role="play"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
+    const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
+    const speaker =
+      article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
+    playTurnSegment(t0, t1, speaker, e.currentTarget);
+  });
+  article.querySelector('[data-role="cancel"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    stopTurnPlayback();
+    renderCallDetail(activeCallDetail, activeCallDetailId);
+  });
+  article.querySelector('[data-role="save"]')?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const text = article.querySelector("textarea")?.value || "";
+    const speaker = article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
+    const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
+    const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
+    const btn = article.querySelector('[data-role="save"]');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch(
+        `/api/calls/${encodeURIComponent(activeCallDetailId)}/corrections`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, speaker, t0, t1 }),
+        }
+      );
+      if (!res.ok) throw new Error(await res.text());
+      const result = await res.json();
+      renderCallDetail(
+        {
+          ...activeCallDetail,
+          text: result.text,
+          final_text: result.text,
+          transcript: result.text,
+          segments: result.segments || [],
+          speakers: result.speakers || [],
+          audio: result.audio || activeCallDetail.audio || {},
+          status: "ended",
+        },
+        activeCallDetailId
+      );
+      if (callDetailRetranscribeStatus) {
+        callDetailRetranscribeStatus.textContent = "התיקון נשמר לקליפ זהב ולמילון.";
+      }
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      if (callDetailRetranscribeStatus) {
+        callDetailRetranscribeStatus.textContent = "שמירת התיקון נכשלה.";
+      }
+    }
+  });
+}
+
+callDetailDialog?.addEventListener("close", () => {
+  stopTurnPlayback();
+});
 
 async function openCallDetail(callId) {
   if (!callDetailDialog || !callId) return;
+  stopTurnPlayback();
   activeCallDetailId = callId;
   callDetailTitle.textContent = "טוען שיחה…";
   callDetailMeta.textContent = "";
   if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = "";
+  activeDeltas = [];
+  if (callDetailDeltas) {
+    callDetailDeltas.hidden = true;
+    callDetailDeltas.innerHTML = "";
+  }
   callDetailAudio.innerHTML = "";
   callDetailSpeakers.innerHTML = `<p class="live-empty">טוען תמליל מלא…</p>`;
   callDetailRaw.textContent = "";
   callDetailDialog.showModal();
   try {
-    let res = await fetch(`/api/calls/live/${encodeURIComponent(callId)}`);
-    if (!res.ok) {
-      res = await fetch(`/api/admin/calls/${encodeURIComponent(callId)}`);
+    let call = null;
+    const liveRes = await fetch(`/api/calls/live/${encodeURIComponent(callId)}`);
+    if (liveRes.ok) call = await liveRes.json();
+    // An ended call stays in memory with the single live channel. The saved
+    // catalog is the copy that has both speakers.
+    if (!call || call.status === "ended" || call.status === "error") {
+      const storedRes = await fetch(
+        `/api/admin/calls/${encodeURIComponent(callId)}`
+      );
+      if (storedRes.ok) {
+        const stored = await storedRes.json();
+        const storedSegments = Array.isArray(stored.segments) ? stored.segments : [];
+        call = {
+          ...(call || {}),
+          ...stored,
+          segments: storedSegments.length
+            ? storedSegments
+            : (call && call.segments) || [],
+          audio:
+            stored.audio && Object.keys(stored.audio).length
+              ? stored.audio
+              : (call && call.audio) || {},
+          text: stored.text || stored.transcript || (call && call.text) || "",
+          final_text:
+            stored.final_text || stored.text || (call && call.final_text) || "",
+          speakers:
+            Array.isArray(stored.speakers) && stored.speakers.length
+              ? stored.speakers
+              : (call && call.speakers) || [],
+          status: "ended",
+        };
+      }
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const call = await res.json();
+    if (!call) throw new Error("missing");
     renderCallDetail(call, callId);
   } catch (err) {
     callDetailSpeakers.innerHTML = `<p class="live-empty">לא ניתן לפתוח את השיחה.</p>`;
   }
 }
+
+callDetailSpeakers?.addEventListener("click", (e) => {
+  const playBtn = e.target.closest?.('[data-role="play"]');
+  if (playBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const article = playBtn.closest("article.speaker-turn");
+    if (!article || article.classList.contains("editing")) return;
+    const index = Number(article.dataset.turnIndex);
+    const turn = activeCallDetail?._turns?.[index];
+    if (!turn) return;
+    playTurnSegment(turn.t0, turn.t1, turn.speaker, playBtn);
+    return;
+  }
+  const article = e.target.closest?.("article.speaker-turn");
+  if (!article || article.classList.contains("editing")) return;
+  if (e.target.closest?.("button, textarea, select, input, a")) return;
+  beginTurnEdit(article);
+});
 
 async function retranscribeActiveCall() {
   if (!activeCallDetailId || !retranscribeBtn) return;
@@ -444,6 +783,63 @@ async function loadLexicon() {
   renderLexicon(data.items || []);
 }
 
+function renderCorrections(items, stats, train) {
+  if (asrTrainStatus) {
+    const ready = stats?.train_ready
+      ? "מוכן לאימון"
+      : `חסרים תיקונים (מינימום ${stats?.min_corrections || 30} או ${stats?.min_audio_seconds || 600}s)`;
+    const job = train?.job;
+    const jobLine = job
+      ? `עבודה אחרונה: ${job.status} · ${job.progress || ""}${job.error ? " · " + job.error : ""}`
+      : "עדיין לא רץ אימון.";
+    const adapter = train?.active_adapter
+      ? `אדפטר פעיל: ${train.active_adapter}`
+      : "אדפטר: מודל בסיס";
+    asrTrainStatus.innerHTML = `
+      <p><strong>${stats?.count || 0}</strong> תיקונים · ${stats?.audio_seconds || 0}s אודיו · ${ready}</p>
+      <p>${adapter}</p>
+      <p>${jobLine}${train?.busy ? " · רץ עכשיו…" : ""}</p>`;
+  }
+  if (asrTrainBtn) {
+    asrTrainBtn.disabled = !stats?.train_ready || !!train?.busy;
+  }
+  if (!correctionsResults) return;
+  if (!items.length) {
+    correctionsResults.innerHTML = `<p class="live-empty">אין תיקונים עדיין — לחץ על תור בשיחה ושמור טקסט מתוקן.</p>`;
+    return;
+  }
+  correctionsResults.innerHTML = items
+    .map((row) => {
+      const audio = row.clip_path
+        ? `<audio controls preload="metadata" src="/api/admin/corrections/${encodeURIComponent(row.id)}/audio"></audio>`
+        : "";
+      const before = (row.before_text || "").trim();
+      const after = (row.after_text || "").trim();
+      const beforeLine =
+        before && before !== after
+          ? `<div class="correction-before" dir="auto">${escapeHtml(before)}</div>`
+          : "";
+      return `
+      <article class="correction-row">
+        <div class="correction-meta">${escapeHtml(row.call_id || "")} · ${speakerLabel(row.speaker)} · ${Number(row.t0 || 0).toFixed(1)}–${Number(row.t1 || 0).toFixed(1)}s · ${escapeHtml(row.status || "")}</div>
+        ${beforeLine}
+        <div dir="auto"><strong>${escapeHtml(after)}</strong></div>
+        ${audio}
+      </article>`;
+    })
+    .join("");
+}
+
+async function loadCorrections() {
+  const [listRes, trainRes] = await Promise.all([
+    fetch("/api/admin/corrections"),
+    fetch("/api/admin/asr/train"),
+  ]);
+  const listData = listRes.ok ? await listRes.json() : { items: [], stats: {} };
+  const trainData = trainRes.ok ? await trainRes.json() : {};
+  renderCorrections(listData.items || [], listData.stats || trainData.stats || {}, trainData);
+}
+
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
@@ -456,7 +852,46 @@ document.querySelectorAll(".tab").forEach((btn) => {
       panel.classList.toggle("active", active);
       panel.hidden = !active;
     });
+    if (tab === "corrections") loadCorrections();
   });
+});
+
+asrTrainBtn?.addEventListener("click", async () => {
+  if (correctionsMsg) correctionsMsg.textContent = "מתחיל אימון LoRA…";
+  asrTrainBtn.disabled = true;
+  const res = await fetch("/api/admin/asr/train", { method: "POST" });
+  const detail = await res.text();
+  if (!res.ok) {
+    if (correctionsMsg) correctionsMsg.textContent = detail || "אימון נדחה.";
+    await loadCorrections();
+    return;
+  }
+  if (correctionsMsg) correctionsMsg.textContent = "אימון רץ ברקע. רענון אוטומטי בעוד רגע.";
+  const poll = setInterval(async () => {
+    await loadCorrections();
+    const statusRes = await fetch("/api/admin/asr/train");
+    if (!statusRes.ok) return;
+    const status = await statusRes.json();
+    if (!status.busy) {
+      clearInterval(poll);
+      if (correctionsMsg) {
+        correctionsMsg.textContent =
+          status.job?.status === "done"
+            ? "האימון הסתיים והאדפטר פעיל."
+            : status.job?.error || "האימון הסתיים.";
+      }
+    }
+  }, 4000);
+});
+
+asrAdapterClearBtn?.addEventListener("click", async () => {
+  const res = await fetch("/api/admin/asr/adapter/clear", { method: "POST" });
+  if (correctionsMsg) {
+    correctionsMsg.textContent = res.ok
+      ? "חזרה למודל הבסיס."
+      : "לא ניתן לנקות אדפטר.";
+  }
+  await loadCorrections();
 });
 
 document.getElementById("saveModelsBtn").addEventListener("click", () => {
@@ -490,6 +925,84 @@ retranscribeBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   retranscribeActiveCall();
+});
+compareElevenBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  compareActiveCallWithEleven();
+});
+
+callDetailDeltas?.addEventListener("click", async (e) => {
+  const btn = e.target.closest?.("[data-choice]");
+  if (!btn || !activeCallDetailId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const card = btn.closest("[data-delta-index]");
+  const index = Number(card?.dataset?.deltaIndex);
+  const delta = activeDeltas[index];
+  if (!delta) return;
+  const choice = btn.dataset.choice;
+  const customText = card.querySelector('[data-role="custom"]')?.value || "";
+  if (choice === "custom" && !customText.trim()) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "כתוב את התיקון הידני לפני השמירה.";
+    }
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/deltas/resolve`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          choice,
+          ours: delta.ours || "",
+          theirs: delta.theirs || "",
+          t0: delta.t0,
+          t1: delta.t1,
+          speaker: delta.speaker || "agent",
+          custom_text: customText,
+        }),
+      }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const result = await res.json();
+    card?.classList.add("resolved");
+    delta.status = "resolved";
+    delta.custom = customText.trim();
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent =
+        choice === "custom"
+          ? "נשמר תיקון ידני לאימון."
+          : choice === "theirs"
+            ? "נשמר תיקון מ-ElevenLabs לאימון."
+            : "נשמר אישור לגרסה המקומית לאימון.";
+    }
+    if (result.segments) {
+      renderCallDetail(
+        {
+          ...activeCallDetail,
+          text: result.text,
+          final_text: result.text,
+          transcript: result.text,
+          segments: result.segments || [],
+          speakers: result.speakers || [],
+          audio: result.audio || activeCallDetail?.audio || {},
+          status: "ended",
+        },
+        activeCallDetailId
+      );
+      // Keep deltas panel visible after transcript refresh.
+      renderDeltas({ deltas: activeDeltas });
+    }
+  } catch (err) {
+    btn.disabled = false;
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "שמירת בחירת הפער נכשלה.";
+    }
+  }
 });
 
 document.getElementById("customerCreate")?.addEventListener("submit", async (e) => {
@@ -590,6 +1103,7 @@ await loadDashboard();
 await searchCalls(document.getElementById("callsSearch"));
 await searchCustomers(document.getElementById("customersSearch"));
 await loadLexicon();
+await loadCorrections();
 
 // Seed a couple brand defaults if lexicon empty.
 try {

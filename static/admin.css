@@ -304,15 +304,176 @@ body {
   background: rgba(0, 0, 0, 0.18);
 }
 .speaker-turn.caller {
-  border-color: rgba(240, 164, 93, 0.35);
+  border-color: rgba(240, 164, 93, 0.75);
+  background: rgba(240, 164, 93, 0.14);
 }
 .speaker-turn.agent {
-  border-color: rgba(61, 214, 198, 0.35);
+  border-color: rgba(61, 214, 198, 0.75);
+  background: rgba(61, 214, 198, 0.12);
+}
+.speaker-turn.mixed {
+  border-color: rgba(160, 170, 190, 0.45);
+  background: rgba(160, 170, 190, 0.1);
+}
+.speaker-turn.caller .who {
+  color: #f0a45d;
+}
+.speaker-turn.agent .who {
+  color: #3dd6c6;
+}
+.speaker-turn.mixed .who {
+  color: #a8b0c0;
 }
 .speaker-turn .who {
   color: var(--muted);
   font-size: 0.78rem;
+  margin-bottom: 0;
+}
+.who-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   margin-bottom: 0.25rem;
+}
+.turn-play {
+  flex: 0 0 auto;
+  width: 1.85rem;
+  height: 1.85rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--ink);
+  font-size: 0.72rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.turn-play:hover {
+  border-color: rgba(61, 214, 198, 0.55);
+  background: rgba(61, 214, 198, 0.16);
+}
+.turn-play.is-playing {
+  border-color: rgba(240, 164, 93, 0.7);
+  background: rgba(240, 164, 93, 0.22);
+  color: #f0a45d;
+}
+.speaker-turn {
+  cursor: pointer;
+}
+.speaker-turn.editing {
+  cursor: default;
+}
+.turn-edit {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+}
+.turn-edit textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  resize: vertical;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  padding: 0.55rem 0.65rem;
+  font: inherit;
+}
+.turn-edit-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.turn-edit-row select,
+.turn-edit-row input {
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+}
+.correction-row {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid rgba(61, 214, 198, 0.14);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.18);
+}
+.correction-row audio {
+  width: 100%;
+}
+.correction-meta {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.correction-before {
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+.call-deltas {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0.75rem 0 1rem;
+  max-height: 42vh;
+  overflow: auto;
+}
+.delta-card {
+  border: 1px solid rgba(240, 164, 93, 0.35);
+  border-radius: 12px;
+  padding: 0.75rem 0.85rem;
+  background: rgba(240, 164, 93, 0.08);
+  display: grid;
+  gap: 0.45rem;
+}
+.delta-card.resolved {
+  opacity: 0.55;
+  border-color: rgba(61, 214, 198, 0.35);
+}
+.delta-meta {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.delta-options {
+  display: grid;
+  gap: 0.4rem;
+}
+.delta-option {
+  border-radius: 10px;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.22);
+}
+.delta-option .tag {
+  font-size: 0.72rem;
+  color: var(--muted);
+  margin-bottom: 0.2rem;
+}
+.delta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.delta-actions audio {
+  width: min(100%, 22rem);
+}
+.delta-option textarea {
+  width: 100%;
+  min-height: 2.6rem;
+  resize: vertical;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  padding: 0.45rem 0.55rem;
+  font: inherit;
 }
 .speaker-turn p {
   margin: 0;

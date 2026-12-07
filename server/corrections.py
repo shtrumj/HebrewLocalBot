@@ -1,0 +1,620 @@
+"""User ASR corrections: gold clips, lexicon promotion, and call rewrite."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+from server.config import ROOT, SAMPLE_RATE
+from server.db import connect, row_to_dict
+from server.voice_catalog import (
+    audio_path,
+    load_manifest,
+    load_segments,
+    read_wav_f32,
+    save_manifest,
+    save_segments,
+    write_wav_pcm16,
+)
+
+logger = logging.getLogger(__name__)
+
+GOLD_ROOT = ROOT / "data" / "asr_gold"
+MIN_TRAIN_CORRECTIONS = 30
+MIN_TRAIN_AUDIO_S = 600.0
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _norm_text(value: str | None) -> str:
+    return " ".join((value or "").strip().split())
+
+
+def _intervals_overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
+    overlap = min(float(a1), float(b1)) - max(float(a0), float(b0))
+    if overlap <= 0.05:
+        return False
+    shorter = max(0.05, min(float(a1) - float(a0), float(b1) - float(b0)))
+    return overlap >= min(0.25, shorter * 0.5)
+
+
+def _clip_full_path(clip_rel: str) -> Path | None:
+    clip = (clip_rel or "").strip()
+    if not clip:
+        return None
+    full = Path(clip) if Path(clip).is_absolute() else ROOT / clip
+    return full
+
+
+def _delete_correction_row(conn: Any, row: dict[str, Any]) -> None:
+    cid = (row.get("id") or "").strip()
+    if not cid:
+        return
+    clip = _clip_full_path(str(row.get("clip_path") or ""))
+    conn.execute("DELETE FROM asr_corrections WHERE id = ?", (cid,))
+    if clip is not None and clip.exists():
+        try:
+            clip.unlink()
+        except OSError:
+            logger.debug("could not remove gold clip %s", clip, exc_info=True)
+
+
+def _find_overlapping_corrections(
+    conn: Any,
+    *,
+    call_id: str,
+    speaker: str,
+    t0: float,
+    t1: float,
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT * FROM asr_corrections
+        WHERE call_id = ? AND speaker = ?
+        ORDER BY created_at DESC
+        """,
+        (call_id, speaker),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = row_to_dict(row) or {}
+        r0 = float(item.get("t0") or 0.0)
+        r1 = float(item.get("t1") or 0.0)
+        if _intervals_overlap(t0, t1, r0, r1):
+            out.append(item)
+    return out
+
+
+def ensure_corrections_table(path: Path | None = None) -> None:
+    with connect(path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS asr_corrections (
+              id TEXT PRIMARY KEY,
+              call_id TEXT NOT NULL,
+              speaker TEXT NOT NULL DEFAULT 'mixed',
+              t0 REAL NOT NULL DEFAULT 0,
+              t1 REAL NOT NULL DEFAULT 0,
+              before_text TEXT NOT NULL DEFAULT '',
+              after_text TEXT NOT NULL DEFAULT '',
+              clip_path TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'applied',
+              adapter_id TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_asr_corrections_call ON asr_corrections(call_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_asr_corrections_status ON asr_corrections(status)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS asr_train_jobs (
+              id TEXT PRIMARY KEY,
+              status TEXT NOT NULL DEFAULT 'queued',
+              progress TEXT NOT NULL DEFAULT '',
+              adapter_path TEXT NOT NULL DEFAULT '',
+              correction_count INTEGER NOT NULL DEFAULT 0,
+              error TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def gold_dir() -> Path:
+    GOLD_ROOT.mkdir(parents=True, exist_ok=True)
+    return GOLD_ROOT
+
+
+def _labels() -> dict[str, str]:
+    return {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
+
+
+def _rebuild_text(segments: list[dict[str, Any]]) -> str:
+    labels = _labels()
+    lines: list[str] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        speaker = str(seg.get("speaker") or "mixed")
+        lines.append(f"{labels.get(speaker, speaker)}: {text}")
+    return "\n".join(lines)
+
+
+def _cut_clip(
+    call_id: str,
+    speaker: str,
+    t0: float,
+    t1: float,
+    correction_id: str,
+) -> Path:
+    kind = speaker if speaker in {"caller", "agent", "mixed"} else "mixed"
+    path = audio_path(call_id, kind)
+    if path is None:
+        for fallback in ("agent", "caller", "mixed"):
+            path = audio_path(call_id, fallback)
+            if path is not None:
+                break
+    if path is None:
+        raise FileNotFoundError(f"no audio for call {call_id}")
+    samples, rate = read_wav_f32(path)
+    i0 = max(0, int(float(t0) * rate))
+    i1 = min(samples.size, int(float(t1) * rate))
+    if i1 <= i0:
+        i1 = min(samples.size, i0 + rate // 2)
+    clip = samples[i0:i1]
+    if clip.size == 0:
+        clip = samples[: min(samples.size, rate)]
+    pcm = np.clip(clip, -32768, 32767).astype("<i2").tobytes()
+    out = gold_dir() / f"{correction_id}.wav"
+    write_wav_pcm16(out, pcm, sample_rate=rate or SAMPLE_RATE)
+    return out
+
+
+def _promote_lexicon(after_text: str) -> None:
+    from server.lexicon_store import add_term
+
+    tokens = re.findall(r"[א-ת]{2,}", after_text or "")
+    # Prefer short name/brand tokens from the corrected line.
+    for token in tokens:
+        if len(token) > 12:
+            continue
+        kind = "name" if len(token) <= 6 else "term"
+        try:
+            add_term(token, kind=kind, notes="from ASR correction")
+        except Exception:
+            logger.debug("lexicon promote failed for %s", token, exc_info=True)
+
+
+def apply_correction(
+    call_id: str,
+    *,
+    text: str,
+    speaker: str = "agent",
+    t0: float = 0.0,
+    t1: float = 0.0,
+    segment_index: int | None = None,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Rewrite a turn, cut a gold clip, and promote corrected terms."""
+    ensure_corrections_table(path)
+    after = " ".join((text or "").strip().split())
+    if not after:
+        raise ValueError("text is required")
+    speaker = (speaker or "mixed").strip().lower()
+    if speaker not in {"caller", "agent", "mixed"}:
+        speaker = "mixed"
+
+    segments = load_segments(call_id)
+    before = ""
+    if segment_index is not None and 0 <= segment_index < len(segments):
+        target = segments[segment_index]
+        before = (target.get("text") or "").strip()
+        t0 = float(target.get("t0") if t0 is None else t0)
+        t1 = float(target.get("t1") if t1 is None else t1)
+        segments[segment_index] = {
+            **target,
+            "text": after,
+            "speaker": speaker,
+            "t0": float(t0),
+            "t1": float(t1) if float(t1) > float(t0) else float(t0) + 0.5,
+            "final": True,
+            "source": "correction",
+        }
+    else:
+        t0_f = float(t0)
+        t1_f = float(t1) if float(t1) > float(t0) else float(t0) + 0.5
+        kept: list[dict[str, Any]] = []
+        overlapped: list[dict[str, Any]] = []
+        for seg in segments:
+            s0 = float(seg.get("t0") or 0.0)
+            s1 = float(seg.get("t1") or s0)
+            overlap = min(s1, t1_f) - max(s0, t0_f)
+            if overlap <= 0.05:
+                kept.append(seg)
+            else:
+                overlapped.append(seg)
+        if overlapped:
+            before = " ".join((s.get("text") or "").strip() for s in overlapped).strip()
+            t0_f = min(float(s.get("t0") or t0_f) for s in overlapped)
+            t1_f = max(float(s.get("t1") or t1_f) for s in overlapped)
+        kept.append(
+            {
+                "speaker": speaker,
+                "text": after,
+                "t0": t0_f,
+                "t1": t1_f,
+                "final": True,
+                "source": "correction",
+            }
+        )
+        kept.sort(key=lambda s: (float(s.get("t0") or 0.0), str(s.get("speaker") or "")))
+        segments = kept
+        t0, t1 = t0_f, t1_f
+
+    if float(t1) <= float(t0):
+        t1 = float(t0) + 0.5
+
+    before = _norm_text(before)
+    after = _norm_text(after)
+
+    save_segments(call_id, segments)
+    man = load_manifest(call_id)
+    text_out = _rebuild_text(segments)
+    speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
+    man = {**man, "text": text_out, "speakers": speakers, "corrected_at": _now()}
+    save_manifest(call_id, man)
+
+    try:
+        from server.crm import save_analyzed_call
+
+        save_analyzed_call(
+            call_id=call_id,
+            started_at=man.get("started_at") or _now(),
+            ended_at=_now(),
+            extension=man.get("connected_line") or "",
+            source_phone=man.get("caller") or man.get("source_phone") or "",
+            channel=man.get("channel") or "",
+            uniqueid=man.get("uniqueid") or call_id,
+            transcript=text_out,
+            summary="",
+            language="he",
+            speakers=speakers,
+            audio=man.get("audio") or {},
+            segments=segments,
+        )
+    except Exception:
+        logger.debug("CRM update after correction failed", exc_info=True)
+
+    _promote_lexicon(after)
+
+    with connect(path) as conn:
+        overlapping = _find_overlapping_corrections(
+            conn,
+            call_id=call_id,
+            speaker=speaker,
+            t0=float(t0),
+            t1=float(t1),
+        )
+        # Same window already gold-labeled with this text — keep one row.
+        if before == after:
+            for item in overlapping:
+                if _norm_text(item.get("after_text")) == after:
+                    return {
+                        "correction": item,
+                        "segments": segments,
+                        "text": text_out,
+                        "speakers": speakers,
+                        "audio": man.get("audio") or {},
+                        "manifest": man,
+                        "deduped": True,
+                    }
+
+        for item in overlapping:
+            _delete_correction_row(conn, item)
+
+        correction_id = str(uuid.uuid4())
+        clip = _cut_clip(call_id, speaker, float(t0), float(t1), correction_id)
+        try:
+            clip_rel = str(clip.resolve().relative_to(ROOT.resolve()))
+        except Exception:
+            clip_rel = str(clip)
+
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'applied', '', ?)
+            """,
+            (
+                correction_id,
+                call_id,
+                speaker,
+                float(t0),
+                float(t1),
+                before,
+                after,
+                clip_rel,
+                _now(),
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM asr_corrections WHERE id = ?", (correction_id,)
+        ).fetchone()
+
+    return {
+        "correction": row_to_dict(row) or {},
+        "segments": segments,
+        "text": text_out,
+        "speakers": speakers,
+        "audio": man.get("audio") or {},
+        "manifest": man,
+        "deduped": False,
+    }
+
+
+def list_corrections(
+    *,
+    call_id: str = "",
+    limit: int = 200,
+    path: Path | None = None,
+) -> list[dict]:
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        if call_id:
+            rows = conn.execute(
+                """
+                SELECT * FROM asr_corrections
+                WHERE call_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (call_id, max(1, min(limit, 1000))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM asr_corrections
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 1000)),),
+            ).fetchall()
+    return [row_to_dict(r) or {} for r in rows]
+
+
+def correction_stats(path: Path | None = None) -> dict[str, Any]:
+    ensure_corrections_table(path)
+    rows = list_corrections(limit=5000, path=path)
+    audio_s = 0.0
+    for row in rows:
+        audio_s += max(0.0, float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0))
+    ready = len(rows) >= MIN_TRAIN_CORRECTIONS or audio_s >= MIN_TRAIN_AUDIO_S
+    return {
+        "count": len(rows),
+        "audio_seconds": round(audio_s, 1),
+        "min_corrections": MIN_TRAIN_CORRECTIONS,
+        "min_audio_seconds": MIN_TRAIN_AUDIO_S,
+        "train_ready": ready,
+    }
+
+
+def correction_pairs(limit: int = 80, path: Path | None = None) -> list[tuple[str, str]]:
+    """Recent before→after pairs for prompt/post-pass bias."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in list_corrections(limit=limit, path=path):
+        before = " ".join((row.get("before_text") or "").split())
+        after = " ".join((row.get("after_text") or "").split())
+        if not before or not after or before == after:
+            continue
+        key = (before, after)
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append(key)
+    return pairs
+
+
+def correction_lexicon_terms(path: Path | None = None) -> list[str]:
+    terms: list[str] = []
+    for _before, after in correction_pairs(limit=40, path=path):
+        for token in re.findall(r"[א-ת]{2,}", after):
+            if token not in terms:
+                terms.append(token)
+    return terms
+
+
+def apply_correction_pairs(text: str, path: Path | None = None) -> str:
+    """Replace an exact before-span with its gold after when the user taught that pair."""
+    out = text or ""
+    for before, after in correction_pairs(limit=60, path=path):
+        if before and before in out:
+            out = out.replace(before, after)
+    return out
+
+
+def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for row in list_corrections(limit=5000, path=path):
+        clip = (row.get("clip_path") or "").strip()
+        sentence = _norm_text(row.get("after_text"))
+        if not clip or not sentence:
+            continue
+        full = ROOT / clip if not Path(clip).is_absolute() else Path(clip)
+        if not full.exists():
+            continue
+        key = (
+            str(row.get("call_id") or ""),
+            str(row.get("speaker") or ""),
+            f"{float(row.get('t0') or 0.0):.1f}-{float(row.get('t1') or 0.0):.1f}",
+            sentence,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(
+            {
+                "id": row.get("id"),
+                "audio": str(full),
+                "sentence": sentence,
+                "speaker": row.get("speaker") or "",
+                "call_id": row.get("call_id") or "",
+            }
+        )
+    return rows
+
+
+def _is_noop_correction(row: dict[str, Any]) -> bool:
+    return _norm_text(row.get("before_text")) == _norm_text(row.get("after_text"))
+
+
+def dedupe_corrections(path: Path | None = None) -> dict[str, int]:
+    """Keep one gold row per overlapping call/speaker/label; prefer real rewrites."""
+    ensure_corrections_table(path)
+    removed = 0
+    kept = 0
+    with connect(path) as conn:
+        rows = [
+            row_to_dict(r) or {}
+            for r in conn.execute(
+                "SELECT * FROM asr_corrections ORDER BY created_at DESC"
+            ).fetchall()
+        ]
+        survivors: list[dict[str, Any]] = []
+        for row in rows:
+            after = _norm_text(row.get("after_text"))
+            t0 = float(row.get("t0") or 0.0)
+            t1 = float(row.get("t1") or 0.0)
+            call_id = str(row.get("call_id") or "")
+            speaker = str(row.get("speaker") or "")
+            replaced = False
+            for idx, live in enumerate(survivors):
+                same_slot = (
+                    str(live.get("call_id") or "") == call_id
+                    and str(live.get("speaker") or "") == speaker
+                    and _intervals_overlap(
+                        t0,
+                        t1,
+                        float(live.get("t0") or 0.0),
+                        float(live.get("t1") or 0.0),
+                    )
+                    and _norm_text(live.get("after_text")) == after
+                )
+                if not same_slot:
+                    continue
+                # Prefer a real before→after rewrite over a noop confirmation.
+                if _is_noop_correction(live) and not _is_noop_correction(row):
+                    _delete_correction_row(conn, live)
+                    survivors[idx] = row
+                    removed += 1
+                    replaced = True
+                    break
+                _delete_correction_row(conn, row)
+                removed += 1
+                replaced = True
+                break
+            if not replaced:
+                survivors.append(row)
+                kept += 1
+            else:
+                # Replaced into survivors already counted as kept via the survivor slot.
+                pass
+        kept = len(survivors)
+    return {"kept": kept, "removed": removed}
+
+
+def mark_corrections_used(adapter_id: str, path: Path | None = None) -> None:
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        conn.execute(
+            """
+            UPDATE asr_corrections
+            SET status = 'used_in_adapter', adapter_id = ?
+            WHERE status IN ('applied', 'in_dataset')
+            """,
+            (adapter_id,),
+        )
+
+
+def create_train_job(path: Path | None = None) -> dict:
+    ensure_corrections_table(path)
+    job_id = str(uuid.uuid4())
+    now = _now()
+    stats = correction_stats(path=path)
+    with connect(path) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_train_jobs(
+              id, status, progress, adapter_path, correction_count, error, created_at, updated_at
+            ) VALUES (?, 'queued', 'ממתין להרצה', '', ?, '', ?, ?)
+            """,
+            (job_id, int(stats["count"]), now, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM asr_train_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+    return row_to_dict(row) or {}
+
+
+def update_train_job(
+    job_id: str,
+    *,
+    status: str | None = None,
+    progress: str | None = None,
+    adapter_path: str = "",
+    error: str = "",
+    path: Path | None = None,
+) -> Optional[dict]:
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        row = conn.execute(
+            "SELECT * FROM asr_train_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            """
+            UPDATE asr_train_jobs
+            SET status = ?, progress = ?, adapter_path = ?, error = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                status if status is not None else row["status"],
+                progress if progress is not None else row["progress"],
+                adapter_path or row["adapter_path"],
+                error if error else row["error"],
+                _now(),
+                job_id,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM asr_train_jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def latest_train_job(path: Path | None = None) -> Optional[dict]:
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        row = conn.execute(
+            "SELECT * FROM asr_train_jobs ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    return row_to_dict(row) if row else None

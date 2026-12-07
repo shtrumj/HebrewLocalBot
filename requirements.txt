@@ -10,3 +10,5 @@ edge-tts
 python-dotenv
 transformers>=4.40
 torch
+mlx-tune[audio]
+datasets<4.0.0

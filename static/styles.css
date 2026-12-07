@@ -395,10 +395,25 @@ body {
   background: rgba(0, 0, 0, 0.18);
 }
 .speaker-turn.caller {
-  border-color: rgba(240, 164, 93, 0.35);
+  border-color: rgba(240, 164, 93, 0.75);
+  background: rgba(240, 164, 93, 0.14);
 }
 .speaker-turn.agent {
-  border-color: rgba(61, 214, 198, 0.35);
+  border-color: rgba(61, 214, 198, 0.75);
+  background: rgba(61, 214, 198, 0.12);
+}
+.speaker-turn.mixed {
+  border-color: rgba(160, 170, 190, 0.45);
+  background: rgba(160, 170, 190, 0.1);
+}
+.speaker-turn.caller .who {
+  color: #f0a45d;
+}
+.speaker-turn.agent .who {
+  color: #3dd6c6;
+}
+.speaker-turn.mixed .who {
+  color: #a8b0c0;
 }
 .speaker-turn .who {
   color: var(--muted);

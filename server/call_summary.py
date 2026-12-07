@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 summary_meter = PerformanceMeter()
 SUMMARIES_PATH = ROOT / "data" / "call_summaries.jsonl"
 AUDIO_SUFFIXES = {".wav", ".mp3", ".gsm", ".sln", ".sln16", ".ogg", ".flac", ".m4a"}
+_retranscribe_progress: dict[str, dict[str, Any]] = {}
 
 
 def extension_from_channel(channel: str) -> str:
@@ -30,6 +31,34 @@ def extension_from_channel(channel: str) -> str:
     if "/" in head:
         return head.split("/", 1)[1]
     return head
+
+
+def get_retranscribe_progress(call_id: str) -> dict[str, Any]:
+    row = _retranscribe_progress.get(call_id)
+    if not row:
+        return {
+            "call_id": call_id,
+            "status": "idle",
+            "percent": 0,
+            "message": "",
+        }
+    return dict(row)
+
+
+def set_retranscribe_progress(
+    call_id: str,
+    *,
+    percent: float,
+    message: str,
+    status: str = "running",
+) -> None:
+    _retranscribe_progress[call_id] = {
+        "call_id": call_id,
+        "status": status,
+        "percent": int(max(0, min(100, round(percent)))),
+        "message": message,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def save_call_record(
@@ -181,15 +210,71 @@ def transcribe_file(
         "logprob_threshold": -0.85,
         # Avoid chaining early noise hallucinations into the rest of the call.
         "condition_on_previous_text": False,
+        "word_timestamps": True,
     }
     if prompt:
         kwargs["initial_prompt"] = prompt[:224]
-    result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+    from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
+
+    if active_adapter_path():
+        result = transcribe_with_active_model(str(audio_path), **kwargs)
+    else:
+        result = mlx_whisper.transcribe(str(audio_path), **kwargs)
     raw_segments = list(result.get("segments") or [])
     filtered = filter_whisper_segments(raw_segments)
     text = " ".join(
         (seg.get("text") or "").strip() for seg in filtered if (seg.get("text") or "").strip()
     ).strip()
+    if not text:
+        text = (result.get("text") or "").strip()
+    duration = float(result.get("duration") or 0.0)
+    if duration <= 0:
+        try:
+            import wave
+
+            with wave.open(str(audio_path), "rb") as handle:
+                rate = handle.getframerate() or 16_000
+                duration = handle.getnframes() / float(rate)
+        except Exception:
+            duration = 0.0
+    if not filtered and text:
+        filtered = [
+            {
+                "text": text,
+                "start": 0.0,
+                "end": duration or 0.0,
+                "words": [],
+                "no_speech_prob": 0.0,
+                "avg_logprob": 0.0,
+            }
+        ]
+    # A long IVR prompt can collapse a real call into "!" or the opening word.
+    if prompt and duration >= 6 and len(text) < max(24, duration * 3):
+        retry_kwargs = {key: value for key, value in kwargs.items() if key != "initial_prompt"}
+        if active_adapter_path():
+            retry = transcribe_with_active_model(str(audio_path), **retry_kwargs)
+        else:
+            retry = mlx_whisper.transcribe(str(audio_path), **retry_kwargs)
+        retry_filtered = filter_whisper_segments(list(retry.get("segments") or []))
+        retry_text = " ".join(
+            (seg.get("text") or "").strip()
+            for seg in retry_filtered
+            if (seg.get("text") or "").strip()
+        ).strip() or (retry.get("text") or "").strip()
+        if len(retry_text) > len(text):
+            result = retry
+            filtered = retry_filtered or [
+                {
+                    "text": retry_text,
+                    "start": 0.0,
+                    "end": duration or 0.0,
+                    "words": [],
+                    "no_speech_prob": 0.0,
+                    "avg_logprob": 0.0,
+                }
+            ]
+            text = retry_text
+            duration = float(result.get("duration") or duration)
     if not text:
         text = (result.get("text") or "").strip()
     try:
@@ -204,12 +289,26 @@ def transcribe_file(
     except Exception:
         logger.debug("offline transcript enhance failed", exc_info=True)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
-    duration = float(result.get("duration") or 0.0)
+    duration = float(result.get("duration") or duration or 0.0)
     sample = summary_meter.record(
         audio_seconds=duration or 1.0,
         processing_ms=elapsed_ms,
         text_chars=len(text),
     )
+    words_out: list[dict[str, Any]] = []
+    for seg in filtered:
+        for word in seg.get("words") or []:
+            word_text = (word.get("word") or "").strip()
+            if not word_text:
+                continue
+            words_out.append(
+                {
+                    "text": word_text,
+                    "t0": float(word.get("start") or seg.get("start") or 0.0),
+                    "t1": float(word.get("end") or seg.get("end") or 0.0),
+                    "probability": float(word.get("probability") or 0.0),
+                }
+            )
     segments_out: list[dict[str, Any]] = []
     for seg in filtered:
         seg_text = (seg.get("text") or "").strip()
@@ -249,7 +348,172 @@ def transcribe_file(
         "audio_seconds": duration,
         "initial_prompt": prompt[:224] if prompt else "",
         "segments": segments_out,
+        "words": words_out,
     }
+
+
+def _decode_clip(
+    samples: Any,
+    t0: float,
+    t1: float,
+    *,
+    model_id: str,
+    language: str,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Word-level decode of one window, with no IVR prompt."""
+    import mlx_whisper
+    import numpy as np
+
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(int(samples.shape[0]), int(t1 * sample_rate))
+    if i1 - i0 < sample_rate // 2:
+        return []
+    clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
+    result = mlx_whisper.transcribe(
+        clip,
+        path_or_hf_repo=model_id,
+        language=language if language != "auto" else None,
+        verbose=False,
+        temperature=0.0,
+        word_timestamps=True,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.65,
+    )
+    origin = i0 / sample_rate
+    words: list[dict[str, Any]] = []
+    for seg in result.get("segments") or []:
+        for word in seg.get("words") or []:
+            text = (word.get("word") or "").strip()
+            if not text:
+                continue
+            words.append(
+                {
+                    "text": text,
+                    "t0": origin + float(word.get("start") or 0.0),
+                    "t1": origin + float(word.get("end") or 0.0),
+                    "probability": float(word.get("probability") or 0.0),
+                }
+            )
+    return words
+
+
+def _words_covering(words: list[dict[str, Any]], t0: float, t1: float) -> list[dict[str, Any]]:
+    """Words whose midpoint sits inside the span."""
+    covered: list[dict[str, Any]] = []
+    for word in words:
+        mid = (float(word.get("t0") or 0.0) + float(word.get("t1") or 0.0)) / 2.0
+        if t0 - 0.05 <= mid <= t1 + 0.05:
+            covered.append(word)
+    return covered
+
+
+def _refine_suspect_words(
+    words: list[dict[str, Any]],
+    primary: Any,
+    echoes: list[Any],
+    *,
+    model_id: str,
+    language: str,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Re-listen to non-words and low-confidence words, including a cleaner copy."""
+    from server.asr_enhance import choose_spoken_span, word_is_suspect
+
+    if not words:
+        return words
+    clusters: list[list[int]] = []
+    current: list[int] = []
+    for index, word in enumerate(words):
+        suspect = word_is_suspect(str(word.get("text") or ""), float(word.get("probability") or 0.0))
+        if not suspect:
+            if current:
+                clusters.append(current)
+                current = []
+            continue
+        if current and float(word.get("t0") or 0.0) - float(words[current[-1]].get("t1") or 0.0) > 0.8:
+            clusters.append(current)
+            current = []
+        current.append(index)
+    if current:
+        clusters.append(current)
+
+    from server.asr_enhance import is_whole_hebrew_word
+
+    def worst(cluster: list[int]) -> float:
+        return min(float(words[index].get("probability") or 0.0) for index in cluster)
+
+    def has_non_word(cluster: list[int]) -> bool:
+        return any(
+            not is_whole_hebrew_word(str(words[index].get("text") or "")) for index in cluster
+        )
+
+    non_words = sorted((cluster for cluster in clusters if has_non_word(cluster)), key=worst)
+    weak_words = sorted((cluster for cluster in clusters if not has_non_word(cluster)), key=worst)
+    chosen_clusters = non_words[:12] + weak_words[:4]
+    replace_at: dict[int, list[dict[str, Any]]] = {}
+    for cluster in chosen_clusters:
+        first = words[cluster[0]]
+        last = words[cluster[-1]]
+        span0 = float(first.get("t0") or 0.0)
+        span1 = float(last.get("t1") or span0)
+        window0 = max(0.0, span0 - 3.0)
+        window1 = span1 + 3.0
+        alternatives: list[list[dict[str, Any]]] = []
+        for audio in [primary, *echoes]:
+            heard = _words_covering(_decode_clip(
+                audio, window0, window1, model_id=model_id, language=language, sample_rate=sample_rate
+            ), span0, span1)
+            if heard:
+                alternatives.append(heard)
+        original = [words[index] for index in cluster]
+        picked = choose_spoken_span(original, alternatives)
+        if picked is not original:
+            replace_at[cluster[0]] = [
+                {**word, "speaker": first.get("speaker")} for word in picked
+            ]
+
+    rebuilt: list[dict[str, Any]] = []
+    skip_until = -1
+    cluster_starts = {cluster[0]: cluster for cluster in chosen_clusters}
+    for index, word in enumerate(words):
+        if index < skip_until:
+            continue
+        if index in replace_at:
+            rebuilt.extend(replace_at[index])
+            skip_until = cluster_starts[index][-1] + 1
+            continue
+        rebuilt.append(word)
+    return rebuilt
+
+
+def _label_two_speakers(texts: dict[str, str]) -> dict[str, str]:
+    """Map speaker keys to caller/agent. The inbound IVR leg is the caller."""
+    import re
+
+    from server.asr_enhance import maybe_swap_leg_labels
+
+    # Desk greeting "טרוט שלום" marks the Trott agent, even when MixMonitor
+    # stored that voice under the file named caller.
+    trott = [
+        speaker
+        for speaker, text in texts.items()
+        if re.search(r"טרוט\s+שלום", text or "")
+    ]
+    if len(trott) == 1 and len(texts) == 2:
+        other = next(speaker for speaker in texts if speaker != trott[0])
+        return {trott[0]: "agent", other: "caller"}
+    outside = [
+        speaker
+        for speaker, text in texts.items()
+        if re.search(r"שהתקשרתם|אנא המתינו", text or "")
+    ]
+    if len(outside) == 1 and len(texts) == 2:
+        other = next(speaker for speaker in texts if speaker != outside[0])
+        return {outside[0]: "caller", other: "agent"}
+    if "agent" in texts and "caller" in texts and maybe_swap_leg_labels(texts["agent"], texts["caller"]):
+        return {"agent": "caller", "caller": "agent"}
+    return {}
 
 
 def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
@@ -258,14 +522,38 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
 
     Prefers separate caller/agent legs (real speaker separation). Falls back to mixed.
     """
+    set_retranscribe_progress(
+        call_id, percent=2, message="מכין הקלטות…", status="running"
+    )
+    try:
+        return _retranscribe_call_body(call_id, language=language)
+    except Exception as exc:
+        set_retranscribe_progress(
+            call_id,
+            percent=100,
+            message=str(exc)[:160] or "תמלול מחדש נכשל",
+            status="error",
+        )
+        raise
+
+
+def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
     from server.asr_enhance import (
         crm_lexicon,
         domain_lexicon,
-        maybe_swap_leg_labels,
     )
     from server.voice_catalog import (
+        align_to_reference,
+        assign_speakers_by_energy,
         audio_path,
+        prefer_clearer_overlap,
+        bridge_dual_legs,
+        bridge_partner,
+        group_words_into_turns,
         load_manifest,
+        materialize_bridged_dual_legs,
+        partition_legs,
+        read_wav_f32,
         repair_truncated_mix,
         save_manifest,
         save_segments,
@@ -287,92 +575,206 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
         )
     )
 
-    legs: list[tuple[str, Path]] = []
-    for kind in ("agent", "caller"):
-        path = audio_path(call_id, kind)
-        if path is not None and path.exists() and path.stat().st_size > 1000:
-            legs.append((kind, path))
-    if not legs:
+    set_retranscribe_progress(call_id, percent=8, message="מאתר ערוצי שיחה…")
+    keepers, echoes = partition_legs(call_id)
+    if not keepers:
         mixed = audio_path(call_id, "mixed")
         if mixed is None or not mixed.exists():
             raise FileNotFoundError(f"no local audio for call {call_id}")
-        legs = [("mixed", mixed)]
+        keepers = [("mixed", mixed)]
+    dual = bridge_dual_legs(call_id) if len(keepers) == 1 else None
+    partner = None if dual else (bridge_partner(call_id) if len(keepers) == 1 else None)
+
+    sources: list[dict[str, Any]] = []
+    if dual is not None:
+        # One-sided local file: transcribe the sibling's clean mono legs.
+        set_retranscribe_progress(
+            call_id,
+            percent=12,
+            message=f"מגשר לשיחה הפנימית · {dual.get('call_id')}",
+        )
+        bridged_audio = materialize_bridged_dual_legs(call_id, dual)
+        if bridged_audio:
+            man = {**man, "audio": {**(man.get("audio") or {}), **bridged_audio}}
+            save_manifest(call_id, man)
+        mixed_samples, mixed_rate = read_wav_f32(dual["mixed_path"])
+        offset = float(dual["offset_s"])
+        for leg in dual["legs"]:
+            samples, rate = read_wav_f32(leg["path"])
+            local_leg = audio_path(call_id, leg["kind"])
+            sources.append(
+                {
+                    "speaker": leg["kind"],
+                    "path": local_leg if local_leg is not None else leg["path"],
+                    "samples": align_to_reference(
+                        samples, offset_s=offset, sample_rate=rate or mixed_rate
+                    ),
+                    "echoes": [mixed_samples],
+                    "offset_s": offset,
+                    "rate": rate or mixed_rate,
+                }
+            )
+    else:
+        for kind, path in keepers:
+            samples, rate = read_wav_f32(path)
+            echo_samples = []
+            for _echo_kind, echo_path in echoes:
+                echo_audio, _echo_rate = read_wav_f32(echo_path)
+                echo_samples.append(echo_audio)
+            sources.append(
+                {
+                    "speaker": kind,
+                    "path": path,
+                    "samples": samples,
+                    "echoes": echo_samples,
+                    "offset_s": 0.0,
+                    "rate": rate,
+                }
+            )
+        if partner is not None:
+            samples, rate = read_wav_f32(partner["path"])
+            other = "agent" if keepers[0][0] != "agent" else "caller"
+            sources.append(
+                {
+                    "speaker": other,
+                    "path": partner["path"],
+                    "samples": align_to_reference(
+                        samples, offset_s=float(partner["offset_s"]), sample_rate=rate
+                    ),
+                    "echoes": [],
+                    "offset_s": float(partner["offset_s"]),
+                    "rate": rate,
+                }
+            )
 
     leg_results: dict[str, dict[str, Any]] = {}
     total_ms = 0.0
     total_audio = 0.0
     model_id = ""
     prompt = ""
-    for speaker, wav in legs:
-        result = transcribe_file(wav, language=language, lexicon=lexicon)
-        leg_results[speaker] = result
+    words: list[dict[str, Any]] = []
+    timeline_text: dict[str, str] = {}
+    sample_rate = 16_000
+    leg_count = max(1, len(sources))
+    for index, source in enumerate(sources):
+        set_retranscribe_progress(
+            call_id,
+            percent=15 + (index * 55 / leg_count),
+            message=f"מתמלל ערוץ {index + 1}/{leg_count}…",
+        )
+        result = transcribe_file(source["path"], language=language, lexicon=lexicon)
+        leg_results[source["speaker"]] = result
         dur = float(result.get("audio_seconds") or 0.0)
-        if dur <= 0:
-            try:
-                import wave
-
-                with wave.open(str(wav), "rb") as handle:
-                    frames = handle.getnframes()
-                    rate = handle.getframerate() or 1
-                    dur = float(frames) / float(rate)
-            except Exception:
-                dur = 0.0
+        if dur <= 0 and source["samples"].size:
+            dur = float(source["samples"].size) / float(source["rate"] or sample_rate)
             result["audio_seconds"] = dur
         total_ms += float(result.get("processing_ms") or 0.0)
         total_audio = max(total_audio, dur)
         model_id = str(result.get("model") or model_id)
         prompt = str(result.get("initial_prompt") or prompt)
-
-    # Older catalog files may still have MixMonitor receive/transmit swapped.
-    speaker_map = {"agent": "agent", "caller": "caller", "mixed": "mixed"}
-    if (
-        "agent" in leg_results
-        and "caller" in leg_results
-        and maybe_swap_leg_labels(
-            (leg_results["agent"].get("text") or ""),
-            (leg_results["caller"].get("text") or ""),
+        sample_rate = int(source["rate"] or sample_rate)
+        leg_words = list(result.get("words") or [])
+        if not leg_words:
+            for seg in result.get("segments") or []:
+                seg_text = (seg.get("text") or "").strip()
+                if seg_text:
+                    leg_words.append(
+                        {
+                            "text": seg_text,
+                            "t0": float(seg.get("t0") or 0.0),
+                            "t1": float(seg.get("t1") or 0.0),
+                            "probability": 1.0,
+                        }
+                    )
+        offset = float(source["offset_s"])
+        shifted = []
+        for word in leg_words:
+            t0 = float(word.get("t0") or 0.0) + offset
+            t1 = float(word.get("t1") or t0) + offset
+            if t1 < 0:
+                continue
+            shifted.append({**word, "t0": t0, "t1": t1, "speaker": source["speaker"]})
+        # Role labels use only speech that falls on this call's timeline, so a
+        # trunk IVR recorded before we joined cannot force the wrong side.
+        timeline_text[source["speaker"]] = " ".join(
+            str(word.get("text") or "").strip()
+            for word in shifted
+            if float(word.get("t0") or 0.0) >= 0 and (word.get("text") or "").strip()
+        ).strip()
+        refined = _refine_suspect_words(
+            shifted,
+            source["samples"],
+            source["echoes"],
+            model_id=model_id or MODEL,
+            language=language,
+            sample_rate=sample_rate,
         )
-    ):
-        speaker_map = {"agent": "caller", "caller": "agent", "mixed": "mixed"}
-        logger.info("retranscribe swapped agent/caller labels for %s", call_id)
+        words.extend(refined)
+
+    set_retranscribe_progress(call_id, percent=78, message="מפריד דוברים ומלטש תמליל…")
+    leg_audio = {source["speaker"]: source["samples"] for source in sources}
+    words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
+    words = prefer_clearer_overlap(words)
+    turns = group_words_into_turns(words)
+    speaker_text = {
+        speaker: text
+        for speaker, text in timeline_text.items()
+        if text
+    } or {
+        speaker: (result.get("text") or "").strip()
+        for speaker, result in leg_results.items()
+        if (result.get("text") or "").strip()
+    }
+    relabel = _label_two_speakers(speaker_text)
+    if relabel:
+        logger.info("retranscribe relabeled speakers for %s: %s", call_id, relabel)
+        for turn in turns:
+            turn["speaker"] = relabel.get(turn["speaker"], turn["speaker"])
+
+    try:
+        from server.asr_enhance import enhance_transcript, polish_segments_with_context
+
+        for turn in turns:
+            turn["text"] = enhance_transcript(
+                turn["text"], language=language, use_bert=False, lexicon=lexicon
+            )
+        use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
+        if use_bert and turns:
+            turns = polish_segments_with_context(turns, language=language)
+    except Exception:
+        logger.debug("turn polish failed", exc_info=True)
 
     segments: list[dict[str, Any]] = []
-    for file_kind, result in leg_results.items():
-        speaker = speaker_map.get(file_kind, file_kind)
-        text = (result.get("text") or "").strip()
-        if not text:
+    for turn in turns:
+        turn_text = (turn.get("text") or "").strip()
+        if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
-        whisper_segs = result.get("segments") or []
-        if whisper_segs:
-            for seg in whisper_segs:
-                seg_text = (seg.get("text") or "").strip()
-                if not seg_text:
-                    continue
-                segments.append(
-                    {
-                        "speaker": speaker,
-                        "text": seg_text,
-                        "t0": float(seg.get("t0") or 0.0),
-                        "t1": float(seg.get("t1") or 0.0),
-                        "final": True,
-                        "source": "retranscribe",
-                    }
-                )
-        else:
-            dur = float(result.get("audio_seconds") or 0.0)
+        segments.append(
+            {
+                "speaker": turn.get("speaker") or "mixed",
+                "text": turn_text,
+                "t0": float(turn.get("t0") or 0.0),
+                "t1": float(turn.get("t1") or 0.0),
+                "final": True,
+                "source": "retranscribe",
+            }
+        )
+    if not segments:
+        # No word times: keep one block per leg so the call is not blank.
+        for speaker, result in leg_results.items():
+            text = (result.get("text") or "").strip()
+            if not text:
+                continue
             segments.append(
                 {
-                    "speaker": speaker,
+                    "speaker": relabel.get(speaker, speaker),
                     "text": text,
                     "t0": 0.0,
-                    "t1": dur,
+                    "t1": float(result.get("audio_seconds") or 0.0),
                     "final": True,
                     "source": "retranscribe",
                 }
             )
-    # Chronological merge across parallel legs.
-    # Use the timed segments, not each leg's single blob: the blob can repeat
-    # a prompt phrase that the segment list already resolved.
     segments.sort(key=lambda s: (float(s.get("t0") or 0.0), s.get("speaker") or ""))
     labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
     text = "\n".join(
@@ -395,8 +797,14 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
             "processing_ms": total_ms,
             "audio_seconds": total_audio,
             "initial_prompt": prompt,
-            "mode": "dual-leg" if len(legs) > 1 else legs[0][0],
-            "legs_swapped": speaker_map.get("agent") == "caller",
+            "mode": "dual-leg" if len(sources) > 1 else sources[0]["speaker"],
+            "legs_swapped": bool(relabel),
+            "bridge_partner": (
+                dual.get("call_id")
+                if dual
+                else (partner.get("call_id") if partner else "")
+            ),
+            "bridge_mode": "dual-legs" if dual else ("partner" if partner else "local"),
         },
     }
     save_manifest(call_id, man)
@@ -424,6 +832,9 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
     except Exception:
         logger.debug("CRM update after retranscribe failed", exc_info=True)
 
+    set_retranscribe_progress(
+        call_id, percent=100, message="תמלול מחדש הושלם", status="done"
+    )
     return {
         "call_id": call_id,
         "text": text,

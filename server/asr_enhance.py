@@ -143,12 +143,13 @@ _DIALOGUE_START_RE = re.compile(
 )
 
 _AGENT_ROLE_RE = re.compile(
-    r"פותח\w*\s+ל\w*\s+קריאה|בשמחה|אני\s+מחדש\w*|נחזור\s+אלי|"
-    r"מה\s+קורה\s+מה\s+נשמע|לא\s+מבינים\s+מילה"
+    r"טרוט\s+שלום|פותח\w*\s+ל\w*\s+קריאה|בשמחה|אני\s+מחדש\w*|נחזור\s+אלי|"
+    r"מה\s+קורה\s+מה\s+נשמע|מה\s+נשמע\s*\?|בסדר,?\s*מי\s+זאת|לא\s+מבינים\s+מילה"
 )
 _CUSTOMER_ROLE_RE = re.compile(
     r"יש\s+לי\s+תקלה|המייל\s+שלי|תחזרו\s+אליי|דחוף\s+לי|"
-    r"בחברת\s+|אני\s+צריך\s+את\s+העזרה|לא\s+מקבל\s+מייל"
+    r"בחברת\s+|אני\s+צריך\s+את\s+העזרה|לא\s+מקבל\s+מייל|"
+    r"זו\s+\w+\s+מ|מדברת\s+|מהרשות|לפיתוח\s+כלכלי|טל\s*אביב|תל\s*אביב"
 )
 
 
@@ -260,6 +261,14 @@ def build_initial_prompt(
         for tok in ("טרוט", "ממוחשב"):
             if tok not in terms:
                 terms.append(tok)
+        try:
+            from server.corrections import correction_lexicon_terms
+
+            for tok in correction_lexicon_terms():
+                if tok not in terms:
+                    terms.append(tok)
+        except Exception:
+            pass
     # A long IVR script in the prompt makes Whisper treat the first 30s as
     # that script and drop it. Keep only a few short extra words.
     base = " ".join(parts)
@@ -785,6 +794,60 @@ def choose_contextual_neighbor(
     return original
 
 
+def is_whole_hebrew_word(word: str) -> bool:
+    """True when AlephBERT knows the token as one word, not a smashed syllable."""
+    bare = _normalize_token(word)
+    if not re.fullmatch(r"[א-ת]{2,}", bare):
+        return True
+    if not _bert_available():
+        return True
+    return _bert_single_id(bare) >= 0
+
+
+def word_is_suspect(text: str, probability: float, *, max_prob: float = 0.6) -> bool:
+    """A span needs another listen when it is not a word, or the model is unsure."""
+    bare = _normalize_token(text)
+    if not re.fullmatch(r"[א-ת]{2,}", bare):
+        return False
+    if not is_whole_hebrew_word(bare):
+        return True
+    return float(probability) < max_prob
+
+
+def choose_spoken_span(
+    original: list[dict],
+    alternatives: list[list[dict]],
+    *,
+    real_word=is_whole_hebrew_word,
+) -> list[dict]:
+    """Keep the real-word reading with the stronger acoustic score.
+
+    A confident real word stays. A non-word or a weak reading yields to an
+    alternative whose words are all real and whose mean probability is higher.
+    """
+
+    def mean_p(words: list[dict]) -> float:
+        if not words:
+            return 0.0
+        return sum(float(word.get("probability") or 0.0) for word in words) / len(words)
+
+    def all_real(words: list[dict]) -> bool:
+        return all(real_word(str(word.get("text") or "")) for word in words)
+
+    if original and all_real(original) and mean_p(original) >= 0.6:
+        return original
+    best = original
+    best_score = mean_p(original) if original and all_real(original) else -1.0
+    for alternative in alternatives:
+        if not alternative or not all_real(alternative):
+            continue
+        score = mean_p(alternative)
+        if score > best_score:
+            best = alternative
+            best_score = score
+    return best
+
+
 @lru_cache(maxsize=4096)
 def _confusable_variants(word: str) -> tuple[str, ...]:
     found: set[str] = set()
@@ -999,6 +1062,14 @@ def enhance_transcript(
     context_after: str = "",
 ) -> str:
     repaired = lexicon_correct(text, lexicon=lexicon)
+    try:
+        from server.corrections import apply_correction_pairs
+        from server.voice_catalog import collapse_stutter_text
+
+        repaired = apply_correction_pairs(repaired)
+        repaired = collapse_stutter_text(repaired)
+    except Exception:
+        pass
     if use_bert:
         repaired = contextual_neighbor_polish(
             repaired,
@@ -1011,4 +1082,12 @@ def enhance_transcript(
         )
         # Re-run cheap rules after BERT in case it left a near-miss.
         repaired = lexicon_correct(repaired, lexicon=lexicon)
+        try:
+            from server.corrections import apply_correction_pairs
+            from server.voice_catalog import collapse_stutter_text
+
+            repaired = apply_correction_pairs(repaired)
+            repaired = collapse_stutter_text(repaired)
+        except Exception:
+            pass
     return repaired.strip()

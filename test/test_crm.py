@@ -18,6 +18,15 @@ def test_analyze_vibe_and_subject():
     assert vibe["label"] == "חיובי"
     bad = analyze_vibe("יש תקלה חמורה ואני כועס")
     assert bad["label"] == "שלילי"
+    shout = analyze_vibe(
+        "טוב בסדר את לא צריכה לצעוק. בסוף יופי תודה רבה ביי"
+    )
+    assert shout["label"] == "שלילי"
+    assert shout["strong_negative_hits"] >= 1
+    # Polite "אשמח" must not count as slang "אש" / bare "שמח".
+    polite = analyze_vibe("בסדר? אז אני אשמח מאוד.")
+    assert polite["positive_hits"] >= 1
+    assert polite["label"] in {"חיובי", "ניטרלי"}
     subject = extract_subject("שלום. יש בעיה בחשבונית של החודש. תודה")
     assert "חשבונית" in subject or "בעיה" in subject
 

@@ -19,30 +19,76 @@ POSITIVE = (
     "מעולה",
     "יופי",
     "סבבה",
-    "אש",
     "נהדר",
     "מצוין",
-    "שמח",
+    "אשמח",
     "thanks",
     "great",
     "perfect",
     "awesome",
 )
+# Short slang like "אש" / bare "שמח" false-hit inside "אשמח" — keep out.
 NEGATIVE = (
     "כועס",
+    "כועסת",
     "עצבני",
+    "עצבנית",
     "גרוע",
     "בעיה",
     "תקלה",
     "לא עובד",
+    "לא עובדים",
     "מאוכזב",
+    "מאוכזבת",
     "תביעה",
     "לבטל",
+    "לצעוק",
+    "צועק",
+    "צועקת",
+    "צועקים",
+    "צעקות",
+    "צעקה",
+    "מתלונן",
+    "מתלוננת",
+    "תלונה",
+    "לא תחזרו",
+    "לא חזרו",
+    "לא חוזרים",
+    "זכותי",
+    "נראה לכם",
+    "לא נותנים",
+    "מזלזל",
+    "מזלזלים",
+    "חצוף",
+    "חצופה",
     "angry",
     "terrible",
     "broken",
     "urgent",
     "complaint",
+    "shout",
+    "yelling",
+)
+# Conflict / raised-voice cues force a negative label even if the call ends politely.
+STRONG_NEGATIVE = (
+    "לצעוק",
+    "צועק",
+    "צועקת",
+    "צועקים",
+    "צעקות",
+    "צעקה",
+    "כועס",
+    "כועסת",
+    "עצבני",
+    "עצבנית",
+    "תביעה",
+    "מאוכזב",
+    "מאוכזבת",
+    "תלונה",
+    "מתלונן",
+    "מתלוננת",
+    "yelling",
+    "shout",
 )
 PROBLEM_HINTS = (
     "תקלה",
@@ -77,20 +123,51 @@ def normalize_problem(text: str) -> str:
     return cleaned[:120]
 
 
+def _phrase_hits(text: str, phrases: tuple[str, ...]) -> int:
+    """Count phrase hits; require Hebrew/Latin boundaries for very short tokens."""
+    hits = 0
+    for phrase in phrases:
+        p = (phrase or "").strip().lower()
+        if not p:
+            continue
+        if len(p) <= 2:
+            hits += len(
+                re.findall(
+                    rf"(?<![א-תa-z0-9]){re.escape(p)}(?![א-תa-z0-9])",
+                    text,
+                    flags=re.IGNORECASE,
+                )
+            )
+        else:
+            hits += text.count(p)
+    return hits
+
+
 def analyze_vibe(transcript: str) -> dict[str, Any]:
     text = (transcript or "").lower()
-    pos = sum(1 for w in POSITIVE if w in text)
-    neg = sum(1 for w in NEGATIVE if w in text)
+    pos = _phrase_hits(text, POSITIVE)
+    neg = _phrase_hits(text, NEGATIVE)
+    strong = _phrase_hits(text, STRONG_NEGATIVE)
+    # Weight raised-voice / anger cues so a polite goodbye cannot mask them.
+    weighted_neg = neg + strong
     score = 0.0
-    if pos or neg:
-        score = (pos - neg) / max(pos + neg, 1)
+    if pos or weighted_neg:
+        score = (pos - weighted_neg) / max(pos + weighted_neg, 1)
+    if strong:
+        score = min(score, -0.5)
     if score >= 0.35:
         label = "חיובי"
     elif score <= -0.35:
         label = "שלילי"
     else:
         label = "ניטרלי"
-    return {"score": round(score, 3), "label": label, "positive_hits": pos, "negative_hits": neg}
+    return {
+        "score": round(score, 3),
+        "label": label,
+        "positive_hits": pos,
+        "negative_hits": neg,
+        "strong_negative_hits": strong,
+    }
 
 
 def extract_subject(transcript: str, language: str = "he") -> str:

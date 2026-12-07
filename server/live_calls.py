@@ -201,6 +201,26 @@ class LiveCallHub:
         await self.broadcast({"type": "call_ended", "call": self._public(call)})
         return call
 
+    async def apply_retranscript(
+        self,
+        call_id: str,
+        *,
+        text: str,
+        segments: list[dict[str, Any]],
+        audio: Optional[dict[str, str]] = None,
+    ) -> None:
+        """Replace the one-channel live transcript with the two-speaker catalog."""
+        call = self.calls.get(call_id)
+        if call is None:
+            return
+        call.final_text = text
+        call.partial_text = text
+        call.segments = list(segments)
+        if audio:
+            call.audio = dict(audio)
+        call.status = "ended"
+        await self.broadcast({"type": "call_ended", "call": self._public(call)})
+
     async def remove_call(self, call_id: str) -> None:
         async with self._lock:
             self.calls.pop(call_id, None)

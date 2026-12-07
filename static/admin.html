@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=3" />
+    <link rel="stylesheet" href="/static/admin.css?v=8" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -39,6 +39,7 @@
         <button class="tab" role="tab" aria-selected="false" data-tab="calls">שיחות</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="corrections">תיקוני ASR</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
       </nav>
 
@@ -137,6 +138,25 @@
         <div id="lexiconResults" class="results"></div>
       </section>
 
+      <section id="panel-corrections" class="panel" role="tabpanel" hidden>
+        <header class="panel-head">
+          <div>
+            <h2>תיקוני ASR ואימון LoRA</h2>
+            <p>
+              כל תיקון בשיחה נשמר כקליפ זהב. אחרי מספיק תיקונים אפשר לשפר את המודל המקומי.
+              האימון לא רץ בזמן שיחה חיה.
+            </p>
+          </div>
+          <div class="call-dialog-actions">
+            <button id="asrTrainBtn" class="primary-btn" type="button">שפר מודל</button>
+            <button id="asrAdapterClearBtn" class="ghost-btn" type="button">חזרה למודל בסיס</button>
+          </div>
+        </header>
+        <p id="correctionsMsg" class="form-msg" aria-live="polite"></p>
+        <div id="asrTrainStatus" class="status-card"></div>
+        <div id="correctionsResults" class="results"></div>
+      </section>
+
       <section id="panel-insights" class="panel" role="tabpanel" hidden>
         <header class="panel-head">
           <div>
@@ -169,12 +189,14 @@
             <p id="callDetailMeta" class="call-dialog-meta"></p>
           </div>
           <div class="call-dialog-actions">
+            <button id="compareElevenBtn" class="ghost-btn" type="button">השווה ל-ElevenLabs</button>
             <button id="retranscribeBtn" class="ghost-btn" type="button">תמלל מחדש</button>
             <button value="cancel" class="ghost-btn" type="submit">סגור</button>
           </div>
         </header>
         <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
         <div class="call-dialog-audio" id="callDetailAudio"></div>
+        <div id="callDetailDeltas" class="call-deltas" hidden aria-label="ASR deltas"></div>
         <div id="callDetailSpeakers" class="call-speakers" aria-label="Speakers transcript"></div>
         <details class="call-raw">
           <summary>תמליל מלא (גולמי)</summary>
@@ -183,6 +205,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=4" type="module"></script>
+    <script src="/static/admin.js?v=12" type="module"></script>
   </body>
 </html>
