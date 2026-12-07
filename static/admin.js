@@ -640,12 +640,45 @@ callDetailSpeakers?.addEventListener("click", (e) => {
   beginTurnEdit(article);
 });
 
+function renderRetranscribeProgress(percent, message) {
+  if (!callDetailRetranscribeStatus) return;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  callDetailRetranscribeStatus.innerHTML = `
+    <span class="retranscribe-progress" role="status">
+      <span class="retranscribe-spinner" aria-hidden="true"></span>
+      <span class="retranscribe-copy">${escapeHtml(message || "מתמלל מחדש…")}</span>
+      <strong class="retranscribe-pct">${pct}%</strong>
+    </span>
+    <span class="retranscribe-bar" aria-hidden="true"><span style="width:${pct}%"></span></span>`;
+}
+
 async function retranscribeActiveCall() {
   if (!activeCallDetailId || !retranscribeBtn) return;
   retranscribeBtn.disabled = true;
-  if (callDetailRetranscribeStatus) {
-    callDetailRetranscribeStatus.textContent = "מתמלל מחדש מההקלטה המקומית…";
-  }
+  if (compareElevenBtn) compareElevenBtn.disabled = true;
+  renderRetranscribeProgress(1, "מתחיל תמלול מחדש…");
+  let stopPoll = false;
+  const poll = (async () => {
+    while (!stopPoll) {
+      try {
+        const progRes = await fetch(
+          `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe/progress`
+        );
+        if (progRes.ok) {
+          const prog = await progRes.json();
+          if (prog?.status && prog.status !== "idle") {
+            renderRetranscribeProgress(
+              prog.percent ?? 0,
+              prog.message || "מתמלל מחדש…"
+            );
+          }
+        }
+      } catch (_) {
+        /* keep waiting on the main request */
+      }
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    }
+  })();
   try {
     const res = await fetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe`,
@@ -664,7 +697,7 @@ async function retranscribeActiveCall() {
         transcript: result.text,
         segments: result.segments || [],
         audio: result.audio || {},
-        speakers: ["mixed"],
+        speakers: result.speakers || ["mixed"],
         status: "ended",
         ...(result.manifest || {}),
       },
@@ -678,7 +711,11 @@ async function retranscribeActiveCall() {
     if (callDetailRetranscribeStatus) {
       callDetailRetranscribeStatus.textContent = "תמלול מחדש נכשל — נסה שוב.";
     }
+  } finally {
+    stopPoll = true;
+    await poll;
     retranscribeBtn.disabled = false;
+    if (compareElevenBtn) compareElevenBtn.disabled = false;
   }
 }
 

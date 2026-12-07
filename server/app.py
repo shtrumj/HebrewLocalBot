@@ -555,6 +555,13 @@ async def call_audio(call_id: str, kind: str) -> FileResponse:
     return FileResponse(path, media_type="audio/wav", filename=f"{call_id}-{kind}.wav")
 
 
+@app.get("/api/calls/{call_id}/retranscribe/progress")
+async def call_retranscribe_progress(call_id: str) -> dict:
+    from server.call_summary import get_retranscribe_progress
+
+    return get_retranscribe_progress(call_id)
+
+
 @app.post("/api/calls/{call_id}/retranscribe")
 async def call_retranscribe(call_id: str) -> dict:
     """Re-run local Whisper+BERT/lexicon enhance on catalog audio."""

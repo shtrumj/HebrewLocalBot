@@ -278,6 +278,41 @@ body {
   color: var(--muted);
   font-size: 0.85rem;
 }
+.retranscribe-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+.retranscribe-spinner {
+  width: 0.95rem;
+  height: 0.95rem;
+  border-radius: 999px;
+  border: 2px solid rgba(61, 214, 198, 0.25);
+  border-top-color: #3dd6c6;
+  animation: retranscribe-spin 0.7s linear infinite;
+}
+.retranscribe-pct {
+  font-variant-numeric: tabular-nums;
+  color: #3dd6c6;
+}
+.retranscribe-bar {
+  display: block;
+  margin-top: 0.45rem;
+  height: 0.35rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.retranscribe-bar > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #3dd6c6, #f0a45d);
+  transition: width 0.35s ease;
+}
+@keyframes retranscribe-spin {
+  to { transform: rotate(360deg); }
+}
 .call-dialog-audio {
   display: grid;
   gap: 0.55rem;

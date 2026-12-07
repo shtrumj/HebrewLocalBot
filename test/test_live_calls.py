@@ -131,6 +131,33 @@ def test_delayed_copy_is_one_signal_and_bridge_partner_is_the_other(tmp_path: Pa
     assert dual["call_id"] == "trunk-012-dual"
     assert {leg["kind"] for leg in dual["legs"]} == {"caller", "agent"}
 
+    # Internal extension call with only one mono side should still pull dual legs.
+    one_side = catalog_dir("ext-209-only")
+    write_wav_pcm16(one_side / "caller.wav", pcm(voice[: rate * 6]))
+    write_wav_pcm16(one_side / "mixed.wav", pcm(voice[: rate * 6]))
+    save_manifest(
+        "ext-209-only",
+        {
+            "started_at": "2026-12-07T10:45:18+00:00",
+            "channel": "SIP/209-0000350a",
+        },
+    )
+    peer_int = catalog_dir("ext-200-dual")
+    write_wav_pcm16(peer_int / "caller.wav", pcm(other[: rate * 6]))
+    write_wav_pcm16(peer_int / "agent.wav", pcm(voice[: rate * 6]))
+    save_manifest(
+        "ext-200-dual",
+        {
+            "started_at": "2026-12-07T10:45:17+00:00",
+            "caller": "200",
+            "connected_line": "209",
+            "channel": "SIP/200-0000350b",
+        },
+    )
+    internal = bridge_dual_legs("ext-209-only")
+    assert internal is not None
+    assert internal["call_id"] == "ext-200-dual"
+
 
 def test_repair_truncated_mix_rebuilds_full_length(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path)
