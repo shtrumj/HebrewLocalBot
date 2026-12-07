@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=9" />
+    <link rel="stylesheet" href="/static/admin.css?v=10" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -189,6 +189,8 @@
             <p id="callDetailMeta" class="call-dialog-meta"></p>
           </div>
           <div class="call-dialog-actions">
+            <button id="shareCallBtn" class="ghost-btn" type="button" title="העתק קישור שיתוף ציבורי">שתף</button>
+            <button id="exportTranscriptBtn" class="ghost-btn" type="button" title="ייצוא תמליל עם הפרדת דוברים">ייצא תמליל</button>
             <button id="compareElevenBtn" class="ghost-btn" type="button">השווה ל-ElevenLabs</button>
             <button id="retranscribeBtn" class="ghost-btn" type="button">תמלל מחדש</button>
             <button value="cancel" class="ghost-btn" type="submit">סגור</button>
@@ -205,6 +207,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=13" type="module"></script>
+    <script src="/static/admin.js?v=15" type="module"></script>
   </body>
 </html>

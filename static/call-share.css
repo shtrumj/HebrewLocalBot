@@ -1,0 +1,30 @@
+.share-shell {
+  width: min(820px, calc(100% - 2rem));
+  margin: 0 auto;
+  padding: 2rem 0 3rem;
+  display: grid;
+  gap: 1rem;
+}
+.share-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: start;
+  flex-wrap: wrap;
+}
+.share-top h1 {
+  margin: 0.2rem 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.4rem, 3vw, 1.9rem);
+}
+.share-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.share-shell .speaker-turn {
+  cursor: default;
+}
+.share-shell .who-row {
+  margin-bottom: 0.25rem;
+}

@@ -82,6 +82,18 @@ async def on_startup() -> None:
     ensure_lexicon_table()
     ensure_corrections_table()
     seed_settings()
+    try:
+        from server.share_ids import backfill_share_uuids
+
+        stats = backfill_share_uuids()
+        logger.info(
+            "share uuid backfill scanned=%s db=%s catalog=%s",
+            stats.get("scanned"),
+            stats.get("db_updated"),
+            stats.get("catalog_updated"),
+        )
+    except Exception:
+        logger.exception("share uuid backfill failed")
     await call_summary_service.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
         logger.info("skipping model warmup")
@@ -121,6 +133,47 @@ async def favicon() -> FileResponse:
 @app.get("/admin")
 async def admin() -> FileResponse:
     return FileResponse(STATIC_DIR / "admin.html")
+
+
+@app.get("/calls/{share_uuid}")
+async def shared_call_page(share_uuid: str) -> FileResponse:
+    from server.share_ids import get_call_id_by_share_uuid, is_valid_share_uuid
+
+    if not is_valid_share_uuid(share_uuid) or get_call_id_by_share_uuid(share_uuid) is None:
+        raise HTTPException(status_code=404, detail="call not found")
+    return FileResponse(STATIC_DIR / "call-share.html")
+
+
+@app.get("/api/calls/share/{share_uuid}")
+async def shared_call_api(share_uuid: str) -> dict:
+    from server.share_ids import get_call_id_by_share_uuid, is_valid_share_uuid, public_call_payload
+
+    if not is_valid_share_uuid(share_uuid):
+        raise HTTPException(status_code=404, detail="call not found")
+    call_id = get_call_id_by_share_uuid(share_uuid)
+    if not call_id:
+        raise HTTPException(status_code=404, detail="call not found")
+    payload = public_call_payload(call_id)
+    if not payload:
+        raise HTTPException(status_code=404, detail="call not found")
+    return payload
+
+
+@app.get("/api/calls/share/{share_uuid}/audio/{kind}")
+async def shared_call_audio(share_uuid: str, kind: str) -> FileResponse:
+    from server.share_ids import get_call_id_by_share_uuid, is_valid_share_uuid
+
+    if not is_valid_share_uuid(share_uuid):
+        raise HTTPException(status_code=404, detail="call not found")
+    if kind not in {"mixed", "caller", "agent"}:
+        raise HTTPException(status_code=400, detail="kind must be mixed|caller|agent")
+    call_id = get_call_id_by_share_uuid(share_uuid)
+    if not call_id:
+        raise HTTPException(status_code=404, detail="call not found")
+    path = audio_path(call_id, kind)
+    if path is None:
+        raise HTTPException(status_code=404, detail="audio not found")
+    return FileResponse(path, media_type="audio/wav", filename=f"{share_uuid}-{kind}.wav")
 
 
 @app.get("/api/admin/settings")
@@ -171,6 +224,8 @@ async def admin_calls(
 
 @app.get("/api/admin/calls/{call_id}")
 async def admin_call_detail(call_id: str) -> dict:
+    from server.share_ids import ensure_call_share_uuid
+
     row = get_call(call_id)
     if row is None:
         segs = load_segments(call_id)
@@ -180,9 +235,12 @@ async def admin_call_detail(call_id: str) -> dict:
         text = man.get("text") or " ".join(
             s.get("text", "") for s in segs if s.get("final", True)
         )
+        share_uuid = ensure_call_share_uuid(call_id)
         return {
             "call_id": call_id,
             "id": call_id,
+            "share_uuid": share_uuid,
+            "share_path": f"/calls/{share_uuid}" if share_uuid else "",
             "segments": segs,
             "audio": man.get("audio") or {},
             "transcript": text,
@@ -205,6 +263,9 @@ async def admin_call_detail(call_id: str) -> dict:
     if not row.get("text"):
         row["text"] = row.get("transcript") or ""
         row["final_text"] = row["text"]
+    if not row.get("share_uuid"):
+        row["share_uuid"] = ensure_call_share_uuid(call_id)
+        row["share_path"] = f"/calls/{row['share_uuid']}" if row["share_uuid"] else ""
     return row
 
 

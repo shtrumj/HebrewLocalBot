@@ -269,14 +269,43 @@ body {
   font-size: 1.2rem;
 }
 .call-dialog-actions {
+  position: relative;
   display: flex;
   gap: 0.5rem;
   align-items: flex-start;
+  flex-wrap: wrap;
 }
 .call-dialog-meta {
   margin: 0;
   color: var(--muted);
   font-size: 0.85rem;
+}
+.export-transcript-menu {
+  position: absolute;
+  top: calc(100% + 0.35rem);
+  left: 0;
+  z-index: 5;
+  display: grid;
+  gap: 0.25rem;
+  min-width: 10.5rem;
+  padding: 0.35rem;
+  border-radius: 12px;
+  border: 1px solid rgba(61, 214, 198, 0.28);
+  background: rgba(12, 22, 20, 0.96);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+.export-transcript-menu button {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  text-align: right;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+  cursor: pointer;
+}
+.export-transcript-menu button:hover {
+  background: rgba(61, 214, 198, 0.14);
 }
 .retranscribe-progress {
   display: inline-flex;

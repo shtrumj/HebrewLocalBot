@@ -513,14 +513,25 @@ def save_analyzed_call(
         except Exception:
             logger.debug("segment catalog save failed", exc_info=True)
 
+    from server.share_ids import ensure_call_share_uuid, ensure_share_uuid_column, new_share_uuid
+
+    ensure_share_uuid_column(path)
+    share_uuid = ""
     with connect(path) as conn:
+        existing = conn.execute(
+            "SELECT share_uuid FROM calls WHERE id = ?", (cid,)
+        ).fetchone()
+        if existing is not None and (existing["share_uuid"] or "").strip():
+            share_uuid = str(existing["share_uuid"]).strip()
+        else:
+            share_uuid = ensure_call_share_uuid(cid, path=path) or new_share_uuid()
         conn.execute(
             """
             INSERT INTO calls(
               id, started_at, ended_at, extension, source_phone, channel, uniqueid,
-              customer_id, subject, transcript, summary, vibe_score, vibe_label,
+              share_uuid, customer_id, subject, transcript, summary, vibe_score, vibe_label,
               language, tags, created_at, speakers_json, audio_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               ended_at=excluded.ended_at,
               subject=excluded.subject,
@@ -530,7 +541,12 @@ def save_analyzed_call(
               vibe_label=excluded.vibe_label,
               tags=excluded.tags,
               speakers_json=excluded.speakers_json,
-              audio_json=excluded.audio_json
+              audio_json=excluded.audio_json,
+              share_uuid=CASE
+                WHEN calls.share_uuid IS NULL OR calls.share_uuid = ''
+                THEN excluded.share_uuid
+                ELSE calls.share_uuid
+              END
             """,
             (
                 cid,
@@ -540,6 +556,7 @@ def save_analyzed_call(
                 normalize_phone(source_phone),
                 channel,
                 uniqueid,
+                share_uuid,
                 customer_id,
                 subject,
                 transcript,
@@ -553,11 +570,24 @@ def save_analyzed_call(
                 json.dumps(audio_map, ensure_ascii=False),
             ),
         )
+    # Keep catalog manifest aligned with the durable share token.
+    try:
+        from server.voice_catalog import load_manifest, save_manifest
+
+        man = load_manifest(cid) or {}
+        if share_uuid and man.get("share_uuid") != share_uuid:
+            save_manifest(cid, {**man, "share_uuid": share_uuid})
+    except Exception:
+        logger.debug("manifest share sync failed", exc_info=True)
+
     record_problems(
         customer_id=customer_id, call_id=cid, problems=problems, path=path
     )
     maybe_write_insights(path=path)
-    return get_call(cid, path=path) or {"id": cid}
+    row = get_call(cid, path=path) or {"id": cid}
+    row["share_uuid"] = share_uuid or row.get("share_uuid") or ""
+    row["share_path"] = f"/calls/{row['share_uuid']}" if row.get("share_uuid") else ""
+    return row
 
 
 def maybe_write_insights(path: Path | None = None) -> None:
@@ -626,6 +656,17 @@ def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
     data.pop("speakers_json", None)
     data.pop("audio_json", None)
     data["call_id"] = data.get("id")
+    try:
+        from server.share_ids import ensure_call_share_uuid
+
+        share = str(data.get("share_uuid") or "").strip()
+        if not share:
+            share = ensure_call_share_uuid(str(data.get("id") or ""), path=path)
+            data["share_uuid"] = share
+        data["share_path"] = f"/calls/{share}" if share else ""
+    except Exception:
+        data["share_uuid"] = data.get("share_uuid") or ""
+        data["share_path"] = ""
     try:
         from server.voice_catalog import load_segments
 

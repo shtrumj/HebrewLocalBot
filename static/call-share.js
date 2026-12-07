@@ -1,0 +1,182 @@
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function speakerLabel(speaker) {
+  if (speaker === "caller") return "לקוח";
+  if (speaker === "agent") return "נציג";
+  return "משולב";
+}
+
+function formatClock(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const whole = Math.floor(total);
+  const m = Math.floor(whole / 60);
+  const s = whole % 60;
+  const frac = Math.round((total - whole) * 10);
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${frac}`;
+}
+
+function shareUuidFromPath() {
+  const parts = location.pathname.split("/").filter(Boolean);
+  const idx = parts.indexOf("calls");
+  return idx >= 0 ? parts[idx + 1] || "" : "";
+}
+
+function buildTurns(segments) {
+  const turns = [];
+  for (const seg of segments || []) {
+    const speaker = seg.speaker || "mixed";
+    const text = (seg.text || "").trim();
+    if (!text) continue;
+    const last = turns[turns.length - 1];
+    const gap =
+      last && seg.t0 != null && last.t1 != null
+        ? Number(seg.t0) - Number(last.t1)
+        : 0;
+    if (last && last.speaker === speaker && gap < 0.8) {
+      last.text = `${last.text} ${text}`.trim();
+      last.t1 = seg.t1 ?? last.t1;
+    } else {
+      turns.push({
+        speaker,
+        text,
+        t0: seg.t0,
+        t1: seg.t1,
+      });
+    }
+  }
+  return turns;
+}
+
+function downloadText(filename, body) {
+  const blob = new Blob([body], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+const shareTitle = document.getElementById("shareTitle");
+const shareMeta = document.getElementById("shareMeta");
+const shareStatus = document.getElementById("shareStatus");
+const shareAudio = document.getElementById("shareAudio");
+const shareSpeakers = document.getElementById("shareSpeakers");
+const exportBtn = document.getElementById("exportBtn");
+const copyLinkBtn = document.getElementById("copyLinkBtn");
+
+let activePayload = null;
+let activeTurns = [];
+
+async function loadShare() {
+  const uuid = shareUuidFromPath();
+  if (!uuid || uuid.length < 16) {
+    shareStatus.textContent = "קישור שיתוף לא תקין.";
+    return;
+  }
+  try {
+    const res = await fetch(`/api/calls/share/${encodeURIComponent(uuid)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const call = await res.json();
+    activePayload = call;
+    activeTurns = buildTurns(call.segments);
+    shareTitle.textContent = call.subject || call.channel || "תמליל שיחה";
+    shareMeta.textContent = [
+      call.started_at || "",
+      call.extension ? `שלוחה ${call.extension}` : "",
+      call.vibe_label || "",
+      (call.speakers || []).map(speakerLabel).join(" · "),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const audio = call.audio || {};
+    const kinds = [
+      ["mixed", "הקלטה מלאה"],
+      ["caller", "ערוץ לקוח"],
+      ["agent", "ערוץ נציג"],
+    ];
+    shareAudio.innerHTML =
+      kinds
+        .filter(([k]) => audio[k])
+        .map(
+          ([k, label]) => `
+        <label class="field">
+          ${label}
+          <audio controls preload="metadata" src="/api/calls/share/${encodeURIComponent(uuid)}/audio/${k}"></audio>
+        </label>`
+        )
+        .join("") || `<p class="live-empty">אין הקלטה זמינה לשיתוף זה.</p>`;
+
+    if (activeTurns.length) {
+      shareSpeakers.innerHTML = activeTurns
+        .map(
+          (t) => `
+        <article class="speaker-turn ${t.speaker}">
+          <div class="who-row">
+            <div class="who">${speakerLabel(t.speaker)}${
+              t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""
+            }</div>
+          </div>
+          <p dir="auto">${escapeHtml(t.text)}</p>
+        </article>`
+        )
+        .join("");
+    } else if ((call.text || "").trim()) {
+      shareSpeakers.innerHTML = `<article class="speaker-turn mixed"><div class="who">תמליל</div><p dir="auto">${escapeHtml(
+        call.text
+      )}</p></article>`;
+    } else {
+      shareSpeakers.innerHTML = `<p class="live-empty">אין תמליל לשיתוף זה.</p>`;
+    }
+    exportBtn.disabled = !(activeTurns.length || (call.text || "").trim());
+    shareStatus.textContent = "";
+    document.title = `${shareTitle.textContent} · HebrewLocalBot`;
+  } catch (err) {
+    shareStatus.textContent = "לא ניתן לטעון את התמליל — ייתכן שהקישור אינו קיים.";
+    shareSpeakers.innerHTML = "";
+  }
+}
+
+exportBtn?.addEventListener("click", () => {
+  if (!activePayload) return;
+  const id = activePayload.share_uuid || "call";
+  const lines = [
+    `שיחה משותפת: ${id}`,
+    activePayload.started_at ? `זמן: ${activePayload.started_at}` : "",
+    "תמליל עם הפרדת דוברים",
+    "",
+  ].filter(Boolean);
+  if (activeTurns.length) {
+    for (const t of activeTurns) {
+      const when =
+        t.t0 != null
+          ? `[${formatClock(t.t0)}${t.t1 != null ? ` → ${formatClock(t.t1)}` : ""}] `
+          : "";
+      lines.push(`${when}${speakerLabel(t.speaker)}`, t.text, "");
+    }
+  } else {
+    lines.push(activePayload.text || "");
+  }
+  downloadText(`${id}-transcript.txt`, `${lines.join("\n").trim()}\n`);
+  shareStatus.textContent = "התמליל יוצא עם הפרדת דוברים.";
+});
+
+copyLinkBtn?.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    shareStatus.textContent = "הקישור הועתק.";
+  } catch (_) {
+    shareStatus.textContent = location.href;
+  }
+});
+
+loadShare();

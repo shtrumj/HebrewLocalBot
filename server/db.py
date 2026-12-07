@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS calls (
   source_phone TEXT NOT NULL DEFAULT '',
   channel TEXT NOT NULL DEFAULT '',
   uniqueid TEXT NOT NULL DEFAULT '',
+  share_uuid TEXT NOT NULL DEFAULT '',
   customer_id TEXT,
   subject TEXT NOT NULL DEFAULT '',
   transcript TEXT NOT NULL DEFAULT '',
@@ -94,6 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_problems_norm ON problems(normalized);
 MIGRATIONS = (
     "ALTER TABLE calls ADD COLUMN speakers_json TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE calls ADD COLUMN audio_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE calls ADD COLUMN share_uuid TEXT NOT NULL DEFAULT ''",
 )
 
 

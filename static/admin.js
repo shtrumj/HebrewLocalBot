@@ -32,6 +32,8 @@ const callDetailRetranscribeStatus = document.getElementById("callDetailRetransc
 const callDetailDeltas = document.getElementById("callDetailDeltas");
 const retranscribeBtn = document.getElementById("retranscribeBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
+const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
+const shareCallBtn = document.getElementById("shareCallBtn");
 let activeCallDetailId = "";
 let activeCallDetail = null;
 let activeDeltas = [];
@@ -196,6 +198,140 @@ function speakerLabel(speaker) {
   return "משולב";
 }
 
+function formatExportClock(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const whole = Math.floor(total);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const frac = Math.round((total - whole) * 10);
+  const mmss = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${frac}`;
+  return h > 0 ? `${String(h).padStart(2, "0")}:${mmss}` : mmss;
+}
+
+function formatSrtClock(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const ms = Math.round((total % 1) * 1000);
+  const whole = Math.floor(total);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+function transcriptExportTurns(call = activeCallDetail) {
+  const turns = Array.isArray(call?._turns) ? call._turns : [];
+  if (turns.length) {
+    return turns
+      .map((t) => ({
+        speaker: t.speaker || "mixed",
+        text: (t.text || "").trim(),
+        t0: t.t0,
+        t1: t.t1,
+      }))
+      .filter((t) => t.text);
+  }
+  const text =
+    call?.text || call?.final_text || call?.partial_text || call?.transcript || "";
+  return text.trim()
+    ? [{ speaker: "mixed", text: text.trim(), t0: null, t1: null }]
+    : [];
+}
+
+function buildTranscriptExport(format = "txt") {
+  const call = activeCallDetail || {};
+  const id = activeCallDetailId || call.call_id || call.id || "call";
+  const turns = transcriptExportTurns(call);
+  if (!turns.length) return null;
+
+  if (format === "json") {
+    return {
+      filename: `${id}-transcript.json`,
+      mime: "application/json;charset=utf-8",
+      body: JSON.stringify(
+        {
+          call_id: id,
+          started_at: call.started_at || "",
+          channel: call.channel || "",
+          speakers: [...new Set(turns.map((t) => t.speaker))],
+          turns: turns.map((t) => ({
+            speaker: t.speaker,
+            speaker_label: speakerLabel(t.speaker),
+            t0: t.t0,
+            t1: t.t1,
+            text: t.text,
+          })),
+        },
+        null,
+        2
+      ),
+    };
+  }
+
+  if (format === "srt") {
+    const body = turns
+      .map((t, index) => {
+        const t0 = Number(t.t0);
+        const t1 = Number(t.t1);
+        const start = Number.isFinite(t0) ? t0 : index;
+        const end = Number.isFinite(t1) && t1 > start ? t1 : start + Math.max(1.5, t.text.length / 12);
+        return `${index + 1}\n${formatSrtClock(start)} --> ${formatSrtClock(end)}\n[${speakerLabel(t.speaker)}] ${t.text}\n`;
+      })
+      .join("\n");
+    return {
+      filename: `${id}-transcript.srt`,
+      mime: "application/x-subrip;charset=utf-8",
+      body,
+    };
+  }
+
+  const header = [
+    `שיחה: ${id}`,
+    call.started_at ? `זמן: ${call.started_at}` : "",
+    call.channel ? `ערוץ: ${call.channel}` : "",
+    "תמליל עם הפרדת דוברים",
+    "",
+  ]
+    .filter((line, index, arr) => line || arr[index + 1] !== "")
+    .join("\n");
+  const body = turns
+    .map((t) => {
+      const when =
+        t.t0 != null
+          ? `[${formatExportClock(t.t0)}${t.t1 != null ? ` → ${formatExportClock(t.t1)}` : ""}] `
+          : "";
+      return `${when}${speakerLabel(t.speaker)}\n${t.text}\n`;
+    })
+    .join("\n");
+  return {
+    filename: `${id}-transcript.txt`,
+    mime: "text/plain;charset=utf-8",
+    body: `${header}\n${body}`.trim() + "\n",
+  };
+}
+
+function downloadTranscriptExport(format = "txt") {
+  const payload = buildTranscriptExport(format);
+  if (!payload) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "אין תמליל לייצוא.";
+    }
+    return;
+  }
+  const blob = new Blob([payload.body], { type: payload.mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = payload.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = `יוצא תמליל עם הפרדת דוברים · ${payload.filename}`;
+  }
+}
+
 function renderCallDetail(call, callId) {
   const id = call.call_id || call.id || callId;
   activeCallDetailId = id;
@@ -227,6 +363,23 @@ function renderCallDetail(call, callId) {
     retranscribeBtn.title = hasAudio
       ? "תמלול מחדש לפי ערוץ לקוח/נציג"
       : "אין הקלטה מקומית לתמלול מחדש";
+  }
+  if (exportTranscriptBtn) {
+    const hasTranscript = Boolean(
+      (Array.isArray(call.segments) && call.segments.some((s) => (s.text || "").trim())) ||
+        (call.text || call.final_text || call.partial_text || call.transcript || "").trim()
+    );
+    exportTranscriptBtn.disabled = !hasTranscript;
+    exportTranscriptBtn.title = hasTranscript
+      ? "ייצוא TXT / SRT / JSON עם הפרדת דוברים"
+      : "אין תמליל לייצוא";
+  }
+  if (shareCallBtn) {
+    const shareUuid = (call.share_uuid || "").trim();
+    shareCallBtn.disabled = shareUuid.length < 16;
+    shareCallBtn.title = shareCallBtn.disabled
+      ? "אין עדיין מזהה שיתוף לשיחה"
+      : `שתף /calls/${shareUuid}`;
   }
   callDetailAudio.innerHTML =
     kinds
@@ -967,6 +1120,65 @@ compareElevenBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   compareActiveCallWithEleven();
+});
+shareCallBtn?.addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const shareUuid = (activeCallDetail?.share_uuid || "").trim();
+  if (shareUuid.length < 16) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "אין מזהה שיתוף לשיחה זו.";
+    }
+    return;
+  }
+  const url = `${location.origin}/calls/${shareUuid}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.innerHTML = `קישור שיתוף הועתק · <a href="${escapeHtml(
+        url
+      )}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`;
+    }
+  } catch (_) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.innerHTML = `קישור שיתוף: <a href="${escapeHtml(
+        url
+      )}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`;
+    }
+  }
+});
+
+exportTranscriptBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const existing = document.getElementById("exportTranscriptMenu");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const menu = document.createElement("div");
+  menu.id = "exportTranscriptMenu";
+  menu.className = "export-transcript-menu";
+  menu.innerHTML = `
+    <button type="button" data-export="txt">TXT · דוברים</button>
+    <button type="button" data-export="srt">SRT · כתוביות</button>
+    <button type="button" data-export="json">JSON · מובנה</button>`;
+  exportTranscriptBtn.parentElement?.appendChild(menu);
+  const close = (event) => {
+    if (event && menu.contains(event.target)) return;
+    menu.remove();
+    document.removeEventListener("click", close, true);
+  };
+  menu.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("[data-export]");
+    if (!btn) return;
+    event.preventDefault();
+    event.stopPropagation();
+    downloadTranscriptExport(btn.dataset.export || "txt");
+    menu.remove();
+    document.removeEventListener("click", close, true);
+  });
+  setTimeout(() => document.addEventListener("click", close, true), 0);
 });
 
 callDetailDeltas?.addEventListener("click", async (e) => {

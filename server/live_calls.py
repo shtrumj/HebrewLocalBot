@@ -352,6 +352,8 @@ class LiveCallStreamer:
         }
         for path in self._pcm_paths.values():
             path.write_bytes(b"")
+        from server.share_ids import new_share_uuid
+
         save_manifest(
             call.call_id,
             {
@@ -360,6 +362,7 @@ class LiveCallStreamer:
                 "connected_line": call.connected_line,
                 "started_at": call.started_at,
                 "uniqueid": call.uniqueid,
+                "share_uuid": new_share_uuid(),
             },
         )
         self._seg_clock = 0.0
