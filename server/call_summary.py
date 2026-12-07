@@ -398,6 +398,114 @@ def _decode_clip(
     return words
 
 
+def _uncovered_speech_gaps(
+    samples: Any,
+    words: list[dict[str, Any]],
+    *,
+    sample_rate: int = 16_000,
+    rms_min: float = 450.0,
+    min_gap_s: float = 0.18,
+) -> list[tuple[float, float]]:
+    """Speech on this leg that no word timestamp covers.
+
+    Full-file Whisper often starts a barged-in sentence ~1–2s late and leaves
+    the opening word (e.g. אז) as uncovered energy.
+    """
+    import numpy as np
+
+    audio = np.asarray(samples)
+    if audio.size < sample_rate // 5:
+        return []
+    frame = max(1, int(0.1 * sample_rate))
+    runs: list[tuple[float, float]] = []
+    start: float | None = None
+    t = 0.0
+    for i in range(0, audio.size, frame):
+        chunk = audio[i : i + frame]
+        if chunk.size < frame // 2:
+            break
+        rms = float(np.sqrt(np.mean(np.square(chunk))))
+        if rms >= rms_min and start is None:
+            start = t
+        elif rms < rms_min and start is not None:
+            if t - start >= min_gap_s:
+                runs.append((start, t))
+            start = None
+        t += frame / sample_rate
+    if start is not None and t - start >= min_gap_s:
+        runs.append((start, t))
+
+    gaps: list[tuple[float, float]] = []
+    for run0, run1 in runs:
+        if run1 - run0 > 2.6:
+            continue
+        cursor = run0
+        for word in sorted(words, key=lambda item: float(item.get("t0") or 0.0)):
+            w0 = float(word.get("t0") or 0.0)
+            w1 = float(word.get("t1") or w0)
+            if w1 < cursor - 0.05 or w0 > run1 + 0.05:
+                continue
+            if w0 > cursor + min_gap_s:
+                gaps.append((cursor, min(w0, run1)))
+            cursor = max(cursor, w1)
+        if run1 > cursor + min_gap_s:
+            gaps.append((cursor, run1))
+    return gaps[:8]
+
+
+def _recover_uncovered_words(
+    words: list[dict[str, Any]],
+    samples: Any,
+    *,
+    speaker: str,
+    model_id: str,
+    language: str,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Decode short loud gaps the full-file pass left without words."""
+    extra: list[dict[str, Any]] = []
+    for gap0, gap1 in _uncovered_speech_gaps(
+        samples, words, sample_rate=sample_rate
+    ):
+        win0 = max(0.0, gap0 - 0.35)
+        win1 = max(gap1 + 0.45, win0 + 0.7)
+        heard = _decode_clip(
+            samples,
+            win0,
+            win1,
+            model_id=model_id,
+            language=language,
+            sample_rate=sample_rate,
+        )
+        for word in heard:
+            mid = (float(word.get("t0") or 0.0) + float(word.get("t1") or 0.0)) / 2.0
+            if mid < gap0 - 0.08 or mid > gap1 + 0.15:
+                continue
+            if any(
+                abs(
+                    (
+                        (float(prev.get("t0") or 0.0) + float(prev.get("t1") or 0.0)) / 2.0
+                    )
+                    - mid
+                )
+                < 0.22
+                for prev in [*words, *extra]
+            ):
+                continue
+            text = str(word.get("text") or "").strip()
+            if not text:
+                continue
+            extra.append({**word, "text": text, "speaker": speaker})
+    if extra:
+        logger.info(
+            "recovered %s uncovered words on %s: %s",
+            len(extra),
+            speaker,
+            " ".join(str(word.get("text") or "") for word in extra),
+        )
+    return [*words, *extra]
+
+
 def _words_covering(words: list[dict[str, Any]], t0: float, t1: float) -> list[dict[str, Any]]:
     """Words whose midpoint sits inside the span."""
     covered: list[dict[str, Any]] = []
@@ -546,10 +654,12 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         align_to_reference,
         assign_speakers_by_energy,
         audio_path,
+        drop_background_voices,
         prefer_clearer_overlap,
         bridge_dual_legs,
         bridge_partner,
         group_words_into_turns,
+        share_voice_over_voice,
         load_manifest,
         materialize_bridged_dual_legs,
         partition_legs,
@@ -701,10 +811,22 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             for word in shifted
             if float(word.get("t0") or 0.0) >= 0 and (word.get("text") or "").strip()
         ).strip()
+        # With clean dual mono legs, mixed "echo" audio contains the other
+        # speaker and refine must not re-listen to it — that was eating ~1s
+        # lead-ins and rewriting words onto the wrong side.
+        refine_echoes = [] if len(sources) > 1 else list(source.get("echoes") or [])
         refined = _refine_suspect_words(
             shifted,
             source["samples"],
-            source["echoes"],
+            refine_echoes,
+            model_id=model_id or MODEL,
+            language=language,
+            sample_rate=sample_rate,
+        )
+        refined = _recover_uncovered_words(
+            refined,
+            source["samples"],
+            speaker=source["speaker"],
             model_id=model_id or MODEL,
             language=language,
             sample_rate=sample_rate,
@@ -715,7 +837,9 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     leg_audio = {source["speaker"]: source["samples"] for source in sources}
     words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
     words = prefer_clearer_overlap(words)
+    words = drop_background_voices(words, leg_audio, sample_rate=sample_rate)
     turns = group_words_into_turns(words)
+    turns = share_voice_over_voice(turns, leg_audio, sample_rate=sample_rate)
     speaker_text = {
         speaker: text
         for speaker, text in timeline_text.items()

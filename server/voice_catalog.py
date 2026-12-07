@@ -569,16 +569,32 @@ def assign_speakers_by_energy(
                 best_leg = leg
         if not heard:
             continue
+        probability = float(word.get("probability") or 0.0)
         # Keep a word on the leg that recognized it while that leg is speaking.
         # Move it only when this leg is quiet and the other leg is the one talking.
         if source_rms >= 120 or best_rms < max(source_rms, 0.0) * 3:
             best_leg = source or best_leg
+        elif 0 < probability < 0.55:
+            # Quiet-leg low-confidence token is usually bleed/hallucination.
+            # Drop it instead of gluing it onto the other speaker's sentence.
+            continue
         assigned.append({**word, "speaker": best_leg})
     return assigned
 
 
+def _bare_token(text: str) -> str:
+    return (text or "").strip().strip(".,?!;:\"'()[]«»").lower()
+
+
 def prefer_clearer_overlap(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """When both legs talk over the same instant, keep the clearer word."""
+    """Drop cross-leg echo/bleed — not real barge-in from the other speaker.
+
+    Dual mono legs often talk at the same time. A glancing time overlap must
+    not erase the opening of the next speaker's sentence (the recurring
+    ~1–1.5s lead-in loss). Only suppress a word when it looks like echo of the
+    other leg (similar text / mostly covered) or is very low-confidence under
+    a stronger competing word.
+    """
     ordered = sorted(
         words,
         key=lambda word: (float(word.get("t0") or 0.0), str(word.get("speaker") or "")),
@@ -591,7 +607,9 @@ def prefer_clearer_overlap(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
         t1 = float(word.get("t1") or t0)
         if t1 <= t0:
             t1 = t0 + 0.05
+        duration = max(0.05, t1 - t0)
         probability = float(word.get("probability") or 0.0)
+        bare = _bare_token(str(word.get("text") or ""))
         for other_index in range(index + 1, len(ordered)):
             if other_index in drop:
                 continue
@@ -602,14 +620,201 @@ def prefer_clearer_overlap(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if other.get("speaker") == word.get("speaker"):
                 continue
             other_t1 = float(other.get("t1") or other_t0)
-            if min(t1, other_t1) - max(t0, other_t0) <= 0.02:
+            if other_t1 <= other_t0:
+                other_t1 = other_t0 + 0.05
+            overlap = min(t1, other_t1) - max(t0, other_t0)
+            if overlap <= 0.04:
                 continue
+            other_duration = max(0.05, other_t1 - other_t0)
             other_probability = float(other.get("probability") or 0.0)
+            other_bare = _bare_token(str(other.get("text") or ""))
+            cover = overlap / min(duration, other_duration)
+            # Same token on both legs is echo. Substring matches ("היה" inside
+            # "שיהיה") are different words and must both stay.
+            similar = bool(bare and other_bare and bare == other_bare)
+            # Real overlapping speech from two people — keep both.
+            if not similar and probability >= 0.35 and other_probability >= 0.35:
+                continue
+            # Weak / echo token under a stronger competitor that mostly covers it.
+            if cover < 0.45 and not similar:
+                continue
             if other_probability > probability:
                 drop.add(index)
                 break
             drop.add(other_index)
     return [word for index, word in enumerate(ordered) if index not in drop]
+
+
+def _own_voice_bounds(
+    samples: np.ndarray, t0: float, t1: float, sample_rate: int, *, floor: float = 450.0
+) -> tuple[float, float]:
+    """Pull a stretched timestamp onto the part where this leg is actually speaking.
+
+    Whisper sometimes starts the first word of a sentence at 0 even though the
+    voice only begins a couple of seconds later, after the other person.
+    """
+    if samples.size == 0 or t1 - t0 < 0.4:
+        return t0, t1
+    frame = max(1, int(0.08 * sample_rate))
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(samples.size, int(max(t1, t0) * sample_rate))
+    loud_at: list[float] = []
+    for i in range(i0, max(i0, i1 - frame // 2), frame):
+        chunk = samples[i : i + frame]
+        if chunk.size == 0:
+            break
+        if float(np.sqrt(np.mean(np.square(chunk)))) >= floor:
+            loud_at.append(i / sample_rate)
+    if not loud_at:
+        return t0, t1
+    start = loud_at[0]
+    end = min(t1, loud_at[-1] + frame / sample_rate)
+    if start > t0 + 0.2:
+        t0 = start
+    if end < t1 - 0.2:
+        t1 = max(t0 + 0.05, end)
+    return t0, t1
+
+
+def _span_rms(samples: np.ndarray, t0: float, t1: float, sample_rate: int) -> float:
+    if samples.size == 0:
+        return 0.0
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(samples.size, max(i0 + 1, int(max(t1, t0 + 0.05) * sample_rate)))
+    chunk = samples[i0:i1]
+    if chunk.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(np.square(chunk))))
+
+
+def _median_f0(
+    samples: np.ndarray, t0: float, t1: float, sample_rate: int
+) -> float | None:
+    """Median pitch (Hz) of voiced frames in the span, or None if unclear."""
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(samples.size, int(max(t1, t0 + 0.05) * sample_rate))
+    chunk = samples[i0:i1]
+    win = int(0.04 * sample_rate)
+    hop = int(0.02 * sample_rate)
+    if chunk.size < win or hop <= 0:
+        return None
+    minlag = max(1, int(sample_rate / 350))
+    maxlag = max(minlag + 1, int(sample_rate / 70))
+    pitches: list[float] = []
+    for i in range(0, chunk.size - win, hop):
+        frame = chunk[i : i + win]
+        if float(np.sqrt(np.mean(np.square(frame)))) < 450:
+            continue
+        frame = frame - float(frame.mean())
+        corr = np.correlate(frame, frame, mode="full")[win - 1 :]
+        if corr.size <= maxlag or corr[0] <= 0:
+            continue
+        seg = corr[minlag:maxlag]
+        lag = minlag + int(np.argmax(seg))
+        if corr[lag] / corr[0] < 0.35:
+            continue
+        pitches.append(sample_rate / lag)
+    if len(pitches) < 3:
+        return None
+    return float(np.median(np.asarray(pitches)))
+
+
+def drop_background_voices(
+    words: list[dict[str, Any]],
+    legs: dict[str, np.ndarray],
+    *,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Drop side-talk and a clearly different voice on a leg.
+
+    A word stays when its own channel is the loud one, or it continues a turn
+    that started while this speaker was dominant. Speech that only shows up
+    under the other person, or whose pitch is far from this leg's main voice,
+    is room/background and is removed.
+    """
+    if not words or len(legs) < 2:
+        return words
+    ordered = sorted(
+        words,
+        key=lambda word: (float(word.get("t0") or 0.0), str(word.get("speaker") or "")),
+    )
+    speakers = [name for name in legs if name in {"caller", "agent"}]
+    if len(speakers) < 2:
+        return words
+
+    primary_f0: dict[str, float] = {}
+    for speaker in speakers:
+        other = next(name for name in speakers if name != speaker)
+        exclusive: list[float] = []
+        # Sample the leg every 0.4s and keep pitch where this side is clearly alone.
+        audio = legs[speaker]
+        duration = audio.size / sample_rate
+        t = 0.0
+        while t < duration:
+            mine = _span_rms(audio, t, t + 0.4, sample_rate)
+            theirs = _span_rms(legs[other], t, t + 0.4, sample_rate)
+            if mine >= 700 and mine > theirs * 2.2:
+                pitched = _median_f0(audio, t, t + 0.4, sample_rate)
+                if pitched:
+                    exclusive.append(pitched)
+            t += 0.4
+        if len(exclusive) >= 3:
+            primary_f0[speaker] = float(np.median(np.asarray(exclusive)))
+
+    snapped: list[dict[str, Any]] = []
+    for word in ordered:
+        speaker = str(word.get("speaker") or "")
+        audio = legs.get(speaker)
+        t0 = float(word.get("t0") or 0.0)
+        t1 = float(word.get("t1") or t0)
+        if audio is not None:
+            t0, t1 = _own_voice_bounds(audio, t0, t1, sample_rate)
+        snapped.append({**word, "t0": t0, "t1": t1})
+
+    flagged: set[int] = set()
+    for index, word in enumerate(snapped):
+        speaker = str(word.get("speaker") or "")
+        if speaker not in legs:
+            continue
+        other = next((name for name in speakers if name != speaker), "")
+        if not other:
+            continue
+        t0 = float(word.get("t0") or 0.0)
+        t1 = float(word.get("t1") or t0)
+        mine = _span_rms(legs[speaker], t0, t1, sample_rate)
+        theirs = _span_rms(legs[other], t0, t1, sample_rate)
+        # Both legs actually speaking is a barge-in, not background. Keep it so
+        # the same stretch can sit on the sentence already running and on the
+        # sentence that starts.
+        both_speaking = mine >= 450 and theirs >= 450
+        under_other = (not both_speaking) and theirs > 280 and mine < theirs * 0.72
+        pitched = _median_f0(legs[speaker], t0, t1, sample_rate)
+        ref = primary_f0.get(speaker)
+        different_voice = bool(
+            pitched and ref and (pitched < ref * 0.72 or pitched > ref * 1.40)
+        )
+        if under_other or different_voice:
+            flagged.add(index)
+
+    # Drop only a word that is itself background. A later word on the same
+    # leg stays when that word is this speaker's own voice. A word that
+    # continues a turn we already kept also stays (overlap at the end of a
+    # real sentence).
+    drop: set[int] = set()
+    last_kept_t1: dict[str, float] = {}
+    for index, word in enumerate(snapped):
+        speaker = str(word.get("speaker") or "")
+        t0 = float(word.get("t0") or 0.0)
+        t1 = float(word.get("t1") or t0)
+        prev_t1 = last_kept_t1.get(speaker)
+        continues = prev_t1 is not None and 0 <= t0 - prev_t1 <= 0.9
+        if index in flagged and not continues:
+            drop.add(index)
+            continue
+        last_kept_t1[speaker] = t1
+    kept = [word for index, word in enumerate(snapped) if index not in drop]
+    kept.sort(key=lambda word: (float(word.get("t0") or 0.0), str(word.get("speaker") or "")))
+    return kept
 
 
 def collapse_stutter_text(text: str) -> str:
@@ -651,10 +856,74 @@ def collapse_stutter_text(text: str) -> str:
     return " ".join(collapsed).strip()
 
 
-def group_words_into_turns(
-    words: list[dict[str, Any]], *, gap_s: float = 1.0
+def share_voice_over_voice(
+    turns: list[dict[str, Any]],
+    legs: dict[str, np.ndarray],
+    *,
+    sample_rate: int = 16_000,
+    max_s: float = 1.6,
 ) -> list[dict[str, Any]]:
-    """Start a new turn when the speaker changes or the pause is long."""
+    """Give a voice-over-voice stretch to both neighboring sentences.
+
+    The person already talking keeps the overlap on the sentence in progress.
+    The person who comes in gets that same stretch as the start of the next
+    sentence. A quiet leg under the other voice is left alone.
+    """
+    if len(turns) < 2 or len(legs) < 2:
+        return turns
+    ordered = sorted(turns, key=lambda turn: float(turn.get("t0") or 0.0))
+
+    def contiguous(audio: np.ndarray, start: float, end: float, step: float) -> float:
+        """Walk from `start` toward `end` while this leg is speaking."""
+        cursor = start
+        limit = end if step > 0 else end
+        while (cursor + step <= limit + 1e-6) if step > 0 else (cursor + step >= limit - 1e-6):
+            a, b = (cursor, cursor + step) if step > 0 else (cursor + step, cursor)
+            if _span_rms(audio, a, b, sample_rate) < 450:
+                break
+            cursor += step
+        return cursor
+
+    for index, turn in enumerate(ordered):
+        speaker = str(turn.get("speaker") or "")
+        audio = legs.get(speaker)
+        if audio is None or audio.size == 0:
+            continue
+        other_name = next((name for name in legs if name != speaker), "")
+        other_audio = legs.get(other_name)
+        if other_audio is None:
+            continue
+        t0 = float(turn.get("t0") or 0.0)
+        t1 = float(turn.get("t1") or t0)
+        prev_same_end = 0.0
+        for earlier in ordered[:index]:
+            if str(earlier.get("speaker") or "") == speaker:
+                prev_same_end = max(prev_same_end, float(earlier.get("t1") or 0.0))
+        next_same_start = t1 + max_s
+        for later in ordered[index + 1 :]:
+            if str(later.get("speaker") or "") == speaker:
+                next_same_start = float(later.get("t0") or next_same_start)
+                break
+        pulled = contiguous(audio, t0, max(prev_same_end, t0 - max_s), -0.08)
+        pulled = max(pulled, prev_same_end)
+        if pulled < t0 - 0.12 and _span_rms(other_audio, pulled, t0, sample_rate) >= 280:
+            turn["t0"] = pulled
+            t0 = pulled
+        pushed = contiguous(audio, t1, min(next_same_start, t1 + max_s), 0.08)
+        pushed = min(pushed, next_same_start)
+        if pushed > t1 + 0.12 and _span_rms(other_audio, t1, pushed, sample_rate) >= 280:
+            turn["t1"] = pushed
+    return ordered
+
+
+def group_words_into_turns(
+    words: list[dict[str, Any]], *, gap_s: float = 1.45
+) -> list[dict[str, Any]]:
+    """Group words into sentences, keeping an overlap on both speakers.
+
+    Words of the person already talking stay on that sentence. Words of the
+    person who starts on top of them open the next sentence, over the same time.
+    """
     ordered = sorted(words, key=lambda word: (float(word.get("t0") or 0.0), str(word.get("speaker") or "")))
     turns: list[dict[str, Any]] = []
     for word in ordered:
@@ -667,15 +936,16 @@ def group_words_into_turns(
             speaker = str(word.get("source_speaker") or "agent")
         t0 = float(word.get("t0") or 0.0)
         t1 = float(word.get("t1") or t0)
-        if (
-            turns
-            and turns[-1]["speaker"] == speaker
-            and t0 - float(turns[-1]["t1"]) <= gap_s
-        ):
-            turns[-1]["text"] = collapse_stutter_text(
-                f"{turns[-1]['text']} {text}"
-            )
-            turns[-1]["t1"] = max(float(turns[-1]["t1"]), t1)
+        # Merge with the previous turn of this speaker even if the other
+        # person talked briefly in between — otherwise the opening ~1–2s of a
+        # barged-in sentence becomes its own bubble and playback starts late.
+        prev_same = next(
+            (turn for turn in reversed(turns) if turn["speaker"] == speaker),
+            None,
+        )
+        if prev_same is not None and t0 - float(prev_same["t1"]) <= gap_s:
+            prev_same["text"] = collapse_stutter_text(f"{prev_same['text']} {text}")
+            prev_same["t1"] = max(float(prev_same["t1"]), t1)
             continue
         turns.append(
             {

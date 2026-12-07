@@ -487,10 +487,9 @@ def _is_noop_correction(row: dict[str, Any]) -> bool:
 
 
 def dedupe_corrections(path: Path | None = None) -> dict[str, int]:
-    """Keep one gold row per overlapping call/speaker/label; prefer real rewrites."""
+    """Keep one gold row per overlapping call/speaker window (newest wins)."""
     ensure_corrections_table(path)
     removed = 0
-    kept = 0
     with connect(path) as conn:
         rows = [
             row_to_dict(r) or {}
@@ -500,14 +499,13 @@ def dedupe_corrections(path: Path | None = None) -> dict[str, int]:
         ]
         survivors: list[dict[str, Any]] = []
         for row in rows:
-            after = _norm_text(row.get("after_text"))
             t0 = float(row.get("t0") or 0.0)
             t1 = float(row.get("t1") or 0.0)
             call_id = str(row.get("call_id") or "")
             speaker = str(row.get("speaker") or "")
             replaced = False
             for idx, live in enumerate(survivors):
-                same_slot = (
+                same_window = (
                     str(live.get("call_id") or "") == call_id
                     and str(live.get("speaker") or "") == speaker
                     and _intervals_overlap(
@@ -516,11 +514,12 @@ def dedupe_corrections(path: Path | None = None) -> dict[str, int]:
                         float(live.get("t0") or 0.0),
                         float(live.get("t1") or 0.0),
                     )
-                    and _norm_text(live.get("after_text")) == after
                 )
-                if not same_slot:
+                if not same_window:
                     continue
-                # Prefer a real before→after rewrite over a noop confirmation.
+                # Newest is already in survivors; drop this older overlapping row.
+                # Exception: if the newer survivor is a noop and this older row is
+                # a real rewrite, keep the rewrite instead.
                 if _is_noop_correction(live) and not _is_noop_correction(row):
                     _delete_correction_row(conn, live)
                     survivors[idx] = row
@@ -533,10 +532,6 @@ def dedupe_corrections(path: Path | None = None) -> dict[str, int]:
                 break
             if not replaced:
                 survivors.append(row)
-                kept += 1
-            else:
-                # Replaced into survivors already counted as kept via the survivor slot.
-                pass
         kept = len(survivors)
     return {"kept": kept, "removed": removed}
 

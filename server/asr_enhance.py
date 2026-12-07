@@ -656,7 +656,14 @@ def lexicon_correct(text: str, lexicon: Iterable[str] | None = None) -> str:
         if norm in term_norms.values():
             return token
         if best and best_score >= 0.68 and _normalize_token(best) != norm:
-            if not _preserves_heard_word(norm, _normalize_token(best)):
+            best_norm = _normalize_token(best)
+            # A shorter lexicon word that is only a prefix/suffix of what was
+            # heard is not a correction (שיהיה must not become היה).
+            if len(norm) > len(best_norm) and (
+                norm.endswith(best_norm) or norm.startswith(best_norm)
+            ):
+                return token
+            if not _preserves_heard_word(norm, best_norm):
                 return token
             lead = re.match(r"^\W*", token).group(0) if re.match(r"^\W*", token) else ""
             trail = re.search(r"\W*$", token).group(0) if re.search(r"\W*$", token) else ""

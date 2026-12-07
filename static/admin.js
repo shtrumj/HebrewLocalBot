@@ -1005,15 +1005,17 @@ function renderCorrections(items, stats, train) {
         : "";
       const before = (row.before_text || "").trim();
       const after = (row.after_text || "").trim();
+      // Only show the struck "before" when it actually differs — otherwise the
+      // card looks like the same line twice.
       const beforeLine =
         before && before !== after
-          ? `<div class="correction-before" dir="auto">${escapeHtml(before)}</div>`
+          ? `<div class="correction-before" dir="auto"><span class="correction-tag">לפני</span> ${escapeHtml(before)}</div>`
           : "";
       return `
       <article class="correction-row">
         <div class="correction-meta">${escapeHtml(row.call_id || "")} · ${speakerLabel(row.speaker)} · ${Number(row.t0 || 0).toFixed(1)}–${Number(row.t1 || 0).toFixed(1)}s · ${escapeHtml(row.status || "")}</div>
         ${beforeLine}
-        <div dir="auto"><strong>${escapeHtml(after)}</strong></div>
+        <div dir="auto"><span class="correction-tag">אחרי</span> <strong>${escapeHtml(after)}</strong></div>
         ${audio}
       </article>`;
     })

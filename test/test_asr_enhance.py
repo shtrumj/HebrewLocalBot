@@ -58,6 +58,12 @@ def test_lexicon_correct_latin_to_hebrew_term():
     assert "prot" not in fixed.lower()
 
 
+def test_lexicon_does_not_strip_prefix_down_to_shorter_word():
+    fixed = lexicon_correct("אז תשלחי לי שיהיה לך", lexicon=["היה", "לך"])
+    assert "שיהיה" in fixed
+    assert "היה" not in fixed.replace("שיהיה", "")
+
+
 def test_lexicon_keeps_a_heard_consonant():
     fixed = lexicon_correct(
         "אין לו איך להגיד לי במייל. אני אשלם לכם מה שצריך",

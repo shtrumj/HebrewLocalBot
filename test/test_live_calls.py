@@ -99,6 +99,144 @@ def test_delayed_copy_is_one_signal_and_bridge_partner_is_the_other(tmp_path: Pa
     )
     assert [word["text"] for word in clearer] == ["שלום", "בחור"]
 
+    # Glancing barge-in must not erase the next speaker's opening words.
+    kept_leadin = prefer_clearer_overlap(
+        [
+            {
+                "text": "בוטינסקי",
+                "t0": 30.12,
+                "t1": 30.74,
+                "speaker": "agent",
+                "probability": 1.0,
+            },
+            {
+                "text": "אז",
+                "t0": 30.27,
+                "t1": 30.62,
+                "speaker": "caller",
+                "probability": 0.42,
+            },
+            {
+                "text": "תשלחי",
+                "t0": 30.62,
+                "t1": 31.16,
+                "speaker": "caller",
+                "probability": 0.99,
+            },
+            {
+                "text": "בבקשה?",
+                "t0": 30.74,
+                "t1": 31.28,
+                "speaker": "agent",
+                "probability": 0.94,
+            },
+            {
+                "text": "לי",
+                "t0": 31.16,
+                "t1": 31.26,
+                "speaker": "caller",
+                "probability": 0.99,
+            },
+        ]
+    )
+    assert [word["text"] for word in kept_leadin] == [
+        "בוטינסקי",
+        "אז",
+        "תשלחי",
+        "בבקשה?",
+        "לי",
+    ]
+
+    # A shorter echo fragment must not delete the real word ("היה" vs "שיהיה").
+    kept_prefix = prefer_clearer_overlap(
+        [
+            {"text": "שיהיה", "t0": 31.26, "t1": 31.78, "speaker": "caller", "probability": 0.96},
+            {"text": "היה", "t0": 31.40, "t1": 31.70, "speaker": "agent", "probability": 0.9},
+        ]
+    )
+    assert [word["text"] for word in kept_prefix] == ["שיהיה", "היה"]
+
+    from server.voice_catalog import drop_background_voices
+
+    side_rate = 16_000
+    side_caller = np.zeros(side_rate * 8, dtype=np.float32)
+    side_agent = np.zeros(side_rate * 8, dtype=np.float32)
+    side_agent[: int(1.5 * side_rate)] = 4000
+    side_caller[int(3 * side_rate) : int(7 * side_rate)] = 5000
+    side_agent[int(3.2 * side_rate) : int(6 * side_rate)] = 900
+    overlap_words = [
+        {"text": "שלום", "t0": 0.2, "t1": 1.2, "speaker": "agent"},
+        {"text": "סיסמה", "t0": 3.4, "t1": 6.5, "speaker": "caller"},
+        {"text": "יש מצב", "t0": 3.5, "t1": 5.8, "speaker": "agent"},
+    ]
+    kept_side = drop_background_voices(
+        overlap_words,
+        {"caller": side_caller, "agent": side_agent},
+        sample_rate=side_rate,
+    )
+    # Both legs are speaking: the overlap stays on the sentence already
+    # running and on the sentence that starts.
+    assert [word["text"] for word in kept_side] == ["שלום", "סיסמה", "יש מצב"]
+    from server.voice_catalog import share_voice_over_voice
+
+    shared = share_voice_over_voice(
+        group_words_into_turns(kept_side),
+        {"caller": side_caller, "agent": side_agent},
+        sample_rate=side_rate,
+    )
+    running = next(turn for turn in shared if turn["text"] == "סיסמה")
+    starting = next(turn for turn in shared if turn["text"] == "יש מצב")
+    assert float(running["t0"]) < float(starting["t1"])
+    assert float(starting["t0"]) < float(running["t1"])
+    bleed_agent = np.zeros(side_rate * 8, dtype=np.float32)
+    bleed_agent[int(3.2 * side_rate) : int(6 * side_rate)] = 180
+    kept_bleed = drop_background_voices(
+        overlap_words,
+        {"caller": side_caller, "agent": bleed_agent},
+        sample_rate=side_rate,
+    )
+    assert [word["text"] for word in kept_bleed] == ["שלום", "סיסמה"]
+
+    # The incoming sentence is timestamped late. The overlap still joins the
+    # sentence already running, and the same stretch opens the next one.
+    late_agent = np.zeros(side_rate * 4, dtype=np.float32)
+    late_caller = np.zeros(side_rate * 4, dtype=np.float32)
+    late_agent[: int(1.6 * side_rate)] = 4000
+    late_caller[int(1.1 * side_rate) : int(2.4 * side_rate)] = 4000
+    late = share_voice_over_voice(
+        [
+            {"speaker": "agent", "text": "שלום", "t0": 0.2, "t1": 1.2},
+            {"speaker": "caller", "text": "מה קורה", "t0": 1.9, "t1": 2.3},
+        ],
+        {"caller": late_caller, "agent": late_agent},
+        sample_rate=side_rate,
+    )
+    late_prev = next(turn for turn in late if turn["speaker"] == "agent")
+    late_next = next(turn for turn in late if turn["speaker"] == "caller")
+    assert float(late_prev["t1"]) >= 1.5
+    assert float(late_next["t0"]) <= 1.25
+    assert float(late_next["t0"]) < float(late_prev["t1"])
+
+    # Whisper stamps the first caller word at 0, across the agent greeting.
+    # The real voice starts just after, and that sentence must stay.
+    stretched = np.zeros(side_rate * 6, dtype=np.float32)
+    stretched_agent = np.zeros(side_rate * 6, dtype=np.float32)
+    stretched_agent[: int(1.4 * side_rate)] = 4000
+    stretched[int(2.3 * side_rate) : int(3.7 * side_rate)] = 4500
+    kept_open = drop_background_voices(
+        [
+            {"text": "שלום", "t0": 0.2, "t1": 1.3, "speaker": "agent"},
+            {"text": "מה", "t0": 0.0, "t1": 2.54, "speaker": "caller"},
+            {"text": "קורה", "t0": 2.54, "t1": 2.9, "speaker": "caller"},
+            {"text": "אופק", "t0": 3.1, "t1": 3.6, "speaker": "caller"},
+        ],
+        {"caller": stretched, "agent": stretched_agent},
+        sample_rate=side_rate,
+    )
+    assert [word["text"] for word in kept_open] == ["שלום", "מה", "קורה", "אופק"]
+    opened = next(word for word in kept_open if word["text"] == "מה")
+    assert float(opened["t0"]) >= 2.0
+
     from server.voice_catalog import bridge_dual_legs, collapse_stutter_text
 
     assert collapse_stutter_text("מה נשמע? נשמע?") == "מה נשמע?"
