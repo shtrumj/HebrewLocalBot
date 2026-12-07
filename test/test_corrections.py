@@ -17,6 +17,11 @@ from server.voice_catalog import (
 def test_collapse_stutter_drops_adjacent_and_fragment():
     assert collapse_stutter_text("מה נשמע? נשמע?") == "מה נשמע?"
     assert collapse_stutter_text("ניסיתי ניסיתי לחזור לחזור") == "ניסיתי לחזור"
+    laugh = "אני זוכרת אצלכם. חה תשאיר לי את היום. " + ("ה" * 40) + " מה איתך?"
+    assert collapse_stutter_text(laugh) == "אני זוכרת אצלכם. (צחוק) תשאיר לי את היום. (צחוק) מה איתך?"
+    assert collapse_stutter_text("חה " + ("ח" * 29) + " חה תפסיק") == "(צחוק) תפסיק"
+    assert collapse_stutter_text("שהוא פה רק כמה ימים") == "שהוא פה רק כמה ימים"
+    assert collapse_stutter_text("החברה הטלפון") == "החברה הטלפון"
 
 
 def test_apply_correction_writes_gold_clip(tmp_path: Path, monkeypatch):

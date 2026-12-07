@@ -817,9 +817,27 @@ def drop_background_voices(
     return kept
 
 
+# A laugh is ה/ח repeated (הההה, חחחח, אהההה, "חה חה"), not a normal word.
+_LAUGH_RUN = re.compile(
+    r"(?<![\u0590-\u05FF])א?(?:[הח](?:\s*[הח]){3,})(?![\u0590-\u05FF])"
+)
+_LAUGH_TOKEN = re.compile(r"(?<![\u0590-\u05FF])(?:חה|הה|הא|חח)(?![\u0590-\u05FF])")
+
+
+def collapse_laughter(text: str) -> str:
+    """Replace a transcribed laugh (הההה… / חה) with (צחוק)."""
+    raw = text or ""
+    if not raw:
+        return ""
+    out = _LAUGH_RUN.sub("(צחוק)", raw)
+    out = _LAUGH_TOKEN.sub("(צחוק)", out)
+    out = re.sub(r"(?:\(צחוק\)[\s,.;:]*){2,}", "(צחוק) ", out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
 def collapse_stutter_text(text: str) -> str:
     """Drop exact adjacent duplicate tokens and a repeated trailing fragment."""
-    raw = (text or "").strip()
+    raw = collapse_laughter(text)
     if not raw:
         return ""
     tokens = raw.split()

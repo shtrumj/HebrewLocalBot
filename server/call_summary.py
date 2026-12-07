@@ -658,6 +658,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         prefer_clearer_overlap,
         bridge_dual_legs,
         bridge_partner,
+        collapse_laughter,
         group_words_into_turns,
         share_voice_over_voice,
         load_manifest,
@@ -870,7 +871,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
 
     segments: list[dict[str, Any]] = []
     for turn in turns:
-        turn_text = (turn.get("text") or "").strip()
+        turn_text = collapse_laughter((turn.get("text") or "").strip())
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
         segments.append(
