@@ -414,6 +414,8 @@ def _hebrew_to_latin_approx(text: str) -> str:
 def _token_similarity(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
+    if a == b:
+        return 1.0
     shared = 0
     for x, y in zip(a, b):
         if x == y:
@@ -426,7 +428,9 @@ def _token_similarity(a: str, b: str) -> float:
             shared_back += 1
         else:
             break
-    score = (shared + shared_back) / max(len(a), len(b))
+    # Prefix and suffix overlap on short tokens; don't count the same letters twice.
+    longest = max(len(a), len(b))
+    score = min(shared + shared_back, longest) / longest
     if abs(len(a) - len(b)) > 2:
         score *= 0.7
     # Bonus for containment of short stems.
@@ -516,6 +520,10 @@ def _phrase_correct(text: str, terms: list[str]) -> str:
                     if j == i:
                         continue
                     other = norms[j]
+                    # Only an adjacent pair. A gap would delete the words between
+                    # them ("אשלם לכם מה" must not collapse into "מה נשמע").
+                    if abs(i - j) != 1:
+                        continue
                     # Exact first-name hit allows weaker surname near-miss (תורם↔שטרום).
                     if first_hit >= 0.9 and _token_similarity(other, pnorms[1]) >= 0.45:
                         lo, hi = sorted((i, j))
@@ -578,6 +586,21 @@ def _apply_garble_and_context(text: str) -> str:
     return out
 
 
+def _preserves_heard_word(heard: str, replacement: str) -> bool:
+    """A lexicon hit may fix a confusable letter, not a different consonant.
+
+    ד/ת and כ/ח are letters the recognizer mixes up. ד/ע/ב are not, so
+    להגיד stays להגיד even when להגיע is sitting in the lexicon.
+    """
+    if heard == replacement:
+        return True
+    if len(heard) != len(replacement):
+        return True
+    if sum(x != y for x, y in zip(heard, replacement)) != 1:
+        return True
+    return confusable_substitution(heard, replacement)
+
+
 def lexicon_correct(text: str, lexicon: Iterable[str] | None = None) -> str:
     """Fuzzy-repair tokens/phrases toward IVR + CRM terms."""
     terms = _merge_lexicon(lexicon)
@@ -624,6 +647,8 @@ def lexicon_correct(text: str, lexicon: Iterable[str] | None = None) -> str:
         if norm in term_norms.values():
             return token
         if best and best_score >= 0.68 and _normalize_token(best) != norm:
+            if not _preserves_heard_word(norm, _normalize_token(best)):
+                return token
             lead = re.match(r"^\W*", token).group(0) if re.match(r"^\W*", token) else ""
             trail = re.search(r"\W*$", token).group(0) if re.search(r"\W*$", token) else ""
             return f"{lead}{best}{trail}"

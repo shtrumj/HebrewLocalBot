@@ -58,6 +58,18 @@ def test_lexicon_correct_latin_to_hebrew_term():
     assert "prot" not in fixed.lower()
 
 
+def test_lexicon_keeps_a_heard_consonant():
+    fixed = lexicon_correct(
+        "אין לו איך להגיד לי במייל. אני אשלם לכם מה שצריך",
+        lexicon=["להגיע", "להגיב", "מה נשמע", "מה נשמע שצריך", "לא מצליחה להגיע"],
+    )
+    assert "להגיד" in fixed
+    assert "להגיע" not in fixed
+    assert "להגיב" not in fixed
+    assert "אשלם" in fixed
+    assert "מה נשמע" not in fixed
+
+
 def test_lexicon_correct_name_company_near_miss():
     fixed = lexicon_correct(
         "תורם יונתן, חברת רוט, תחזרו עליי",
