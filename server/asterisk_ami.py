@@ -557,9 +557,75 @@ class CallSummaryService:
                 await self._maybe_start_live(event)
             elif event_name == "hangup":
                 await self._stop_live(event)
+            elif event_name in {
+                "newcallerid",
+                "newconnectedline",
+                "connectedline",
+                "bridge",
+            }:
+                await self._refresh_live_identity(event)
 
         if event_name == "hangup" and self.config.get("ssh_enabled"):
             await self._fetch_on_hangup(event)
+
+    async def _refresh_live_identity(self, event: dict[str, str]) -> None:
+        """Keep ConnectedLine / remote party updated after transfer or bridge."""
+        from server.extension_aliases import resolve_call_parties
+        from server.call_summary import extension_from_channel
+
+        channel = (
+            event.get("Channel")
+            or event.get("Channel1")
+            or event.get("Destination")
+            or ""
+        )
+        streamer = self._live_by_channel.get(channel)
+        if streamer is None:
+            uniqueid = event.get("Uniqueid") or event.get("DestUniqueid") or ""
+            mapped = self._live_by_uniqueid.get(uniqueid)
+            if mapped:
+                streamer = self._live_by_channel.get(mapped)
+                channel = mapped or channel
+        if streamer is None:
+            return
+
+        call = streamer.call
+        ext = extension_token(extension_from_channel(call.channel or channel))
+        raw_caller = (
+            event.get("CallerIDNum")
+            or event.get("CallerID")
+            or call.caller
+            or ""
+        )
+        raw_connected = (
+            event.get("ConnectedLineNum")
+            or event.get("DestCallerIDNum")
+            or event.get("Exten")
+            or call.connected_line
+            or ""
+        )
+        parties = resolve_call_parties(
+            channel=call.channel or channel,
+            channel_extension=ext,
+            caller=raw_caller,
+            connected_line=raw_connected,
+        )
+        remote = parties.get("remote") or ""
+        changed = False
+        if raw_connected and raw_connected != call.connected_line:
+            call.connected_line = raw_connected
+            changed = True
+        if remote and remote != call.caller:
+            call.caller = remote
+            changed = True
+        if changed:
+            await self._hub.upsert_call(call)
+            logger.info(
+                "live identity refresh %s caller=%s connected=%s",
+                call.call_id,
+                call.caller,
+                call.connected_line,
+            )
 
     async def _maybe_start_live(
         self, event: dict[str, str], *, channel_key: str = "Channel"
@@ -657,17 +723,33 @@ class CallSummaryService:
             )
             return
 
+        from server.extension_aliases import resolve_call_parties
+
+        raw_caller = (
+            event.get("CallerIDNum")
+            or event.get("CallerID")
+            or event.get("ConnectedLineNum")
+            or ""
+        )
+        raw_connected = (
+            event.get("ConnectedLineNum")
+            or event.get("DestCallerIDNum")
+            or event.get("Exten")
+            or ""
+        )
+        parties = resolve_call_parties(
+            channel=channel,
+            channel_extension=ext,
+            caller=raw_caller,
+            connected_line=raw_connected,
+        )
         call = LiveCallState(
             call_id=safe_id,
             channel=channel,
             uniqueid=uniqueid,
-            caller=event.get("CallerIDNum")
-            or event.get("CallerID")
-            or event.get("ConnectedLineNum")
-            or "",
-            connected_line=event.get("ConnectedLineNum")
-            or event.get("Exten")
-            or "",
+            # Store the remote party as caller for CRM/UI; local desk stays in channel.
+            caller=parties.get("remote") or raw_caller,
+            connected_line=raw_connected or parties.get("remote") or "",
             remote_file=remote_file,
             remote_caller_file=remote_caller,
             remote_agent_file=remote_agent,
@@ -783,11 +865,21 @@ class CallSummaryService:
                     ended.call_id,
                     decision["drop"],
                 )
+            from server.extension_aliases import resolve_call_parties
+
+            local_ext = extension_from_channel(ended.channel) or ""
+            parties = resolve_call_parties(
+                channel=ended.channel,
+                channel_extension=local_ext,
+                caller=ended.caller or "",
+                connected_line=ended.connected_line or "",
+            )
+            remote = parties.get("remote") or ended.caller or ""
             row = await asyncio.to_thread(
                 save_call_record,
                 text=text,
-                source_phone=ended.caller or "",
-                extension=extension_from_channel(ended.channel)
+                source_phone=remote,
+                extension=parties.get("local_extension") or local_ext
                 or (ended.connected_line or ""),
                 started_at=ended.started_at,
                 ended_at=datetime.now(timezone.utc).isoformat(),
@@ -796,7 +888,9 @@ class CallSummaryService:
                 language=self.config.get("summary_language", "he"),
                 extra={
                     "id": ended.call_id,
-                    "connected_line": ended.connected_line,
+                    "connected_line": ended.connected_line or remote,
+                    "remote_party": remote,
+                    "local_extension": parties.get("local_extension") or local_ext,
                     "status": ended.status,
                     "error": ended.error,
                     "segments": ended.segments,

@@ -71,6 +71,19 @@
         <form id="pbxForm" class="settings-grid"></form>
         <p id="pbxMsg" class="form-msg" aria-live="polite"></p>
         <div id="pbxStatus" class="status-card"></div>
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>שמות לשלוחות</h2>
+            <p>כינוי לתצוגה במקום מספר השלוחה (למשל 202 → אליזבת). לא מחליף לקוח חיצוני.</p>
+          </div>
+        </header>
+        <form id="extensionAliasForm" class="search-bar lexicon-form admin-write" aria-label="כינוי שלוחה">
+          <input name="extension" type="text" inputmode="numeric" placeholder="שלוחה (למשל 202)" required pattern="\d{2,5}" />
+          <input name="display_name" type="text" placeholder="שם לתצוגה" required minlength="2" />
+          <button class="primary-btn" type="submit">שמור כינוי</button>
+        </form>
+        <p id="extensionAliasMsg" class="form-msg" aria-live="polite"></p>
+        <div id="extensionAliasResults" class="results"></div>
       </section>
 
       <section id="panel-calls" class="panel active" role="tabpanel">
@@ -245,6 +258,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=27" type="module"></script>
+    <script src="/static/admin.js?v=32" type="module"></script>
   </body>
 </html>

@@ -310,6 +310,18 @@ def set_session_cookie(response: Response, token: str) -> None:
     )
 
 
+def renew_session_cookie(response: Response, request: Request) -> Optional[str]:
+    """Rewrite cookie max-age + slide DB expiry for an existing session token."""
+    token = (request.cookies.get(COOKIE_NAME) or "").strip()
+    if not token:
+        return None
+    user = session_user(token)
+    if not user:
+        return None
+    set_session_cookie(response, token)
+    return token
+
+
 def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(COOKIE_NAME, path="/")
 

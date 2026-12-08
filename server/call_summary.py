@@ -112,6 +112,7 @@ def save_call_record(
             speakers=saved.get("speakers") or [],
             audio=saved.get("audio") or {},
             segments=saved.get("segments") or [],
+            connected_line=str(saved.get("connected_line") or ""),
         )
     except Exception:
         logger.exception("failed writing call into CRM database")
@@ -1077,6 +1078,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             speakers=speakers,
             audio=man.get("audio") or {},
             segments=segments,
+            connected_line=str(man.get("connected_line") or ""),
         )
     except Exception:
         logger.debug("CRM update after retranscribe failed", exc_info=True)

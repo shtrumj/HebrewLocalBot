@@ -1,5 +1,10 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
+import {
+  goLogin as goLoginShared,
+  startSessionKeepAlive,
+  stopSessionKeepAlive,
+} from "./session-keep.js?v=1";
 
 const state = {
   settings: null,
@@ -43,8 +48,7 @@ function isAdmin() {
 }
 
 function goLogin() {
-  const next = encodeURIComponent(location.pathname + location.search);
-  location.replace(`/login?next=${next}`);
+  goLoginShared(location.pathname + location.search + location.hash);
 }
 
 async function apiFetch(url, options = {}) {
@@ -132,6 +136,7 @@ function activateTab(tabName, { updateHash = true } = {}) {
   }
   if (tab === "corrections") loadCorrections();
   if (tab === "users" && isAdmin()) loadUsers();
+  if (tab === "pbx" && isAdmin()) loadExtensionAliases();
 }
 
 function applyRoleUi() {
@@ -479,23 +484,43 @@ function downloadTranscriptExport(format = "txt") {
   }
 }
 
+function applyExtensionSpeakerNames(call) {
+  const names = { ...(call.speaker_names || {}) };
+  const localAlias = String(call.extension_alias || "").trim();
+  const remoteAlias = String(call.remote_alias || "").trim();
+  const source = String(call.source_phone || "").trim();
+  const ext = String(call.extension || "").trim();
+  const internalPeer = /^\d{2,5}$/.test(source) && source !== ext;
+  // Monitored on the local desk: agent = local extension, caller = remote party.
+  if (localAlias) names.agent = localAlias;
+  if (remoteAlias) names.caller = remoteAlias;
+  else if (internalPeer) names.caller = `שלוחה ${source}`;
+  call.speaker_names = names;
+  return call;
+}
+
 function renderCallDetail(call, callId) {
   call.speaker_names = speakerNamesFromCall(call);
+  applyExtensionSpeakerNames(call);
   const id = call.call_id || call.id || callId;
   activeCallDetailId = id;
   const who =
-    call.caller || call.source_phone || call.customer_name || call.channel || id;
+    call.extension_alias ||
+    call.remote_alias ||
+    call.caller ||
+    call.source_phone ||
+    call.customer_name ||
+    call.channel ||
+    id;
   callDetailTitle.textContent = who;
   callDetailMeta.textContent = [
     formatDateTime(call.started_at),
-    call.extension || call.connected_line
-      ? `שלוחה ${call.extension || call.connected_line}`
-      : "",
-    customerLabel(call),
+    extensionLabel(call),
+    partyLabel(call),
     call.subject || "",
     call.status || "",
     call.vibe_label || "",
-    (call.speakers || []).map(speakerLabel).join(" · "),
+    (call.speakers || []).map((s) => speakerLabel(s, call.speaker_names)).join(" · "),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -503,8 +528,8 @@ function renderCallDetail(call, callId) {
   const audio = call.audio || {};
   const kinds = [
     ["mixed", "הקלטה מלאה (מקומית)"],
-    ["caller", "ערוץ לקוח"],
-    ["agent", "ערוץ נציג"],
+    ["caller", call.speaker_names?.caller || "ערוץ לקוח"],
+    ["agent", call.speaker_names?.agent || "ערוץ נציג"],
   ];
   const hasAudio = Boolean(audio.mixed || audio.caller || audio.agent);
   if (retranscribeBtn) {
@@ -1140,6 +1165,36 @@ function customerLabel(call) {
   return name;
 }
 
+function extensionLabel(call) {
+  const ext = String((call && call.extension) || "").trim();
+  const alias = String((call && call.extension_alias) || "").trim();
+  if (!ext) return alias;
+  return alias ? `שלוחה ${ext} · ${alias}` : `שלוחה ${ext}`;
+}
+
+function remotePartyLabel(call) {
+  const source = String((call && call.source_phone) || "").trim();
+  const remoteAlias = String((call && call.remote_alias) || "").trim();
+  const ext = String((call && call.extension) || "").trim();
+  if (!source) return remoteAlias;
+  if (/^\d{2,5}$/.test(source) && source !== ext) {
+    return remoteAlias
+      ? `פנימי · שלוחה ${source} · ${remoteAlias}`
+      : `פנימי · שלוחה ${source}`;
+  }
+  if (remoteAlias) return remoteAlias;
+  return source;
+}
+
+function partyLabel(call) {
+  const customer = customerLabel(call);
+  if (customer) return customer;
+  const remote = remotePartyLabel(call);
+  if (remote) return remote;
+  const alias = String((call && call.extension_alias) || "").trim();
+  return alias || "לקוח לא מזוהה";
+}
+
 function renderCalls(items) {
   callsResults.innerHTML =
     items
@@ -1149,9 +1204,8 @@ function renderCalls(items) {
     <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
       <div class="card-meta">
         <span>${escapeHtml(formatDateTime(c.started_at))}</span>
-        <span>שלוחה ${escapeHtml(c.extension || "-")}</span>
-        <span>מ-${escapeHtml(c.source_phone || "-")}</span>
-        <span>${escapeHtml(customerLabel(c) || "לקוח לא מזוהה")}</span>
+        <span>${escapeHtml(extensionLabel(c))}</span>
+        <span>${escapeHtml(partyLabel(c))}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
       </div>
       <h3>${escapeHtml(c.subject || "ללא נושא")}</h3>
@@ -1682,6 +1736,78 @@ lexiconResults?.addEventListener("click", async (e) => {
   if (res.ok) await loadLexicon();
 });
 
+async function loadExtensionAliases() {
+  const box = document.getElementById("extensionAliasResults");
+  if (!box || !isAdmin()) return;
+  const res = await apiFetch("/api/admin/extensions");
+  if (!res.ok) {
+    box.innerHTML = `<p class="live-empty">לא ניתן לטעון כינויי שלוחות.</p>`;
+    return;
+  }
+  const data = await res.json();
+  const items = data.items || [];
+  box.innerHTML = items.length
+    ? items
+        .map(
+          (row) => `
+      <article class="card user-card" data-extension="${escapeHtml(row.extension)}">
+        <div>
+          <strong dir="auto">שלוחה ${escapeHtml(row.extension)}</strong>
+          <div class="open-hint">${escapeHtml(row.display_name || "")}</div>
+        </div>
+        <div class="user-actions">
+          <button type="button" class="ghost-btn" data-ext-delete>מחק</button>
+        </div>
+      </article>`
+        )
+        .join("")
+    : `<p class="live-empty">עדיין אין כינויים — הוסף למשל 202 → אליזבת.</p>`;
+}
+
+document.getElementById("extensionAliasForm")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!isAdmin()) return;
+  const form = ev.target;
+  const body = Object.fromEntries(new FormData(form).entries());
+  const msg = document.getElementById("extensionAliasMsg");
+  if (msg) msg.textContent = "שומר…";
+  const res = await apiFetch("/api/admin/extensions", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      extension: String(body.extension || "").trim(),
+      display_name: String(body.display_name || "").trim(),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (msg) msg.textContent = data.detail || "שמירה נכשלה.";
+    return;
+  }
+  form.reset();
+  if (msg) msg.textContent = "הכינוי נשמר.";
+  await loadExtensionAliases();
+  const callsForm = document.getElementById("callsSearch");
+  if (callsForm) searchCalls(callsForm);
+});
+
+document.getElementById("extensionAliasResults")?.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest?.("[data-ext-delete]");
+  const card = ev.target.closest?.("[data-extension]");
+  if (!btn || !card || !isAdmin()) return;
+  const extension = card.dataset.extension;
+  const msg = document.getElementById("extensionAliasMsg");
+  const res = await apiFetch(`/api/admin/extensions/${encodeURIComponent(extension)}`, {
+    method: "DELETE",
+  });
+  if (msg) msg.textContent = res.ok ? "נמחק." : "מחיקה נכשלה.";
+  if (res.ok) {
+    await loadExtensionAliases();
+    const callsForm = document.getElementById("callsSearch");
+    if (callsForm) searchCalls(callsForm);
+  }
+});
+
 async function loadUsers() {
   if (!isAdmin() || !usersResults) return;
   const res = await apiFetch("/api/admin/users");
@@ -1729,6 +1855,7 @@ async function ensureSession() {
 }
 
 logoutBtn?.addEventListener("click", async () => {
+  stopSessionKeepAlive();
   try {
     await fetch("/api/auth/logout", {
       method: "POST",
@@ -1786,13 +1913,17 @@ usersResults?.addEventListener("click", async (ev) => {
 });
 
 if (await ensureSession()) {
+  startSessionKeepAlive({ onSessionExpired: goLogin });
   await loadSettings();
   await loadDashboard();
   await searchCalls(document.getElementById("callsSearch"));
   await searchCustomers(document.getElementById("customersSearch"));
   await loadLexicon();
   await loadCorrections();
-  if (isAdmin()) await loadUsers();
+  if (isAdmin()) {
+    await loadUsers();
+    await loadExtensionAliases();
+  }
 
   // Seed a couple brand defaults if lexicon empty.
   if (isAdmin()) {

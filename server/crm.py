@@ -261,6 +261,9 @@ def upsert_customer_from_call(
     phone = normalize_phone(source_phone)
     if not phone:
         return None
+    # Desk extensions are not customers — they collide every internal/agent-leg call.
+    if 2 <= len(phone) <= 5:
+        return None
     identity = _tika_identity(phone, path=path)
     if identity and identity.get("name"):
         name = str(identity["name"])
@@ -587,6 +590,7 @@ def save_analyzed_call(
     speakers: Optional[list] = None,
     audio: Optional[dict] = None,
     segments: Optional[list] = None,
+    connected_line: str = "",
     path: Path | None = None,
 ) -> dict:
     """Persist call + learn customer/contact/subject/vibe/problems."""
@@ -602,8 +606,15 @@ def save_analyzed_call(
         return {"id": cid, "duplicate_of": keeper}
     subject = extract_subject(transcript, language=language)
     vibe = analyze_vibe(transcript)
+    from server.extension_aliases import crm_phone_for_call
+
+    party_phone = crm_phone_for_call(
+        source_phone=source_phone,
+        connected_line=connected_line,
+        extension=extension,
+    )
     customer = upsert_customer_from_call(
-        source_phone=source_phone, transcript=transcript, path=path
+        source_phone=party_phone, transcript=transcript, path=path
     )
     customer_id = customer["id"] if customer else None
     if customer_id:
@@ -798,6 +809,16 @@ def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
         )
     except Exception:
         data["speaker_names"] = {}
+    try:
+        from server.extension_aliases import get_alias
+
+        ext = str(data.get("extension") or "").strip()
+        source = str(data.get("source_phone") or "").strip()
+        data["extension_alias"] = get_alias(ext, path=path)
+        data["remote_alias"] = get_alias(source, path=path)
+    except Exception:
+        data["extension_alias"] = ""
+        data["remote_alias"] = ""
     return data
 
 
@@ -953,6 +974,12 @@ def search_calls(
     params.append(max(1, min(int(limit), 500)))
     with connect(path) as conn:
         rows = conn.execute(sql, params).fetchall()
+    try:
+        from server.extension_aliases import aliases_map
+
+        alias_by_ext = aliases_map(path)
+    except Exception:
+        alias_by_ext = {}
     out = []
     for row in rows:
         item = row_to_dict(row) or {}
@@ -960,6 +987,10 @@ def search_calls(
             item["tags"] = json.loads(item.get("tags") or "[]")
         except json.JSONDecodeError:
             item["tags"] = []
+        ext = str(item.get("extension") or "").strip()
+        source = str(item.get("source_phone") or "").strip()
+        item["extension_alias"] = alias_by_ext.get(ext) or ""
+        item["remote_alias"] = alias_by_ext.get(source) or ""
         out.append(item)
     return collapse_duplicate_calls(out)
 

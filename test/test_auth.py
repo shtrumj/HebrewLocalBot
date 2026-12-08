@@ -141,3 +141,37 @@ def test_share_links_stay_anonymous(authed_client):
     assert api.status_code == 404
     assert client.get("/login").status_code == 200
     assert client.get("/static/login.js?v=1").status_code == 200
+
+
+def test_auth_refresh_rewrites_cookie(authed_client):
+    client, db = authed_client
+    assert client.post("/api/auth/refresh").status_code == 401
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"username": "boss", "password": "secret1"},
+        ).status_code
+        == 200
+    )
+    token = client.cookies.get(auth.COOKIE_NAME)
+    assert token
+    with dbmod.connect(db) as conn:
+        conn.execute(
+            "UPDATE sessions SET expires_at = ?",
+            ("2020-01-01T00:00:00+00:00",),
+        )
+    # Expired DB session → 401
+    assert client.post("/api/auth/refresh").status_code == 401
+
+    assert (
+        client.post(
+            "/api/auth/login",
+            json={"username": "boss", "password": "secret1"},
+        ).status_code
+        == 200
+    )
+    refreshed = client.post("/api/auth/refresh")
+    assert refreshed.status_code == 200
+    assert refreshed.json()["authenticated"] is True
+    assert auth.COOKIE_NAME in refreshed.cookies
+    assert client.get("/api/calls/live").status_code == 200

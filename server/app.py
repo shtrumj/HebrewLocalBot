@@ -100,6 +100,8 @@ def _auth_needs_admin(path: str, method: str) -> bool:
     m = method.upper()
     if path.startswith("/api/admin/users"):
         return True
+    if path.startswith("/api/admin/extensions") and m != "GET":
+        return True
     if path == "/api/admin/settings" and m != "GET":
         return True
     if path == "/api/admin/settings" and m == "GET":
@@ -124,8 +126,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if method == "OPTIONS" or _auth_is_public(path):
             return await call_next(request)
 
-        from server.auth import request_user, role_at_least, ROLE_ADMIN
+        from server.auth import (
+            COOKIE_NAME,
+            ROLE_ADMIN,
+            request_user,
+            role_at_least,
+            set_session_cookie,
+        )
 
+        token = request.cookies.get(COOKIE_NAME) or ""
         user = request_user(request)
         if not user:
             if path.startswith("/api/") or path.startswith("/ws/"):
@@ -138,7 +147,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             str(user.get("role") or ""), ROLE_ADMIN
         ):
             return JSONResponse({"detail": "forbidden"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        # Slide browser cookie max-age whenever the session is still valid.
+        if token:
+            set_session_cookie(response, token)
+        return response
 
 
 async def _websocket_require_login(websocket: WebSocket) -> bool:
@@ -148,7 +161,6 @@ async def _websocket_require_login(websocket: WebSocket) -> bool:
     token = websocket.cookies.get(COOKIE_NAME) or ""
     user = session_user(token)
     if not user:
-        await websocket.close(code=4401)
         return False
     websocket.state.user = user
     return True
@@ -169,6 +181,22 @@ async def on_startup() -> None:
     ensure_lexicon_table()
     ensure_corrections_table()
     seed_settings()
+    try:
+        from server.extension_aliases import (
+            ensure_extension_alias_table,
+            repair_extension_customer_links,
+        )
+
+        ensure_extension_alias_table()
+        stats = repair_extension_customer_links()
+        logger.info(
+            "extension customer repair contacts=%s relinked=%s cleared=%s",
+            stats.get("contacts_removed"),
+            stats.get("relinked"),
+            stats.get("cleared"),
+        )
+    except Exception:
+        logger.exception("extension customer repair failed")
     try:
         from server.share_ids import backfill_share_uuids
 
@@ -255,12 +283,24 @@ async def auth_logout(request: Request, response: Response) -> dict:
 
 
 @app.get("/api/auth/me")
-async def auth_me(request: Request) -> dict:
-    from server.auth import public_user, request_user
+async def auth_me(request: Request, response: Response) -> dict:
+    from server.auth import public_user, renew_session_cookie, request_user
 
     user = request_user(request)
     if not user:
         return {"authenticated": False, "user": None}
+    renew_session_cookie(response, request)
+    return {"authenticated": True, "user": public_user(user)}
+
+
+@app.post("/api/auth/refresh")
+async def auth_refresh(request: Request) -> dict:
+    """Explicit keep-alive: slide DB expiry; middleware rewrites cookie max-age."""
+    from server.auth import public_user, request_user
+
+    user = request_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="login required")
     return {"authenticated": True, "user": public_user(user)}
 
 
@@ -274,6 +314,40 @@ class UserUpdateRequest(BaseModel):
     role: Optional[str] = None
     password: Optional[str] = None
     is_active: Optional[bool] = None
+
+
+class ExtensionAliasRequest(BaseModel):
+    extension: str = ""
+    display_name: str = ""
+
+
+@app.get("/api/admin/extensions")
+async def admin_extensions_list() -> dict:
+    from server.extension_aliases import list_aliases
+
+    rows = list_aliases()
+    return {"count": len(rows), "items": rows}
+
+
+@app.put("/api/admin/extensions")
+async def admin_extensions_upsert(body: ExtensionAliasRequest) -> dict:
+    from server.extension_aliases import upsert_alias
+
+    try:
+        row = upsert_alias(body.extension, body.display_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "item": row}
+
+
+@app.delete("/api/admin/extensions/{extension}")
+async def admin_extensions_delete(extension: str) -> dict:
+    from server.extension_aliases import delete_alias
+
+    ok = delete_alias(extension)
+    if not ok:
+        raise HTTPException(status_code=404, detail="extension not found")
+    return {"ok": True}
 
 
 @app.get("/api/admin/users")
@@ -856,9 +930,11 @@ async def voice_catalog(limit: int = 100) -> dict:
 
 @app.websocket("/ws/live-calls")
 async def ws_live_calls(websocket: WebSocket) -> None:
-    await websocket.accept()
     if not await _websocket_require_login(websocket):
+        # Reject before accept so unauthenticated clients don't look "connected".
+        await websocket.close(code=4401)
         return
+    await websocket.accept()
     await live_hub.subscribe(websocket)
     try:
         while True:
