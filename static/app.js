@@ -1404,8 +1404,7 @@ async function pollLiveCallsOnce() {
   try {
     const res = await fetch("/api/calls/live", { credentials: "same-origin" });
     if (res.status === 401) {
-      stopLivePolling();
-      goLogin("/");
+      markLiveAuthFailed();
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1437,13 +1436,24 @@ function scheduleLiveWsReconnect(delayMs) {
   }, delayMs);
 }
 
+function markLiveAuthFailed() {
+  liveWsAuthFailed = true;
+  stopLivePolling();
+  if (liveWsReconnectTimer) {
+    clearTimeout(liveWsReconnectTimer);
+    liveWsReconnectTimer = null;
+  }
+  try {
+    liveCallsWs?.close();
+  } catch (_) {}
+  goLogin("/");
+}
+
 async function connectLiveCallsWs() {
   if (!liveCallsStatus || liveWsAuthFailed) return;
   const session = await refreshSession();
-  if (session.expired) {
-    liveWsAuthFailed = true;
-    stopLivePolling();
-    goLogin("/");
+  if (!session.ok) {
+    markLiveAuthFailed();
     return;
   }
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -1452,8 +1462,10 @@ async function connectLiveCallsWs() {
   try {
     liveCallsWs?.close();
   } catch (_) {}
+  let opened = false;
   liveCallsWs = new WebSocket(url);
   liveCallsWs.addEventListener("open", () => {
+    opened = true;
     liveCallsRetryMs = 1500;
     liveWsAuthFailed = false;
     stopLivePolling();
@@ -1469,14 +1481,15 @@ async function connectLiveCallsWs() {
     }
     handleLiveMessage(msg);
   });
-  liveCallsWs.addEventListener("close", (ev) => {
+  liveCallsWs.addEventListener("close", async (ev) => {
     if (liveWsAuthFailed) return;
-    // 4401 = login required (server rejected session)
-    if (ev.code === 4401) {
-      liveWsAuthFailed = true;
-      stopLivePolling();
-      goLogin("/");
-      return;
+    // 4401 / never-opened (HTTP 403 reject) → session missing on this host
+    if (ev.code === 4401 || !opened) {
+      const again = await refreshSession();
+      if (!again.ok) {
+        markLiveAuthFailed();
+        return;
+      }
     }
     startLivePolling();
     setLiveCallsStatus("נותק — מתחבר מחדש…", "busy");
@@ -1484,7 +1497,6 @@ async function connectLiveCallsWs() {
     liveCallsRetryMs = Math.min(liveCallsRetryMs * 1.6, 10000);
   });
   liveCallsWs.addEventListener("error", () => {
-    startLivePolling();
     try {
       liveCallsWs.close();
     } catch (_) {}
@@ -1506,5 +1518,5 @@ document.getElementById("logoutBtn")?.addEventListener("click", async () => {
   goLogin("/");
 });
 
-startSessionKeepAlive({ onSessionExpired: () => goLogin("/") });
+startSessionKeepAlive({ onSessionExpired: () => markLiveAuthFailed() });
 connectLiveCallsWs();

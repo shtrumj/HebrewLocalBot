@@ -667,8 +667,13 @@ class CallSummaryService:
         # One internal bridge is one conversation. Asterisk 11 has no Linkedid
         # on every event, so the other extension started moments ago is enough.
         from server.call_summary import extension_from_channel
+        from server.extension_aliases import is_desk_extension
 
         ext = extension_token(extension_from_channel(channel))
+        # SIP/012-… is the inbound trunk peer — never a desk. Wait for SIP/209 etc.
+        if not is_desk_extension(ext):
+            logger.info("skip non-desk channel %s (peer=%s)", channel, ext or "?")
+            return
         peer = peer_extension(event, ext)
         linkedid = event.get("Linkedid") or ""
         if linkedid and linkedid in self._live_by_linkedid:
@@ -865,7 +870,7 @@ class CallSummaryService:
                     ended.call_id,
                     decision["drop"],
                 )
-            from server.extension_aliases import resolve_call_parties
+            from server.extension_aliases import is_desk_extension, resolve_call_parties
 
             local_ext = extension_from_channel(ended.channel) or ""
             parties = resolve_call_parties(
@@ -875,12 +880,14 @@ class CallSummaryService:
                 connected_line=ended.connected_line or "",
             )
             remote = parties.get("remote") or ended.caller or ""
+            desk = parties.get("local_extension") or (
+                local_ext if is_desk_extension(local_ext) else ""
+            )
             row = await asyncio.to_thread(
                 save_call_record,
                 text=text,
                 source_phone=remote,
-                extension=parties.get("local_extension") or local_ext
-                or (ended.connected_line or ""),
+                extension=desk,
                 started_at=ended.started_at,
                 ended_at=datetime.now(timezone.utc).isoformat(),
                 channel=ended.channel,
@@ -890,7 +897,7 @@ class CallSummaryService:
                     "id": ended.call_id,
                     "connected_line": ended.connected_line or remote,
                     "remote_party": remote,
-                    "local_extension": parties.get("local_extension") or local_ext,
+                    "local_extension": desk,
                     "status": ended.status,
                     "error": ended.error,
                     "segments": ended.segments,

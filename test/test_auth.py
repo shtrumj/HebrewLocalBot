@@ -143,6 +143,18 @@ def test_share_links_stay_anonymous(authed_client):
     assert client.get("/static/login.js?v=1").status_code == 200
 
 
+def test_localhost_pages_redirect_to_127(authed_client):
+    client, _db = authed_client
+    page = client.get("/", headers={"Host": "localhost:8000"}, follow_redirects=False)
+    assert page.status_code == 307
+    assert "127.0.0.1:8000" in (page.headers.get("location") or "")
+    login = client.get(
+        "/login", headers={"Host": "localhost:8000"}, follow_redirects=False
+    )
+    assert login.status_code == 307
+    assert "127.0.0.1:8000/login" in (login.headers.get("location") or "")
+
+
 def test_auth_refresh_rewrites_cookie(authed_client):
     client, db = authed_client
     assert client.post("/api/auth/refresh").status_code == 401

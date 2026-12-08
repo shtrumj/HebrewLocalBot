@@ -96,6 +96,26 @@ def _auth_is_public(path: str) -> bool:
     return False
 
 
+def _loopback_canonical_redirect(request: Request) -> RedirectResponse | None:
+    """Keep cookies on one host: localhost and 127.0.0.1 do not share cookies."""
+    if request.method.upper() not in {"GET", "HEAD"}:
+        return None
+    path = request.url.path
+    if path.startswith("/api/") or path.startswith("/ws/") or path.startswith("/static/"):
+        return None
+    host = (request.headers.get("host") or "").strip()
+    if not host:
+        return None
+    hostname, _, port = host.partition(":")
+    if hostname.lower() != "localhost":
+        return None
+    target = f"127.0.0.1:{port}" if port else "127.0.0.1"
+    return RedirectResponse(
+        url=str(request.url.replace(netloc=target)),
+        status_code=307,
+    )
+
+
 def _auth_needs_admin(path: str, method: str) -> bool:
     m = method.upper()
     if path.startswith("/api/admin/users"):
@@ -123,6 +143,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         method = request.method.upper()
+        loopback = _loopback_canonical_redirect(request)
+        if loopback is not None:
+            return loopback
         if method == "OPTIONS" or _auth_is_public(path):
             return await call_next(request)
 
@@ -294,13 +317,14 @@ async def auth_me(request: Request, response: Response) -> dict:
 
 
 @app.post("/api/auth/refresh")
-async def auth_refresh(request: Request) -> dict:
-    """Explicit keep-alive: slide DB expiry; middleware rewrites cookie max-age."""
-    from server.auth import public_user, request_user
+async def auth_refresh(request: Request, response: Response) -> dict:
+    """Explicit keep-alive: slide DB expiry and rewrite cookie max-age."""
+    from server.auth import public_user, renew_session_cookie, request_user
 
     user = request_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="login required")
+    renew_session_cookie(response, request)
     return {"authenticated": True, "user": public_user(user)}
 
 

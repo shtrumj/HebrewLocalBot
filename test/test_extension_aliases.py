@@ -7,6 +7,7 @@ from server.db import ensure_db
 from server.extension_aliases import (
     crm_phone_for_call,
     get_alias,
+    is_desk_extension,
     repair_extension_customer_links,
     resolve_call_parties,
     upsert_alias,
@@ -45,6 +46,35 @@ def test_remote_party_is_connected_line_not_own_extension():
     assert outside["remote"] == "0504576428"
     assert outside["external_phone"] == "0504576428"
     assert outside["is_internal"] is False
+
+
+def test_trunk_peer_012_is_not_a_desk():
+    assert not is_desk_extension("012")
+    assert is_desk_extension("209")
+    assert is_desk_extension("202")
+
+    # Inbound on SIP/012 with desk 209 answered and outside CallerID.
+    trunk = resolve_call_parties(
+        channel="SIP/012-00003511",
+        channel_extension="012",
+        caller="0504576428",
+        connected_line="209",
+    )
+    assert trunk["local_extension"] == "209"
+    assert trunk["remote"] == "0504576428"
+    assert trunk["external_phone"] == "0504576428"
+    assert trunk["is_internal"] is False
+
+    # Trunk + desk connected, but CallerID still the trunk peer — no fake remote 012.
+    ivr = resolve_call_parties(
+        channel="SIP/012-00003511",
+        channel_extension="012",
+        caller="012",
+        connected_line="209",
+    )
+    assert ivr["local_extension"] == "209"
+    assert ivr["remote"] == ""
+    assert ivr["is_internal"] is False
 
 
 def test_alias_and_repair_relinks_external_party(tmp_path: Path, monkeypatch):

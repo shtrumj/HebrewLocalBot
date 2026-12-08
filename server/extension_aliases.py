@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS extension_aliases (
 """
 
 _EXT_RE = re.compile(r"^\d{2,5}$")
+# Desk peers are 200–209 style. Leading-zero peers (SIP/012-…) are trunks/IVR.
+_DESK_RE = re.compile(r"^[1-9]\d{2,4}$")
 
 
 def ensure_extension_alias_table(path: Path | None = None) -> None:
@@ -28,6 +30,12 @@ def ensure_extension_alias_table(path: Path | None = None) -> None:
 
 def is_extension(value: str) -> bool:
     return bool(_EXT_RE.fullmatch((value or "").strip()))
+
+
+def is_desk_extension(value: str) -> bool:
+    """True for real agent desks; false for trunk peers like 012."""
+    ext = normalize_extension(value)
+    return bool(ext and _DESK_RE.fullmatch(ext))
 
 
 def normalize_extension(value: str) -> str:
@@ -135,13 +143,22 @@ def resolve_call_parties(
 
     On SIP/202, CallerIDNum is often 202 itself. The other party lives in
     ConnectedLineNum (outside number or the peer extension).
+
+    Inbound trunks are named like SIP/012-… — that peer is not a desk. Prefer
+    the answering desk from ConnectedLineNum and keep the outside CallerID.
     """
     from server.call_summary import extension_from_channel
     from server.crm import normalize_phone
 
-    local = normalize_extension(channel_extension) or normalize_extension(
-        extension_from_channel(channel)
-    )
+    from_channel = normalize_extension(extension_from_channel(channel))
+    from_arg = normalize_extension(channel_extension)
+    # Prefer a real desk peer from the SIP channel over a stored trunk id (012).
+    if is_desk_extension(from_channel):
+        channel_peer = from_channel
+    elif is_desk_extension(from_arg):
+        channel_peer = from_arg
+    else:
+        channel_peer = from_channel or from_arg
 
     def _token(raw: str) -> str:
         phone = normalize_phone(raw)
@@ -151,18 +168,38 @@ def resolve_call_parties(
 
     connected = _token(connected_line)
     caller_tok = _token(caller)
+
+    if is_desk_extension(channel_peer):
+        local = channel_peer
+    elif is_desk_extension(connected):
+        local = normalize_extension(connected)
+    elif is_desk_extension(caller_tok):
+        local = normalize_extension(caller_tok)
+    else:
+        local = ""
+
+    candidates: list[str] = []
+    for tok in (connected, caller_tok):
+        if tok and tok != local and tok not in candidates:
+            # Skip leftover trunk peer ids (012) when looking for the remote party.
+            if is_extension(tok) and not is_desk_extension(tok):
+                continue
+            candidates.append(tok)
+
     remote = ""
-    if connected and connected != local:
-        remote = connected
-    elif caller_tok and caller_tok != local:
-        remote = caller_tok
+    for tok in candidates:
+        if len(normalize_phone(tok)) >= 9:
+            remote = tok
+            break
+    if not remote and candidates:
+        remote = candidates[0]
 
     external = remote if len(normalize_phone(remote)) >= 9 else ""
     return {
         "local_extension": local,
         "remote": remote,
         "external_phone": external,
-        "is_internal": bool(remote and is_extension(remote)),
+        "is_internal": bool(remote and is_desk_extension(remote)),
     }
 
 
@@ -185,29 +222,60 @@ def repair_extension_customer_links(path: Path | None = None) -> dict[str, int]:
         )
         removed = int(cur.rowcount or 0)
         rows = conn.execute(
-            "SELECT id, source_phone, extension, customer_id, channel FROM calls"
+            """
+            SELECT id, source_phone, extension, customer_id, channel, started_at
+            FROM calls
+            """
         ).fetchall()
 
     for row in rows:
         cid = str(row["id"])
         man = load_manifest(cid) or {}
+        stored_ext = str(row["extension"] or "")
         parties = resolve_call_parties(
             channel=str(row["channel"] or man.get("channel") or ""),
-            channel_extension=str(row["extension"] or ""),
+            channel_extension=stored_ext,
             caller=str(man.get("caller") or row["source_phone"] or ""),
             connected_line=str(man.get("connected_line") or ""),
         )
-        local = parties["local_extension"] or str(row["extension"] or "")
+        # Never keep trunk peers (012). Prefer resolved desk; else clear.
+        if parties["local_extension"]:
+            local = parties["local_extension"]
+        elif is_desk_extension(stored_ext):
+            local = stored_ext
+        else:
+            local = ""
         remote = parties["remote"]
         source = remote or str(row["source_phone"] or "")
-        if (
-            (local and local != str(row["extension"] or ""))
-            or (source and source != str(row["source_phone"] or ""))
-        ):
+        # Drop leftover trunk ids wrongly stored as the remote party.
+        if is_extension(source) and not is_desk_extension(source) and remote:
+            source = remote
+        if is_extension(source) and not is_desk_extension(source) and local == source:
+            source = ""
+        # Trunk MixMonitor leg: adopt the answering desk from the parallel SIP/2xx call.
+        if not local and len(normalize_phone(source)) >= 9:
+            with connect(path) as conn:
+                sib = conn.execute(
+                    """
+                    SELECT extension FROM calls
+                    WHERE id != ?
+                      AND source_phone = ?
+                      AND extension GLOB '[1-9]*'
+                      AND abs(
+                        strftime('%s', started_at) - strftime('%s', ?)
+                      ) BETWEEN 0 AND 180
+                    ORDER BY started_at
+                    LIMIT 1
+                    """,
+                    (cid, source, str(row["started_at"] or "")),
+                ).fetchone()
+            if sib and is_desk_extension(str(sib["extension"] or "")):
+                local = str(sib["extension"])
+        if local != stored_ext or (source and source != str(row["source_phone"] or "")):
             with connect(path) as conn:
                 conn.execute(
                     "UPDATE calls SET extension = ?, source_phone = ? WHERE id = ?",
-                    (local or row["extension"], source, cid),
+                    (local, source, cid),
                 )
             rewritten += 1
             try:
