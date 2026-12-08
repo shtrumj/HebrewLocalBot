@@ -3,8 +3,16 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from server.asterisk_ami import AsteriskAmiClient, CallSummaryService
+import numpy as np
+
+from server.asterisk_ami import (
+    AsteriskAmiClient,
+    CallSummaryService,
+    internal_leg_already_live,
+)
 from server.config import load_asterisk_config
+from server.crm import collapse_duplicate_calls
+from server.voice_catalog import collapse_saved_bridge, save_manifest, write_wav_pcm16
 
 
 def test_ami_client_login_success():
@@ -110,3 +118,92 @@ def test_call_summary_service_snapshot(tmp_path: Path, monkeypatch):
     assert snap["live_stream"] is True
     assert snap["connected"] is False
     assert str(tmp_path) in snap["recordings_local_dir"]
+
+
+def test_second_internal_leg_is_the_same_call():
+    started = {"201": 10.0}
+    peers = {"201": ""}
+    assert internal_leg_already_live("209", "201", peers, started, now=11.0) is True
+    # A later call to an extension that is already busy is a different conversation.
+    assert internal_leg_already_live("209", "201", peers, started, now=40.0) is False
+    peers["201"] = "209"
+    assert internal_leg_already_live("209", "201", peers, started, now=40.0) is True
+    # An outside number is not the other leg of an internal bridge.
+    assert internal_leg_already_live("201", "0509511301", peers, started, now=11.0) is False
+
+
+def test_identical_internal_mix_keeps_the_identified_leg(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path)
+    rng = np.random.default_rng(4)
+    pcm = (rng.standard_normal(16_000 * 3) * 4000).astype("<i2").tobytes()
+    for call_id in ("1796718244.35251", "SIP-209-00003548"):
+        write_wav_pcm16(tmp_path / call_id / "mixed.wav", pcm)
+    save_manifest(
+        "1796718244.35251",
+        {
+            "caller": "201",
+            "connected_line": "209",
+            "uniqueid": "1796718244.35251",
+            "started_at": "2026-12-08T08:24:34.732903+00:00",
+        },
+    )
+    save_manifest(
+        "SIP-209-00003548",
+        {
+            "caller": "",
+            "connected_line": "",
+            "uniqueid": "SIP-209-00003548",
+            "started_at": "2026-12-08T08:24:34.751399+00:00",
+        },
+    )
+    decision = collapse_saved_bridge("SIP-209-00003548")
+    assert decision == {"keep": "1796718244.35251", "drop": "SIP-209-00003548"}
+    # A different recording in the same moment stays its own call.
+    other = (rng.standard_normal(16_000 * 3) * 4000).astype("<i2").tobytes()
+    write_wav_pcm16(tmp_path / "other" / "mixed.wav", other)
+    save_manifest(
+        "other",
+        {
+            "caller": "203",
+            "connected_line": "204",
+            "uniqueid": "1796718244.99999",
+            "started_at": "2026-12-08T08:24:35.000000+00:00",
+        },
+    )
+    assert collapse_saved_bridge("other") is None
+
+
+def test_call_list_shows_one_card_for_an_internal_bridge():
+    shared = "נציג: אני בטיחה. מה\nלקוח: אה, טוב, תחזרו אליי אחרי זה."
+    swapped = "לקוח: אני בטיחה. מה\nנציג: אה, טוב, תחזרו אליי אחרי זה."
+    rows = [
+        {
+            "id": "SIP-209-00003548",
+            "extension": "209",
+            "source_phone": "",
+            "uniqueid": "SIP-209-00003548",
+            "customer_name": "לקוח לא מזוהה",
+            "transcript": swapped,
+            "started_at": "2026-12-08T08:24:34.751399+00:00",
+        },
+        {
+            "id": "1796718244.35251",
+            "extension": "201",
+            "source_phone": "201",
+            "uniqueid": "1796718244.35251",
+            "customer_name": "משה",
+            "transcript": shared,
+            "started_at": "2026-12-08T08:24:34.732903+00:00",
+        },
+        {
+            "id": "external",
+            "extension": "202",
+            "source_phone": "0509511301",
+            "uniqueid": "1796718300.1",
+            "customer_name": "אופק",
+            "transcript": shared,
+            "started_at": "2026-12-08T08:24:40.000000+00:00",
+        },
+    ]
+    kept = collapse_duplicate_calls(rows)
+    assert [row["id"] for row in kept] == ["1796718244.35251", "external"]

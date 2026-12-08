@@ -1,3 +1,5 @@
+import { speakerNamesFromCall } from "./speaker-names.js?v=1";
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -6,7 +8,9 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
-function speakerLabel(speaker) {
+function speakerLabel(speaker, names) {
+  const given = names && names[speaker];
+  if (given) return given;
   if (speaker === "caller") return "לקוח";
   if (speaker === "agent") return "נציג";
   return "משולב";
@@ -86,6 +90,7 @@ async function loadShare() {
     const res = await fetch(`/api/calls/share/${encodeURIComponent(uuid)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const call = await res.json();
+    call.speaker_names = speakerNamesFromCall(call);
     activePayload = call;
     activeTurns = buildTurns(call.segments);
     shareTitle.textContent = call.subject || call.channel || "תמליל שיחה";
@@ -93,7 +98,7 @@ async function loadShare() {
       call.started_at || "",
       call.extension ? `שלוחה ${call.extension}` : "",
       call.vibe_label || "",
-      (call.speakers || []).map(speakerLabel).join(" · "),
+      (call.speakers || []).map((speaker) => speakerLabel(speaker, call.speaker_names)).join(" · "),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -122,7 +127,7 @@ async function loadShare() {
           (t) => `
         <article class="speaker-turn ${t.speaker}">
           <div class="who-row">
-            <div class="who">${speakerLabel(t.speaker)}${
+            <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${
               t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""
             }</div>
           </div>
@@ -161,7 +166,7 @@ exportBtn?.addEventListener("click", () => {
         t.t0 != null
           ? `[${formatClock(t.t0)}${t.t1 != null ? ` → ${formatClock(t.t1)}` : ""}] `
           : "";
-      lines.push(`${when}${speakerLabel(t.speaker)}`, t.text, "");
+      lines.push(`${when}${speakerLabel(t.speaker, activePayload.speaker_names)}`, t.text, "");
     }
   } else {
     lines.push(activePayload.text || "");
@@ -171,11 +176,39 @@ exportBtn?.addEventListener("click", () => {
 });
 
 copyLinkBtn?.addEventListener("click", async () => {
+  const url = (activePayload?.share_url || "").trim() || location.href;
+  let copied = false;
   try {
-    await navigator.clipboard.writeText(location.href);
-    shareStatus.textContent = "הקישור הועתק.";
+    if (navigator.clipboard?.writeText && window.isSecureContext) {
+      await navigator.clipboard.writeText(url);
+      copied = true;
+    }
   } catch (_) {
-    shareStatus.textContent = location.href;
+    copied = false;
+  }
+  if (!copied) {
+    const area = document.createElement("textarea");
+    area.value = url;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.insetInlineStart = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      copied = document.execCommand("copy");
+    } catch (_) {
+      copied = false;
+    }
+    area.remove();
+  }
+  if (copied) {
+    copyLinkBtn.textContent = "✓";
+    shareStatus.textContent = "הקישור הועתק.";
+    window.setTimeout(() => {
+      copyLinkBtn.textContent = "העתק קישור";
+    }, 2000);
+  } else {
+    shareStatus.textContent = url;
   }
 });
 

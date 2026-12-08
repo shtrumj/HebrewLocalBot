@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -463,6 +464,91 @@ def _uncovered_speech_gaps(
     return gaps[:8]
 
 
+def _bare_word(text: str) -> str:
+    return re.sub(r"[^\u0590-\u05FF]", "", text or "")
+
+
+def recover_dropped_openings(
+    words: list[dict[str, Any]],
+    decode_fn: Any,
+    *,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Put back words the full-file pass swallowed at the start of a sentence.
+
+    Whisper often stamps the first *written* word at the start of the energy,
+    so "אני רוצה" and "יאללה סגי, מה נשמע" come back as "רוצה" and "מה נשמע".
+    A short re-decode of that opening has the missing words in front.
+    """
+    ordered = sorted(
+        words,
+        key=lambda word: (float(word.get("t0") or 0.0), str(word.get("text") or "")),
+    )
+    checked = 0
+    index = 0
+    while index < len(ordered) and checked < limit:
+        word = ordered[index]
+        t0 = float(word.get("t0") or 0.0)
+        prev_end = float(ordered[index - 1].get("t1") or 0.0) if index else -1.0
+        if index and t0 - prev_end < 0.4:
+            index += 1
+            continue
+        anchor_at = index
+        if not _bare_word(str(word.get("text") or "")):
+            for follow in range(index, min(index + 4, len(ordered))):
+                if float(ordered[follow].get("t0") or 0.0) - t0 > 0.9:
+                    break
+                if _bare_word(str(ordered[follow].get("text") or "")):
+                    anchor_at = follow
+                    break
+        anchor = ordered[anchor_at]
+        anchor_bare = _bare_word(str(anchor.get("text") or ""))
+        if not anchor_bare:
+            index += 1
+            continue
+        checked += 1
+        anchor_t0 = float(anchor.get("t0") or 0.0)
+        anchor_t1 = float(anchor.get("t1") or anchor_t0)
+        heard = list(decode_fn(max(0.0, anchor_t0 - 1.8), max(anchor_t1, anchor_t0 + 1.2)) or [])
+        match_at = next(
+            (
+                heard_index
+                for heard_index, item in enumerate(heard)
+                if _bare_word(str(item.get("text") or "")) == anchor_bare
+            ),
+            None,
+        )
+        if not match_at:
+            index = anchor_at + 1
+            continue
+        prefix: list[dict[str, Any]] = []
+        for item in heard[:match_at]:
+            token = str(item.get("text") or "").strip()
+            if not _bare_word(token):
+                continue
+            prefix.append(
+                {
+                    **item,
+                    "text": token,
+                    "speaker": anchor.get("speaker"),
+                }
+            )
+        if not prefix:
+            index = anchor_at + 1
+            continue
+        for item, original in zip(heard[match_at:], ordered[anchor_at:]):
+            if _bare_word(str(item.get("text") or "")) != _bare_word(str(original.get("text") or "")):
+                break
+            original["t0"] = float(item.get("t0") or original.get("t0") or 0.0)
+            original["t1"] = float(item.get("t1") or original.get("t1") or 0.0)
+        if anchor_at != index:
+            del ordered[index:anchor_at]
+            anchor_at = index
+        ordered[anchor_at:anchor_at] = prefix
+        index = anchor_at + len(prefix) + 1
+    return ordered
+
+
 def _recover_uncovered_words(
     words: list[dict[str, Any]],
     samples: Any,
@@ -843,6 +929,18 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             language=language,
             sample_rate=sample_rate,
         )
+
+        def _opening(t0: float, t1: float) -> list[dict[str, Any]]:
+            return _decode_clip(
+                source["samples"],
+                t0,
+                t1,
+                model_id=model_id or MODEL,
+                language=language,
+                sample_rate=sample_rate,
+            )
+
+        refined = recover_dropped_openings(refined, _opening)
         words.extend(refined)
 
     set_retranscribe_progress(call_id, percent=78, message="מפריד דוברים ומלטש תמליל…")

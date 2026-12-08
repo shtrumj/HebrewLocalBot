@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=14" />
+    <link rel="stylesheet" href="/static/admin.css?v=16" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -26,42 +26,45 @@
           <h1>מרכז ניהול שיחות ו-CRM</h1>
         </div>
         <nav class="top-links" aria-label="ניווט ראשי">
+          <span id="authUserLabel" class="auth-user" hidden></span>
           <a href="/">שיחה חיה</a>
           <a href="/admin" aria-current="page">ניהול</a>
+          <button id="logoutBtn" class="ghost-btn logout-btn" type="button">יציאה</button>
         </nav>
       </header>
 
       <section class="stats" id="statsRow" aria-label="מדדים"></section>
 
       <nav class="tabs" role="tablist" aria-label="טאבים">
-        <button class="tab active" role="tab" aria-selected="true" data-tab="models">מודלים</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="pbx">PBX</button>
+        <button class="tab active" role="tab" aria-selected="true" data-tab="models" data-admin-only>מודלים</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="pbx" data-admin-only>PBX</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="calls">שיחות</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="corrections">תיקוני ASR</button>
         <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="users" data-admin-only hidden>משתמשים</button>
       </nav>
 
-      <section id="panel-models" class="panel active" role="tabpanel">
+      <section id="panel-models" class="panel active" role="tabpanel" data-admin-only>
         <header class="panel-head">
           <div>
             <h2>הגדרות מודלים</h2>
             <p>Whisper, LLM ו-TTS — נשמר מקומית ומשפיע על הריצה הנוכחית.</p>
           </div>
-          <button id="saveModelsBtn" class="primary-btn" type="button">שמירה</button>
+          <button id="saveModelsBtn" class="primary-btn admin-write" type="button">שמירה</button>
         </header>
         <form id="modelsForm" class="settings-grid"></form>
         <p id="modelsMsg" class="form-msg" aria-live="polite"></p>
       </section>
 
-      <section id="panel-pbx" class="panel" role="tabpanel" hidden>
+      <section id="panel-pbx" class="panel" role="tabpanel" hidden data-admin-only>
         <header class="panel-head">
           <div>
             <h2>הגדרות מרכזייה</h2>
             <p>AMI, שידור חי, SSH. סיסמאות נשמרות רק במסד המקומי.</p>
           </div>
-          <button id="savePbxBtn" class="primary-btn" type="button">שמירה</button>
+          <button id="savePbxBtn" class="primary-btn admin-write" type="button">שמירה</button>
         </header>
         <form id="pbxForm" class="settings-grid"></form>
         <p id="pbxMsg" class="form-msg" aria-live="polite"></p>
@@ -178,6 +181,26 @@
           </ul>
         </aside>
       </section>
+
+      <section id="panel-users" class="panel" role="tabpanel" hidden data-admin-only>
+        <header class="panel-head">
+          <div>
+            <h2>משתמשים והרשאות</h2>
+            <p>תפקיד קריאה רואה שיחות ולקוחות. תפקיד ניהול שומר הגדרות ומתקן תמלילים.</p>
+          </div>
+        </header>
+        <form id="userCreateForm" class="search-bar users-create" aria-label="משתמש חדש">
+          <input name="username" type="text" placeholder="שם משתמש" required minlength="2" autocomplete="off" />
+          <input name="password" type="password" placeholder="סיסמה" required minlength="6" autocomplete="new-password" />
+          <select name="role">
+            <option value="read">קריאה</option>
+            <option value="admin">ניהול</option>
+          </select>
+          <button class="primary-btn" type="submit">הוסף</button>
+        </form>
+        <p id="usersMsg" class="form-msg" aria-live="polite"></p>
+        <div id="usersResults" class="results"></div>
+      </section>
     </div>
 
     <dialog id="callDetailDialog" class="call-dialog">
@@ -191,13 +214,17 @@
           <div class="call-dialog-actions">
             <button id="shareCallBtn" class="ghost-btn" type="button" title="העתק קישור שיתוף ציבורי">שתף</button>
             <button id="exportTranscriptBtn" class="ghost-btn" type="button" title="ייצוא תמליל עם הפרדת דוברים">ייצא תמליל</button>
-            <button id="compareElevenBtn" class="ghost-btn" type="button">השווה ל-ElevenLabs</button>
-            <button id="contextMarksBtn" class="ghost-btn" type="button">בדוק קונטקסט</button>
-            <button id="retranscribeBtn" class="ghost-btn" type="button">תמלל מחדש</button>
+            <button id="compareElevenBtn" class="ghost-btn admin-write" type="button">השווה ל-ElevenLabs</button>
+            <button id="contextMarksBtn" class="ghost-btn admin-write" type="button">בדוק קונטקסט</button>
+            <button id="retranscribeBtn" class="ghost-btn admin-write" type="button">תמלל מחדש</button>
             <button value="cancel" class="ghost-btn" type="submit">סגור</button>
           </div>
         </header>
         <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
+        <div id="shareLinkRow" class="share-link-row" hidden>
+          <a id="shareLink" href="" target="_blank" rel="noopener"></a>
+          <button id="copyShareBtn" class="ghost-btn share-copy" type="button" aria-label="העתק קישור">העתק</button>
+        </div>
         <div class="call-dialog-audio" id="callDetailAudio"></div>
         <div id="callDetailDeltas" class="call-deltas" hidden aria-label="ASR deltas"></div>
         <div id="callDetailSpeakers" class="call-speakers" aria-label="Speakers transcript"></div>
@@ -208,6 +235,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=20" type="module"></script>
+    <script src="/static/admin.js?v=25" type="module"></script>
   </body>
 </html>

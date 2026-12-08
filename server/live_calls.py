@@ -44,6 +44,13 @@ def upsample_8k_to_16k(pcm16: bytes) -> bytes:
     return np.clip(up, -32768, 32767).astype("<i2").tobytes()
 
 
+def segment_span(update: TranscriptUpdate) -> tuple[float, float]:
+    """Place text where its audio sits in the recording, not when decode finished."""
+    t0 = max(0.0, float(getattr(update, "audio_origin_s", 0.0) or 0.0))
+    t1 = t0 + max(0.0, float(update.audio_seconds or 0.0))
+    return t0, t1
+
+
 def is_monitorable_channel(channel: str) -> bool:
     if not channel:
         return False
@@ -314,17 +321,26 @@ class LiveCallStreamer:
         customer_name = ""
         company = ""
         try:
-            from server.crm import find_customer_by_phone
+            from server.crm import find_customer_by_phone, normalize_phone
 
-            customer = find_customer_by_phone(call.caller or "")
-            if customer:
+            for raw in (call.caller or "", call.connected_line or ""):
+                phone = normalize_phone(raw)
+                if len(phone) < 9:
+                    continue
+                customer = find_customer_by_phone(phone)
+                if not customer:
+                    continue
+                # A company or email means the name came from Tika, not a transcript guess.
+                if not (customer.get("company") or customer.get("email")):
+                    continue
                 raw_name = (customer.get("name") or "").strip()
                 if raw_name and not re.fullmatch(r"לקוח\s+\d+", raw_name):
                     customer_name = raw_name
                 company = (customer.get("company") or "").strip()
+                break
         except Exception:
             logger.debug("caller CRM lookup failed", exc_info=True)
-        lexicon = crm_lexicon(call.caller or "")
+        lexicon = crm_lexicon(call.connected_line or call.caller or "")
         if company and company not in lexicon:
             lexicon = [company, *lexicon]
         if customer_name and customer_name not in lexicon:
@@ -365,7 +381,6 @@ class LiveCallStreamer:
                 "share_uuid": new_share_uuid(),
             },
         )
-        self._seg_clock = 0.0
         self._last_speaker = "mixed"
         # Audio bytes wait here while Whisper runs, so the SSH reader never blocks.
         self._pcm_queue: asyncio.Queue[bytes] = asyncio.Queue()
@@ -437,8 +452,8 @@ class LiveCallStreamer:
                 segment={
                     "speaker": self._last_speaker,
                     "text": delta,
-                    "t0": max(0.0, self._seg_clock - update.audio_seconds),
-                    "t1": self._seg_clock,
+                    "t0": segment_span(update)[0],
+                    "t1": segment_span(update)[1],
                     "final": True,
                 },
             )
@@ -561,7 +576,6 @@ class LiveCallStreamer:
             except asyncio.TimeoutError:
                 continue
             self._session.append_pcm16(pcm16)
-            self._seg_clock += (len(pcm16) / 2) / SAMPLE_RATE
             await self._maybe_commit()
             await self._maybe_partial()
 
@@ -585,8 +599,8 @@ class LiveCallStreamer:
                     segment={
                         "speaker": speaker,
                         "text": delta,
-                        "t0": max(0.0, self._seg_clock - update.audio_seconds),
-                        "t1": self._seg_clock,
+                        "t0": segment_span(update)[0],
+                        "t1": segment_span(update)[1],
                         "final": True,
                     },
                 )
@@ -616,8 +630,8 @@ class LiveCallStreamer:
                     segment={
                         "speaker": speaker,
                         "text": hyp,
-                        "t0": max(0.0, self._seg_clock - update.audio_seconds),
-                        "t1": self._seg_clock,
+                        "t0": segment_span(update)[0],
+                        "t1": segment_span(update)[1],
                         "final": False,
                     },
                 )

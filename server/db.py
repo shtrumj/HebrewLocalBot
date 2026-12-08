@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS customers (
   vibe_avg REAL NOT NULL DEFAULT 0,
   vibe_count INTEGER NOT NULL DEFAULT 0,
   call_count INTEGER NOT NULL DEFAULT 0,
+  email TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -90,12 +91,34 @@ CREATE INDEX IF NOT EXISTS idx_calls_subject ON calls(subject);
 CREATE INDEX IF NOT EXISTS idx_calls_customer ON calls(customer_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
 CREATE INDEX IF NOT EXISTS idx_problems_norm ON problems(normalized);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'read',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 """
 
 MIGRATIONS = (
     "ALTER TABLE calls ADD COLUMN speakers_json TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE calls ADD COLUMN audio_json TEXT NOT NULL DEFAULT '{}'",
     "ALTER TABLE calls ADD COLUMN share_uuid TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE customers ADD COLUMN email TEXT NOT NULL DEFAULT ''",
 )
 
 

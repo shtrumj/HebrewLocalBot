@@ -89,6 +89,23 @@ def _env_secret(name: str, default: str = "") -> str:
     return str(raw).strip().strip("'").strip('"')
 
 
+def public_base_url() -> str:
+    """Origin written into share links, reachable from other machines."""
+    raw = (os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    if raw:
+        return raw
+    host = (os.getenv("PUBLIC_HOST") or "15.19.16.101").strip()
+    port = (os.getenv("PORT") or "8000").strip() or "8000"
+    return f"http://{host}:{port}"
+
+
+def share_url(share_uuid: str) -> str:
+    token = (share_uuid or "").strip()
+    if not token:
+        return ""
+    return f"{public_base_url()}/calls/{token}"
+
+
 def load_credentials(path: Path | None = None) -> dict:
     """Load test/runtime credentials from credentials.json + .env overrides."""
     cred_path = path or CREDENTIALS_PATH

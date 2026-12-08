@@ -8,6 +8,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Optional
 
+from server.config import public_base_url
 from server.db import connect, row_to_dict
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,14 @@ def public_call_payload(call_id: str, path: Path | None = None) -> Optional[dict
     else:
         speakers = sorted({str(s.get("speaker")) for s in segs if s.get("speaker")})
 
+    speaker_names = (row or {}).get("speaker_names") or {}
+    if not speaker_names and segs:
+        from server.speaker_names import known_names_for_phone, speaker_names as name_segments
+
+        speaker_names = name_segments(
+            segs, known_names_for_phone(str(man.get("caller") or ""))
+        )
+
     return {
         "share_uuid": share_uuid,
         "call_id": call_id,
@@ -237,9 +246,11 @@ def public_call_payload(call_id: str, path: Path | None = None) -> Optional[dict
         "extension": (row or {}).get("extension") or man.get("connected_line") or "",
         "channel": (row or {}).get("channel") or man.get("channel") or "",
         "speakers": speakers,
+        "speaker_names": speaker_names,
         "segments": segs,
         "text": text,
         "transcript": text,
         "audio": audio,
         "share_path": f"/calls/{share_uuid}",
+        "share_url": f"{public_base_url()}/calls/{share_uuid}",
     }

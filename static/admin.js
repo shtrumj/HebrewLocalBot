@@ -1,9 +1,29 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 
 const state = {
   settings: null,
   meta: null,
+  user: null,
 };
+
+function isAdmin() {
+  return (state.user?.role || "") === "admin";
+}
+
+function goLogin() {
+  const next = encodeURIComponent(location.pathname + location.search);
+  location.replace(`/login?next=${next}`);
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, { credentials: "same-origin", ...options });
+  if (res.status === 401) {
+    goLogin();
+    throw new Error("login required");
+  }
+  return res;
+}
 
 const statsRow = document.getElementById("statsRow");
 const modelsForm = document.getElementById("modelsForm");
@@ -37,6 +57,43 @@ const contextMarksBtn = document.getElementById("contextMarksBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
 const shareCallBtn = document.getElementById("shareCallBtn");
+const shareLinkRow = document.getElementById("shareLinkRow");
+const shareLink = document.getElementById("shareLink");
+const copyShareBtn = document.getElementById("copyShareBtn");
+const logoutBtn = document.getElementById("logoutBtn");
+const authUserLabel = document.getElementById("authUserLabel");
+const usersResults = document.getElementById("usersResults");
+const usersMsg = document.getElementById("usersMsg");
+const userCreateForm = document.getElementById("userCreateForm");
+const PUBLIC_SHARE_ORIGIN = "http://15.19.16.101:8000";
+
+function applyRoleUi() {
+  const role = state.user?.role || "read";
+  document.body.classList.toggle("role-admin", role === "admin");
+  document.body.classList.toggle("role-read", role !== "admin");
+  if (authUserLabel && state.user) {
+    authUserLabel.hidden = false;
+    const roleHe = role === "admin" ? "ניהול" : "קריאה";
+    authUserLabel.textContent = `${state.user.username} · ${roleHe}`;
+  }
+  if (role !== "admin") {
+    document.querySelectorAll("[data-admin-only]").forEach((el) => {
+      el.hidden = true;
+    });
+    const active = document.querySelector(".tab.active");
+    if (active?.hasAttribute("data-admin-only")) {
+      const callsTab = document.querySelector('.tab[data-tab="calls"]');
+      callsTab?.click();
+    }
+    return;
+  }
+  document.querySelectorAll(".tab[data-admin-only]").forEach((el) => {
+    el.hidden = false;
+  });
+  document.querySelectorAll(".panel[data-admin-only]").forEach((panel) => {
+    panel.hidden = !panel.classList.contains("active");
+  });
+}
 let activeCallDetailId = "";
 let activeCallDetail = null;
 let activeDeltas = [];
@@ -112,7 +169,8 @@ function collectForm(form) {
 }
 
 async function loadSettings() {
-  const res = await fetch("/api/admin/settings");
+  if (!isAdmin()) return;
+  const res = await apiFetch("/api/admin/settings");
   const data = await res.json();
   state.settings = data;
   state.meta = data.meta;
@@ -120,15 +178,19 @@ async function loadSettings() {
 }
 
 async function saveGroup(group, form, msgEl) {
+  if (!isAdmin()) {
+    msgEl.textContent = "אין הרשאת ניהול.";
+    return;
+  }
   msgEl.textContent = "שומר…";
   const values = collectForm(form);
-  const res = await fetch("/api/admin/settings", {
+  const res = await apiFetch("/api/admin/settings", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ values }),
   });
   if (!res.ok) {
-    msgEl.textContent = "שמירה נכשלה";
+    msgEl.textContent = res.status === 403 ? "אין הרשאת ניהול." : "שמירה נכשלה";
     return;
   }
   const data = await res.json();
@@ -139,7 +201,7 @@ async function saveGroup(group, form, msgEl) {
 }
 
 async function loadDashboard() {
-  const res = await fetch("/api/admin/dashboard");
+  const res = await apiFetch("/api/admin/dashboard");
   const data = await res.json();
   const s = data.stats || {};
   statsRow.innerHTML = `
@@ -195,7 +257,9 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
-function speakerLabel(speaker) {
+function speakerLabel(speaker, names) {
+  const given = names && names[speaker];
+  if (given) return given;
   if (speaker === "caller") return "לקוח";
   if (speaker === "agent") return "נציג";
   return "משולב";
@@ -259,7 +323,7 @@ function buildTranscriptExport(format = "txt") {
           speakers: [...new Set(turns.map((t) => t.speaker))],
           turns: turns.map((t) => ({
             speaker: t.speaker,
-            speaker_label: speakerLabel(t.speaker),
+            speaker_label: speakerLabel(t.speaker, call.speaker_names),
             t0: t.t0,
             t1: t.t1,
             text: t.text,
@@ -278,7 +342,7 @@ function buildTranscriptExport(format = "txt") {
         const t1 = Number(t.t1);
         const start = Number.isFinite(t0) ? t0 : index;
         const end = Number.isFinite(t1) && t1 > start ? t1 : start + Math.max(1.5, t.text.length / 12);
-        return `${index + 1}\n${formatSrtClock(start)} --> ${formatSrtClock(end)}\n[${speakerLabel(t.speaker)}] ${t.text}\n`;
+        return `${index + 1}\n${formatSrtClock(start)} --> ${formatSrtClock(end)}\n[${speakerLabel(t.speaker, call.speaker_names)}] ${t.text}\n`;
       })
       .join("\n");
     return {
@@ -303,7 +367,7 @@ function buildTranscriptExport(format = "txt") {
         t.t0 != null
           ? `[${formatExportClock(t.t0)}${t.t1 != null ? ` → ${formatExportClock(t.t1)}` : ""}] `
           : "";
-      return `${when}${speakerLabel(t.speaker)}\n${t.text}\n`;
+      return `${when}${speakerLabel(t.speaker, call.speaker_names)}\n${t.text}\n`;
     })
     .join("\n");
   return {
@@ -336,6 +400,7 @@ function downloadTranscriptExport(format = "txt") {
 }
 
 function renderCallDetail(call, callId) {
+  call.speaker_names = speakerNamesFromCall(call);
   const id = call.call_id || call.id || callId;
   activeCallDetailId = id;
   const who =
@@ -346,6 +411,7 @@ function renderCallDetail(call, callId) {
     call.extension || call.connected_line
       ? `שלוחה ${call.extension || call.connected_line}`
       : "",
+    customerLabel(call),
     call.subject || "",
     call.status || "",
     call.vibe_label || "",
@@ -383,13 +449,7 @@ function renderCallDetail(call, callId) {
       ? "ייצוא TXT / SRT / JSON עם הפרדת דוברים"
       : "אין תמליל לייצוא";
   }
-  if (shareCallBtn) {
-    const shareUuid = (call.share_uuid || "").trim();
-    shareCallBtn.disabled = shareUuid.length < 16;
-    shareCallBtn.title = shareCallBtn.disabled
-      ? "אין עדיין מזהה שיתוף לשיחה"
-      : `שתף /calls/${shareUuid}`;
-  }
+  renderShareLink(call);
   callDetailAudio.innerHTML =
     kinds
       .filter(([k]) => audio[k])
@@ -445,7 +505,7 @@ function renderCallDetail(call, callId) {
         (t, index) => `
         <article class="speaker-turn ${t.speaker}" data-turn-index="${index}">
           <div class="who-row">
-            <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
+            <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
             <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
           </div>
           <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
@@ -492,7 +552,7 @@ function renderDeltas(payload) {
         const audioSrc = `/api/calls/${encodeURIComponent(activeCallDetailId)}/delta-audio?t0=${encodeURIComponent(d.listen_t0)}&t1=${encodeURIComponent(d.listen_t1)}`;
         return `
       <article class="delta-card ${d.status === "resolved" ? "resolved" : ""}" data-delta-index="${index}">
-        <div class="delta-meta">${speakerLabel(d.speaker)} · ${Number(d.t0).toFixed(1)}–${Number(d.t1).toFixed(1)}s · האזנה ${Number(d.listen_t0).toFixed(1)}–${Number(d.listen_t1).toFixed(1)}s</div>
+        <div class="delta-meta">${speakerLabel(d.speaker, activeCallDetail?.speaker_names)} · ${Number(d.t0).toFixed(1)}–${Number(d.t1).toFixed(1)}s · האזנה ${Number(d.listen_t0).toFixed(1)}–${Number(d.listen_t1).toFixed(1)}s</div>
         <div class="delta-options">
           <div class="delta-option">
             <div class="tag">שלנו (Whisper)</div>
@@ -529,7 +589,7 @@ async function compareActiveCallWithEleven() {
     callDetailDeltas.innerHTML = `<p class="live-empty">משווה תמלולים…</p>`;
   }
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/compare-elevenlabs`,
       { method: "POST" }
     );
@@ -578,21 +638,19 @@ function stopTurnPlayback() {
   });
 }
 
-function resolveTurnAudio(speaker) {
+function resolveTurnAudio() {
   const audios = [...(callDetailAudio?.querySelectorAll("audio") || [])];
   if (!audios.length) return null;
-  const preferred =
-    speaker === "agent" || speaker === "caller" ? speaker : "mixed";
+  const srcOf = (audio) => audio.currentSrc || audio.src || "";
+  // Line times belong to the full recording. A mono leg can be a different length.
   return (
-    audios.find((a) => a.currentSrc.includes(`/audio/${preferred}`)) ||
-    audios.find((a) => a.src.includes(`/audio/${preferred}`)) ||
-    audios.find((a) => a.currentSrc.includes("/audio/mixed") || a.src.includes("/audio/mixed")) ||
+    audios.find((audio) => srcOf(audio).includes("/audio/mixed")) ||
     audios[0]
   );
 }
 
 function playTurnSegment(t0, t1, speaker, button) {
-  const audio = resolveTurnAudio(speaker);
+  const audio = resolveTurnAudio();
   if (!audio) {
     if (callDetailRetranscribeStatus) {
       callDetailRetranscribeStatus.textContent = "אין הקלטה להשמעת התור.";
@@ -649,7 +707,7 @@ function beginTurnEdit(article) {
   article.classList.add("editing");
   article.innerHTML = `
     <div class="who-row">
-      <div class="who">תיקון תור · ${speakerLabel(turn.speaker)}</div>
+      <div class="who">תיקון תור · ${speakerLabel(turn.speaker, activeCallDetail?.speaker_names)}</div>
       <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
     </div>
     <div class="turn-edit">
@@ -691,7 +749,7 @@ function beginTurnEdit(article) {
     const btn = article.querySelector('[data-role="save"]');
     if (btn) btn.disabled = true;
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/calls/${encodeURIComponent(activeCallDetailId)}/corrections`,
         {
           method: "POST",
@@ -748,12 +806,12 @@ async function openCallDetail(callId) {
   callDetailDialog.showModal();
   try {
     let call = null;
-    const liveRes = await fetch(`/api/calls/live/${encodeURIComponent(callId)}`);
+    const liveRes = await apiFetch(`/api/calls/live/${encodeURIComponent(callId)}`);
     if (liveRes.ok) call = await liveRes.json();
     // An ended call stays in memory with the single live channel. The saved
     // catalog is the copy that has both speakers.
     if (!call || call.status === "ended" || call.status === "error") {
-      const storedRes = await fetch(
+      const storedRes = await apiFetch(
         `/api/admin/calls/${encodeURIComponent(callId)}`
       );
       if (storedRes.ok) {
@@ -810,7 +868,7 @@ async function approveLooseSuggestion(button) {
   }
   button.disabled = true;
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/corrections`,
       {
         method: "POST",
@@ -854,6 +912,7 @@ callDetailSpeakers?.addEventListener("click", (e) => {
   if (approveBtn) {
     e.preventDefault();
     e.stopPropagation();
+    if (!isAdmin()) return;
     approveLooseSuggestion(approveBtn);
     return;
   }
@@ -872,6 +931,7 @@ callDetailSpeakers?.addEventListener("click", (e) => {
   const article = e.target.closest?.("article.speaker-turn");
   if (!article || article.classList.contains("editing")) return;
   if (e.target.closest?.("button, textarea, select, input, a")) return;
+  if (!isAdmin()) return;
   beginTurnEdit(article);
 });
 
@@ -896,7 +956,7 @@ async function retranscribeActiveCall() {
   const poll = (async () => {
     while (!stopPoll) {
       try {
-        const progRes = await fetch(
+        const progRes = await apiFetch(
           `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe/progress`
         );
         if (progRes.ok) {
@@ -915,7 +975,7 @@ async function retranscribeActiveCall() {
     }
   })();
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe`,
       { method: "POST" }
     );
@@ -961,7 +1021,7 @@ async function markActiveCallContext() {
     callDetailRetranscribeStatus.textContent = "בודק קונטקסט של כל השיחה…";
   }
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/context-marks`,
       { method: "POST" }
     );
@@ -993,6 +1053,13 @@ async function markActiveCallContext() {
   }
 }
 
+function customerLabel(call) {
+  const name = String((call && call.customer_name) || "").trim();
+  const company = String((call && call.customer_company) || "").trim();
+  if (name && company && company !== name) return `${name} · ${company}`;
+  return name;
+}
+
 function renderCalls(items) {
   callsResults.innerHTML =
     items
@@ -1004,7 +1071,7 @@ function renderCalls(items) {
         <span>${escapeHtml(c.started_at || "")}</span>
         <span>שלוחה ${escapeHtml(c.extension || "-")}</span>
         <span>מ-${escapeHtml(c.source_phone || "-")}</span>
-        <span>${escapeHtml(c.customer_name || "לקוח לא מזוהה")}</span>
+        <span>${escapeHtml(customerLabel(c) || "לקוח לא מזוהה")}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
       </div>
       <h3>${escapeHtml(c.subject || "ללא נושא")}</h3>
@@ -1029,7 +1096,7 @@ function renderCustomers(items) {
         <span>${escapeHtml(c.phones || "")}</span>
       </div>
       <h3>${escapeHtml(c.name || "ללא שם")}</h3>
-      <p>${escapeHtml(c.company || "")}${c.notes ? " · " + escapeHtml(c.notes) : ""}</p>
+      <p>${escapeHtml([c.company, c.email, c.notes].filter(Boolean).join(" · "))}</p>
       <p class="persist-note">נשמר ב-SQLite · משפיע על הטיה לתמלול בשיחות הבאות</p>
       <div class="customer-edit-grid">
         <input data-field="name" value="${escapeHtml(c.name || "")}" placeholder="שם" />
@@ -1076,20 +1143,20 @@ function renderLexicon(items) {
 
 async function searchCalls(form) {
   const params = new URLSearchParams(new FormData(form));
-  const res = await fetch(`/api/admin/calls?${params.toString()}`);
+  const res = await apiFetch(`/api/admin/calls?${params.toString()}`);
   const data = await res.json();
   renderCalls(data.items || []);
 }
 
 async function searchCustomers(form) {
   const params = new URLSearchParams(new FormData(form));
-  const res = await fetch(`/api/admin/customers?${params.toString()}`);
+  const res = await apiFetch(`/api/admin/customers?${params.toString()}`);
   const data = await res.json();
   renderCustomers(data.items || []);
 }
 
 async function loadLexicon() {
-  const res = await fetch("/api/admin/lexicon");
+  const res = await apiFetch("/api/admin/lexicon");
   const data = await res.json();
   renderLexicon(data.items || []);
 }
@@ -1145,8 +1212,8 @@ function renderCorrections(items, stats, train) {
 
 async function loadCorrections() {
   const [listRes, trainRes] = await Promise.all([
-    fetch("/api/admin/corrections"),
-    fetch("/api/admin/asr/train"),
+    apiFetch("/api/admin/corrections"),
+    apiFetch("/api/admin/asr/train"),
   ]);
   const listData = listRes.ok ? await listRes.json() : { items: [], stats: {} };
   const trainData = trainRes.ok ? await trainRes.json() : {};
@@ -1155,6 +1222,7 @@ async function loadCorrections() {
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (!isAdmin() && btn.hasAttribute("data-admin-only")) return;
     const tab = btn.dataset.tab;
     document.querySelectorAll(".tab").forEach((b) => {
       b.classList.toggle("active", b === btn);
@@ -1163,16 +1231,21 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".panel").forEach((panel) => {
       const active = panel.id === `panel-${tab}`;
       panel.classList.toggle("active", active);
+      if (!isAdmin() && panel.hasAttribute("data-admin-only")) {
+        panel.hidden = true;
+        return;
+      }
       panel.hidden = !active;
     });
     if (tab === "corrections") loadCorrections();
+    if (tab === "users" && isAdmin()) loadUsers();
   });
 });
 
 asrTrainBtn?.addEventListener("click", async () => {
   if (correctionsMsg) correctionsMsg.textContent = "מתחיל אימון LoRA…";
   asrTrainBtn.disabled = true;
-  const res = await fetch("/api/admin/asr/train", { method: "POST" });
+  const res = await apiFetch("/api/admin/asr/train", { method: "POST" });
   const detail = await res.text();
   if (!res.ok) {
     if (correctionsMsg) correctionsMsg.textContent = detail || "אימון נדחה.";
@@ -1182,7 +1255,7 @@ asrTrainBtn?.addEventListener("click", async () => {
   if (correctionsMsg) correctionsMsg.textContent = "אימון רץ ברקע. רענון אוטומטי בעוד רגע.";
   const poll = setInterval(async () => {
     await loadCorrections();
-    const statusRes = await fetch("/api/admin/asr/train");
+    const statusRes = await apiFetch("/api/admin/asr/train");
     if (!statusRes.ok) return;
     const status = await statusRes.json();
     if (!status.busy) {
@@ -1198,7 +1271,7 @@ asrTrainBtn?.addEventListener("click", async () => {
 });
 
 asrAdapterClearBtn?.addEventListener("click", async () => {
-  const res = await fetch("/api/admin/asr/adapter/clear", { method: "POST" });
+  const res = await apiFetch("/api/admin/asr/adapter/clear", { method: "POST" });
   if (correctionsMsg) {
     correctionsMsg.textContent = res.ok
       ? "חזרה למודל הבסיס."
@@ -1249,31 +1322,97 @@ compareElevenBtn?.addEventListener("click", (ev) => {
   ev.stopPropagation();
   compareActiveCallWithEleven();
 });
-shareCallBtn?.addEventListener("click", async (ev) => {
-  ev.preventDefault();
-  ev.stopPropagation();
-  const shareUuid = (activeCallDetail?.share_uuid || "").trim();
-  if (shareUuid.length < 16) {
+function shareUrlFor(call) {
+  const fromApi = (call?.share_url || "").trim();
+  if (fromApi.startsWith("http")) return fromApi;
+  const shareUuid = (call?.share_uuid || "").trim();
+  if (shareUuid.length < 16) return "";
+  return `${PUBLIC_SHARE_ORIGIN}/calls/${shareUuid}`;
+}
+
+function renderShareLink(call) {
+  const url = shareUrlFor(call);
+  const ready = url.length > 0;
+  if (shareCallBtn) {
+    shareCallBtn.disabled = !ready;
+    shareCallBtn.title = ready ? url : "אין עדיין מזהה שיתוף לשיחה";
+  }
+  if (!shareLinkRow || !shareLink) return;
+  shareLinkRow.hidden = !ready;
+  shareLink.href = url;
+  shareLink.textContent = url;
+  if (copyShareBtn) {
+    copyShareBtn.textContent = "העתק";
+    copyShareBtn.classList.remove("copied");
+    copyShareBtn.disabled = !ready;
+  }
+}
+
+async function writeClipboard(text) {
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      /* http:// on the LAN has no clipboard permission */
+    }
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.insetInlineStart = "-9999px";
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_) {
+    ok = false;
+  }
+  area.remove();
+  return ok;
+}
+
+let shareCopiedTimer = 0;
+
+async function copyActiveShareLink() {
+  const url = shareUrlFor(activeCallDetail);
+  if (!url) {
     if (callDetailRetranscribeStatus) {
       callDetailRetranscribeStatus.textContent = "אין מזהה שיתוף לשיחה זו.";
     }
     return;
   }
-  const url = `${location.origin}/calls/${shareUuid}`;
-  try {
-    await navigator.clipboard.writeText(url);
-    if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.innerHTML = `קישור שיתוף הועתק · <a href="${escapeHtml(
-        url
-      )}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`;
-    }
-  } catch (_) {
-    if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.innerHTML = `קישור שיתוף: <a href="${escapeHtml(
-        url
-      )}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`;
+  const copied = await writeClipboard(url);
+  if (copyShareBtn) {
+    copyShareBtn.textContent = copied ? "✓" : "העתק";
+    copyShareBtn.classList.toggle("copied", copied);
+    window.clearTimeout(shareCopiedTimer);
+    if (copied) {
+      shareCopiedTimer = window.setTimeout(() => {
+        if (!copyShareBtn) return;
+        copyShareBtn.textContent = "העתק";
+        copyShareBtn.classList.remove("copied");
+      }, 2000);
     }
   }
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = copied
+      ? "הקישור הועתק."
+      : "לא ניתן להעתיק — סמן את הקישור ידנית.";
+  }
+}
+
+shareCallBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  copyActiveShareLink();
+});
+copyShareBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  copyActiveShareLink();
 });
 
 exportTranscriptBtn?.addEventListener("click", (ev) => {
@@ -1328,7 +1467,7 @@ callDetailDeltas?.addEventListener("click", async (e) => {
   }
   btn.disabled = true;
   try {
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/deltas/resolve`,
       {
         method: "POST",
@@ -1386,7 +1525,7 @@ document.getElementById("customerCreate")?.addEventListener("submit", async (e) 
   e.preventDefault();
   const fd = new FormData(e.target);
   const body = Object.fromEntries(fd.entries());
-  const res = await fetch("/api/admin/customers", {
+  const res = await apiFetch("/api/admin/customers", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -1411,7 +1550,7 @@ customersResults?.addEventListener("click", async (e) => {
     payload[input.dataset.field] = input.value;
   });
   if (!payload.phone) delete payload.phone;
-  const res = await fetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`/api/admin/customers/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -1428,7 +1567,7 @@ document.getElementById("lexiconForm")?.addEventListener("submit", async (e) => 
   e.preventDefault();
   const fd = new FormData(e.target);
   const body = Object.fromEntries(fd.entries());
-  const res = await fetch("/api/admin/lexicon", {
+  const res = await apiFetch("/api/admin/lexicon", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -1452,7 +1591,7 @@ lexiconResults?.addEventListener("click", async (e) => {
     card.querySelectorAll("[data-field]").forEach((el) => {
       payload[el.dataset.field] = el.value;
     });
-    const res = await fetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
+    const res = await apiFetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -1466,7 +1605,7 @@ lexiconResults?.addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-action='delete-term']");
   if (!btn) return;
   const id = btn.dataset.id;
-  const res = await fetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`/api/admin/lexicon/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (lexiconMsg) {
@@ -1475,27 +1614,138 @@ lexiconResults?.addEventListener("click", async (e) => {
   if (res.ok) await loadLexicon();
 });
 
-await loadSettings();
-await loadDashboard();
-await searchCalls(document.getElementById("callsSearch"));
-await searchCustomers(document.getElementById("customersSearch"));
-await loadLexicon();
-await loadCorrections();
-
-// Seed a couple brand defaults if lexicon empty.
-try {
-  const seedRes = await fetch("/api/admin/lexicon");
-  const seedData = await seedRes.json();
-  if ((seedData.count || 0) === 0) {
-    for (const term of ["טרוט שלום", "טרוט", "כל המועצה"]) {
-      await fetch("/api/admin/lexicon", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ term, kind: term.includes(" ") ? "phrase" : "brand" }),
-      });
-    }
-    await loadLexicon();
+async function loadUsers() {
+  if (!isAdmin() || !usersResults) return;
+  const res = await apiFetch("/api/admin/users");
+  if (!res.ok) {
+    usersResults.innerHTML = `<p class="live-empty">לא ניתן לטעון משתמשים.</p>`;
+    return;
   }
-} catch (_) {
-  /* ignore seed errors */
+  const data = await res.json();
+  const items = data.items || [];
+  usersResults.innerHTML = items.length
+    ? items
+        .map((u) => {
+          const roleHe = u.role === "admin" ? "ניהול" : "קריאה";
+          const active = u.is_active ? "פעיל" : "מושבת";
+          const otherRole = u.role === "admin" ? "read" : "admin";
+          const otherRoleHe = otherRole === "admin" ? "ניהול" : "קריאה";
+          return `
+        <article class="card user-card" data-user-id="${escapeHtml(u.id)}">
+          <div>
+            <strong dir="auto">${escapeHtml(u.username)}</strong>
+            <div class="open-hint">${roleHe} · ${active}</div>
+          </div>
+          <div class="user-actions">
+            <button type="button" class="ghost-btn" data-user-role="${otherRole}">הפוך ל${otherRoleHe}</button>
+            <button type="button" class="ghost-btn" data-user-active="${u.is_active ? "0" : "1"}">${
+              u.is_active ? "השבת" : "הפעל"
+            }</button>
+          </div>
+        </article>`;
+        })
+        .join("")
+    : `<p class="live-empty">אין משתמשים.</p>`;
+}
+
+async function ensureSession() {
+  const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+  const data = await res.json().catch(() => ({}));
+  if (!data?.authenticated || !data.user) {
+    goLogin();
+    return false;
+  }
+  state.user = data.user;
+  applyRoleUi();
+  return true;
+}
+
+logoutBtn?.addEventListener("click", async () => {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+    });
+  } catch (_) {
+    /* still leave */
+  }
+  goLogin();
+});
+
+userCreateForm?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!isAdmin()) return;
+  const body = Object.fromEntries(new FormData(userCreateForm).entries());
+  if (usersMsg) usersMsg.textContent = "יוצר…";
+  const res = await apiFetch("/api/admin/users", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: String(body.username || "").trim(),
+      password: String(body.password || ""),
+      role: String(body.role || "read"),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (usersMsg) usersMsg.textContent = data.detail || "יצירה נכשלה.";
+    return;
+  }
+  userCreateForm.reset();
+  if (usersMsg) usersMsg.textContent = "המשתמש נוסף.";
+  await loadUsers();
+});
+
+usersResults?.addEventListener("click", async (ev) => {
+  const card = ev.target.closest("[data-user-id]");
+  if (!card || !isAdmin()) return;
+  const id = card.dataset.userId;
+  const roleBtn = ev.target.closest("[data-user-role]");
+  const activeBtn = ev.target.closest("[data-user-active]");
+  if (!roleBtn && !activeBtn) return;
+  const payload = roleBtn
+    ? { role: roleBtn.dataset.userRole }
+    : { is_active: activeBtn.dataset.userActive === "1" };
+  const res = await apiFetch(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (usersMsg) {
+    usersMsg.textContent = res.ok ? "עודכן." : "עדכון נכשל.";
+  }
+  if (res.ok) await loadUsers();
+});
+
+if (await ensureSession()) {
+  await loadSettings();
+  await loadDashboard();
+  await searchCalls(document.getElementById("callsSearch"));
+  await searchCustomers(document.getElementById("customersSearch"));
+  await loadLexicon();
+  await loadCorrections();
+  if (isAdmin()) await loadUsers();
+
+  // Seed a couple brand defaults if lexicon empty.
+  if (isAdmin()) {
+    try {
+      const seedRes = await apiFetch("/api/admin/lexicon");
+      const seedData = await seedRes.json();
+      if ((seedData.count || 0) === 0) {
+        for (const term of ["טרוט שלום", "טרוט", "כל המועצה"]) {
+          await apiFetch("/api/admin/lexicon", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              term,
+              kind: term.includes(" ") ? "phrase" : "brand",
+            }),
+          });
+        }
+        await loadLexicon();
+      }
+    } catch (_) {
+      /* ignore seed errors */
+    }
+  }
 }

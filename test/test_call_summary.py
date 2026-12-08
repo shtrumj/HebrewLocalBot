@@ -6,6 +6,7 @@ from server.call_summary import (
     discover_recordings,
     extension_from_channel,
     list_summaries,
+    recover_dropped_openings,
     save_call_record,
     save_summary,
     summarize_transcript,
@@ -90,3 +91,32 @@ def test_summarize_transcript_fallback_hebrew(monkeypatch):
     assert result["provider"] == "fallback"
     assert "סיכום" in result["summary"] or "לקוח" in result["summary"]
     assert result["processing_ms"] >= 0
+
+
+def test_opening_words_come_back_in_front_of_the_sentence():
+    words = [
+        {"text": "!", "t0": 0.0, "t1": 0.1, "speaker": "caller"},
+        {"text": "רוצה...", "t0": 0.2, "t1": 0.8, "speaker": "caller"},
+        {"text": "מה", "t0": 0.44, "t1": 0.7, "speaker": "agent"},
+        {"text": "נשמע?", "t0": 0.74, "t1": 1.2, "speaker": "agent"},
+    ]
+
+    def decode(t0, t1):
+        if t1 < 1.5:
+            return [
+                {"text": "אני", "t0": 0.1, "t1": 0.35},
+                {"text": "רוצה...", "t0": 0.4, "t1": 0.9},
+            ]
+        return [
+            {"text": "יאללה", "t0": 0.0, "t1": 0.4},
+            {"text": "סגי,", "t0": 0.5, "t1": 0.9},
+            {"text": "מה", "t0": 1.1, "t1": 1.2},
+            {"text": "נשמע?", "t0": 1.24, "t1": 1.5},
+        ]
+
+    # One speaker at a time, the way each leg is recovered.
+    caller = recover_dropped_openings(words[:2], decode)
+    agent = recover_dropped_openings(words[2:], decode)
+    assert [word["text"] for word in caller] == ["אני", "רוצה..."]
+    assert [word["text"] for word in agent] == ["יאללה", "סגי,", "מה", "נשמע?"]
+    assert agent[2]["t0"] == 1.1

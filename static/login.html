@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>התחברות — HebrewLocalBot</title>
+    <meta name="theme-color" content="#0f1c1a" />
+    <meta name="robots" content="noindex, nofollow" />
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/admin.css?v=16" />
+    <link rel="stylesheet" href="/static/login.css?v=1" />
+  </head>
+  <body>
+    <div class="atmosphere" aria-hidden="true"></div>
+    <main class="login-shell">
+      <p class="brand-mark">HebrewLocalBot</p>
+      <h1>התחברות לניהול</h1>
+      <p class="login-sub">שם משתמש וסיסמה מהמערכת. תפקיד קריאה או ניהול.</p>
+      <form id="loginForm" class="login-card" autocomplete="on">
+        <label class="field">
+          שם משתמש
+          <input name="username" type="text" autocomplete="username" required autofocus />
+        </label>
+        <label class="field">
+          סיסמה
+          <input name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <button class="primary-btn" type="submit">כניסה</button>
+        <p id="loginMsg" class="form-msg" aria-live="polite"></p>
+      </form>
+    </main>
+    <script src="/static/login.js?v=1" type="module"></script>
+  </body>
+</html>

@@ -39,6 +39,8 @@ class TranscriptUpdate:
     rms: float
     committed_delta: str = ""
     hypothesis: str = ""
+    # Where this text starts in the saved recording, in seconds.
+    audio_origin_s: float = 0.0
 
 
 def added_text(previous: str, updated: str) -> str:
@@ -117,6 +119,7 @@ class StreamingSession:
         self.meter = meter or PerformanceMeter()
 
         self._buffer = np.zeros(0, dtype=np.float32)
+        self._origin_samples = 0
         self._samples_since_pass = 0
         self.committed_text = ""
         self.last_text = ""
@@ -151,6 +154,7 @@ class StreamingSession:
                 "ASR buffer overflow dropping %.1fs without commit",
                 overflow / self.sample_rate,
             )
+            self._origin_samples += overflow
             self._buffer = self._buffer[-self.max_buffer_samples :]
 
         self._samples_since_pass += audio.size
@@ -179,6 +183,7 @@ class StreamingSession:
 
     def reset(self) -> None:
         self._buffer = np.zeros(0, dtype=np.float32)
+        self._origin_samples = 0
         self._samples_since_pass = 0
         self.committed_text = ""
         self.last_text = ""
@@ -275,6 +280,8 @@ class StreamingSession:
             self._samples_since_pass = 0
 
         drop = commit_audio.size
+        origin_s = self._origin_samples / self.sample_rate
+        self._origin_samples += drop
         self._buffer = self._buffer[drop:]
         audio_seconds = float(drop) / self.sample_rate
         sample = self.meter.record(
@@ -303,6 +310,7 @@ class StreamingSession:
             rms=rms,
             committed_delta=novel,
             hypothesis="",
+            audio_origin_s=origin_s,
         )
 
     def transcribe(self, *, is_final: bool) -> Optional[TranscriptUpdate]:
@@ -322,6 +330,7 @@ class StreamingSession:
                     realtime_factor=last_commit.realtime_factor if last_commit else 0.0,
                     rms=last_commit.rms if last_commit else 0.0,
                     committed_delta=last_commit.committed_delta if last_commit else "",
+                    audio_origin_s=last_commit.audio_origin_s if last_commit else 0.0,
                 )
 
         window = self._window() if not is_final else self._buffer.copy()
@@ -347,6 +356,12 @@ class StreamingSession:
             logger.info("skip partial: rms=%.5f < min_rms=%.5f", rms, self.min_rms)
             return None
 
+        if is_final:
+            origin_s = self._origin_samples / self.sample_rate
+        else:
+            origin_s = (
+                self._origin_samples + len(self._buffer) - len(window)
+            ) / self.sample_rate
         audio_seconds = float(window.size) / self.sample_rate
         self.busy = True
         try:
@@ -361,6 +376,7 @@ class StreamingSession:
             before = (self.committed_text or "").strip()
             if hyp:
                 self.committed_text = merge_overlap_text(before, hyp)
+            self._origin_samples += len(self._buffer)
             self._buffer = np.zeros(0, dtype=np.float32)
             full = self.committed_text
             self.last_text = full
@@ -392,6 +408,7 @@ class StreamingSession:
             rms=rms,
             committed_delta=delta,
             hypothesis=hyp_out,
+            audio_origin_s=origin_s,
         )
 
 

@@ -10,10 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from server.assistant import generate_reply, reply_meter, resolve_llm_config
 from server.asterisk_ami import CallSummaryService
@@ -73,12 +74,106 @@ reply_executor = ThreadPoolExecutor(max_workers=2)
 call_summary_service = CallSummaryService()
 
 app = FastAPI(title="WhisperASR Streaming", version="0.1.0")
+
+
+def _auth_is_public(path: str) -> bool:
+    if path in {
+        "/",
+        "/login",
+        "/favicon.ico",
+        "/api/health",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/me",
+        "/api/metrics",
+        "/api/assistant",
+    }:
+        return True
+    prefixes = (
+        "/static/",
+        "/calls/",
+        "/api/calls/share/",
+        "/api/reply",
+        "/api/tts",
+        "/api/history",
+        "/ws/transcribe",
+    )
+    return any(path == p.rstrip("/") or path.startswith(p) for p in prefixes)
+
+
+def _auth_needs_login(path: str) -> bool:
+    if path == "/admin" or path.startswith("/admin/"):
+        return True
+    if path.startswith("/api/admin"):
+        return True
+    if path.startswith("/api/asterisk"):
+        return True
+    if path.startswith("/api/voice-catalog"):
+        return True
+    if path.startswith("/ws/live-calls"):
+        return True
+    if path.startswith("/api/calls/") and not path.startswith("/api/calls/share/"):
+        return True
+    return False
+
+
+def _auth_needs_admin(path: str, method: str) -> bool:
+    m = method.upper()
+    if path.startswith("/api/admin/users"):
+        return True
+    if path == "/api/admin/settings" and m != "GET":
+        return True
+    if path == "/api/admin/settings" and m == "GET":
+        # Secrets live here — admins only.
+        return True
+    if path.startswith("/api/admin/customers") and m in {"POST", "PATCH", "PUT", "DELETE"}:
+        return True
+    if path.startswith("/api/admin/lexicon") and m in {"POST", "PATCH", "PUT", "DELETE"}:
+        return True
+    if path.startswith("/api/admin/asr") and m != "GET":
+        return True
+    if m == "POST" and path.startswith("/api/calls/"):
+        # retranscribe / corrections / context / eleven / deltas / summarize
+        return True
+    return False
+
+
+class AuthMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        method = request.method.upper()
+        if method == "OPTIONS" or _auth_is_public(path) or not _auth_needs_login(path):
+            return await call_next(request)
+
+        from server.auth import request_user, role_at_least, ROLE_ADMIN
+
+        user = request_user(request)
+        if not user:
+            if path.startswith("/api/") or path.startswith("/ws/"):
+                return JSONResponse({"detail": "login required"}, status_code=401)
+            nxt = path if path.startswith("/") else "/admin"
+            return RedirectResponse(url=f"/login?next={nxt}", status_code=302)
+
+        request.state.user = user
+        if _auth_needs_admin(path, method) and not role_at_least(
+            str(user.get("role") or ""), ROLE_ADMIN
+        ):
+            return JSONResponse({"detail": "forbidden"}, status_code=403)
+        return await call_next(request)
+
+
+app.add_middleware(AuthMiddleware)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
     ensure_db()
+    from server.auth import ensure_auth_tables, purge_expired_sessions, seed_admin_from_env
+
+    ensure_auth_tables()
+    purge_expired_sessions()
+    seed_admin_from_env()
     ensure_lexicon_table()
     ensure_corrections_table()
     seed_settings()
@@ -133,6 +228,97 @@ async def favicon() -> FileResponse:
 @app.get("/admin")
 async def admin() -> FileResponse:
     return FileResponse(STATIC_DIR / "admin.html")
+
+
+@app.get("/login")
+async def login_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "login.html")
+
+
+class LoginRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: LoginRequest, response: Response) -> dict:
+    from server.auth import login as do_login, set_session_cookie
+
+    try:
+        user, token = do_login(body.username, body.password)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="שם משתמש או סיסמה שגויים")
+    set_session_cookie(response, token)
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response) -> dict:
+    from server.auth import COOKIE_NAME, clear_session_cookie, delete_session
+
+    token = request.cookies.get(COOKIE_NAME) or ""
+    delete_session(token)
+    clear_session_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request) -> dict:
+    from server.auth import public_user, request_user
+
+    user = request_user(request)
+    if not user:
+        return {"authenticated": False, "user": None}
+    return {"authenticated": True, "user": public_user(user)}
+
+
+class UserCreateRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+    role: str = "read"
+
+
+class UserUpdateRequest(BaseModel):
+    role: Optional[str] = None
+    password: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+@app.get("/api/admin/users")
+async def admin_users_list() -> dict:
+    from server.auth import list_users
+
+    rows = list_users()
+    return {"count": len(rows), "items": rows}
+
+
+@app.post("/api/admin/users")
+async def admin_users_create(body: UserCreateRequest) -> dict:
+    from server.auth import create_user
+
+    try:
+        user = create_user(body.username, body.password, body.role or "read")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "user": user}
+
+
+@app.patch("/api/admin/users/{user_id}")
+async def admin_users_update(user_id: str, body: UserUpdateRequest) -> dict:
+    from server.auth import update_user
+
+    try:
+        user = update_user(
+            user_id,
+            role=body.role,
+            password=body.password,
+            is_active=body.is_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    return {"ok": True, "user": user}
 
 
 @app.get("/calls/{share_uuid}")
@@ -235,13 +421,21 @@ async def admin_call_detail(call_id: str) -> dict:
         text = man.get("text") or " ".join(
             s.get("text", "") for s in segs if s.get("final", True)
         )
+        from server.speaker_names import known_names_for_phone, speaker_names
+
+        from server.config import share_url
+
         share_uuid = ensure_call_share_uuid(call_id)
         return {
             "call_id": call_id,
             "id": call_id,
             "share_uuid": share_uuid,
             "share_path": f"/calls/{share_uuid}" if share_uuid else "",
+            "share_url": share_url(share_uuid),
             "segments": segs,
+            "speaker_names": speaker_names(
+                segs, known_names_for_phone(str(man.get("caller") or ""))
+            ),
             "audio": man.get("audio") or {},
             "transcript": text,
             "text": text,
@@ -263,9 +457,12 @@ async def admin_call_detail(call_id: str) -> dict:
     if not row.get("text"):
         row["text"] = row.get("transcript") or ""
         row["final_text"] = row["text"]
+    from server.config import share_url
+
     if not row.get("share_uuid"):
         row["share_uuid"] = ensure_call_share_uuid(call_id)
         row["share_path"] = f"/calls/{row['share_uuid']}" if row["share_uuid"] else ""
+    row["share_url"] = share_url(str(row.get("share_uuid") or ""))
     return row
 
 

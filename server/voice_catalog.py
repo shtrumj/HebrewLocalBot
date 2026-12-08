@@ -119,6 +119,19 @@ def save_manifest(call_id: str, manifest: dict[str, Any]) -> Path:
     return path
 
 
+def duplicate_keeper(call_id: str) -> str:
+    """The call id this catalog was collapsed into, without creating a folder."""
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id)
+    path = CATALOG_ROOT / safe / "manifest.json"
+    if not path.exists():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    return str(data.get("duplicate_of") or "").strip()
+
+
 def load_manifest(call_id: str) -> dict[str, Any]:
     path = catalog_dir(call_id) / "manifest.json"
     if not path.exists():
@@ -210,6 +223,8 @@ def list_catalog_calls(limit: int = 100) -> list[dict[str, Any]]:
         if not path.is_dir():
             continue
         man = load_manifest(path.name)
+        if man.get("duplicate_of"):
+            continue
         segs = load_segments(path.name)
         rows.append(
             {
@@ -331,6 +346,87 @@ def _parse_started(value: Any) -> Optional[datetime]:
         return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+def bridge_identity_score(man: dict[str, Any] | None) -> int:
+    """Prefer the leg that knows both extensions and a real Asterisk uniqueid."""
+    man = man or {}
+    score = 0
+    if str(man.get("caller") or "").strip():
+        score += 2
+    if str(man.get("connected_line") or "").strip():
+        score += 2
+    uniqueid = str(man.get("uniqueid") or "")
+    if "." in uniqueid and uniqueid[:1].isdigit():
+        score += 1
+    return score
+
+
+def find_same_mix(call_id: str, *, window_s: float = 3.0) -> Optional[str]:
+    """Another catalog whose mixed file is this same conversation."""
+    man = load_manifest(call_id)
+    started = _parse_started(man.get("started_at"))
+    path = audio_path(call_id, "mixed")
+    if started is None or path is None or not CATALOG_ROOT.exists():
+        return None
+    primary, rate = read_wav_f32(path)
+    if primary.size < rate // 4:
+        return None
+    best: Optional[str] = None
+    best_score = -1
+    for folder in CATALOG_ROOT.iterdir():
+        if not folder.is_dir() or folder.name == call_id:
+            continue
+        if not (folder / "manifest.json").exists():
+            continue
+        other = load_manifest(folder.name)
+        if other.get("duplicate_of"):
+            continue
+        other_started = _parse_started(other.get("started_at"))
+        if other_started is None:
+            continue
+        if abs((other_started - started).total_seconds()) > window_s:
+            continue
+        other_path = audio_path(folder.name, "mixed")
+        if other_path is None:
+            continue
+        samples, _other_rate = read_wav_f32(other_path)
+        if not signals_match(primary, samples, sample_rate=rate):
+            continue
+        score = bridge_identity_score(other)
+        if best is None or score > best_score:
+            best = folder.name
+            best_score = score
+    return best
+
+
+def collapse_saved_bridge(call_id: str) -> Optional[dict[str, str]]:
+    """Keep one catalog when both extensions recorded the same internal call.
+
+    Returns {"keep", "drop"} or None when this recording is the only copy.
+    The dropped catalog stays on disk and is marked duplicate_of the keeper.
+    """
+    man = load_manifest(call_id)
+    marked = str(man.get("duplicate_of") or "").strip()
+    if marked:
+        return {"keep": marked, "drop": call_id}
+    other = find_same_mix(call_id)
+    if not other:
+        return None
+    ours = bridge_identity_score(man)
+    theirs = bridge_identity_score(load_manifest(other))
+    our_started = _parse_started(man.get("started_at"))
+    their_started = _parse_started((load_manifest(other) or {}).get("started_at"))
+    keep_us = ours > theirs or (
+        ours == theirs
+        and (our_started or datetime.max) <= (their_started or datetime.max)
+    )
+    keep, drop = (call_id, other) if keep_us else (other, call_id)
+    dropped = load_manifest(drop)
+    dropped["duplicate_of"] = keep
+    save_manifest(drop, dropped)
+    logger.info("internal bridge %s is the same call as %s", drop, keep)
+    return {"keep": keep, "drop": drop}
 
 
 def iter_audio_legs(call_id: str) -> list[tuple[str, Path]]:
@@ -667,11 +763,27 @@ def assign_speakers_by_signature(
             return int(smoothed[nearest]), False
         return int(np.bincount(np.asarray(hits, dtype=np.int64)).argmax()), True
 
+    def voice_of_pitch(pitched: float) -> tuple[int, bool]:
+        dist = [abs(float(np.log(pitched)) - float(center)) for center in centers]
+        winner = 0 if dist[0] <= dist[1] else 1
+        other = 1 - winner
+        sure = dist[other] >= dist[winner] + 0.10 and dist[other] >= dist[winner] * 1.7
+        return winner, sure
+
     labeled: list[dict[str, Any]] = []
     for word in words:
         t0 = float(word.get("t0") or 0.0)
         t1 = float(word.get("t1") or t0)
-        cluster, sure = label_at(t0, t1)
+        pitched = _reliable_f0(samples, t0, max(t1, t0 + 0.12), sample_rate)
+        if pitched:
+            cluster, sure = voice_of_pitch(pitched)
+            if not sure:
+                frame_cluster, _frame_sure = label_at(t0, t1)
+                if frame_cluster is not None:
+                    cluster = frame_cluster
+                sure = False
+        else:
+            cluster, sure = label_at(t0, t1)
         labeled.append({**word, "_voice": cluster, "_sure": sure})
 
     # A one-word blip between two words of the other voice stays with them,
@@ -720,6 +832,23 @@ def assign_speakers_by_signature(
         winner = left if left_dur >= right_dur else right
         labeled[index]["_voice"] = winner
         labeled[index + 1]["_voice"] = winner
+
+    # A one-word pitch spike inside a phrase stays with that phrase. A reply
+    # after a pause, or after a question, keeps the voice it actually has.
+    for index in range(1, len(labeled) - 1):
+        word = labeled[index]
+        prev = labeled[index - 1]
+        nxt = labeled[index + 1]
+        if word.get("_voice") is None or word.get("_voice") == prev.get("_voice"):
+            continue
+        if prev.get("_voice") is None or prev.get("_voice") != nxt.get("_voice"):
+            continue
+        gap_before = float(word.get("t0") or 0.0) - float(prev.get("t1") or 0.0)
+        prev_text = str(prev.get("text") or "").rstrip()
+        if gap_before >= 0.28 or (gap_before >= 0.12 and prev_text.endswith("?")):
+            continue
+        word["_voice"] = prev["_voice"]
+        word["_sure"] = False
 
     from server.asr_enhance import role_score_agent, role_score_customer
 

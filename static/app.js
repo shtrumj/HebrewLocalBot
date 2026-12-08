@@ -1,4 +1,5 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 
 const SAMPLE_RATE = 16000;
 const MIC_STORAGE_KEY = "whisperasr.microphoneId";
@@ -1119,13 +1120,16 @@ const callDetailRetranscribeStatus = document.getElementById(
 );
 let activeCallDetailId = "";
 
-function speakerLabel(speaker) {
+function speakerLabel(speaker, names) {
+  const given = names && names[speaker];
+  if (given) return given;
   if (speaker === "caller") return "לקוח";
   if (speaker === "agent") return "נציג";
   return "משולב";
 }
 
 function renderCallDetail(call, callId) {
+  call.speaker_names = speakerNamesFromCall(call);
   const id = call.call_id || callId;
   activeCallDetailId = id;
   const who = call.caller || call.source_phone || call.channel || id;
@@ -1199,7 +1203,7 @@ function renderCallDetail(call, callId) {
       .map(
         (t) => `
         <article class="speaker-turn ${t.speaker}">
-          <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
+          <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
           <p dir="auto">${highlightLoose(t.text, t.loose, (value) =>
             String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")
           )}</p>

@@ -261,25 +261,33 @@ def upsert_customer_from_call(
     phone = normalize_phone(source_phone)
     if not phone:
         return None
-    name = extract_customer_name(transcript)
-    company = extract_company(transcript)
+    identity = _tika_identity(phone, path=path)
+    if identity and identity.get("name"):
+        name = str(identity["name"])
+        company = str(identity.get("company") or "")
+    else:
+        name = extract_customer_name(transcript)
+        company = extract_company(transcript)
     existing = find_customer_by_phone(phone, path=path)
     now = _now()
     with connect(path) as conn:
         if existing:
             customer_id = existing["id"]
-            cur_name = (existing.get("name") or "").strip()
-            generic = bool(re.fullmatch(r"לקוח\s+\d+", cur_name))
-            if name and (not cur_name or generic):
-                conn.execute(
-                    "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
-                    (name, now, customer_id),
-                )
-            if company and not (existing.get("company") or "").strip():
-                conn.execute(
-                    "UPDATE customers SET company = ?, updated_at = ? WHERE id = ?",
-                    (company, now, customer_id),
-                )
+            if identity and identity.get("name"):
+                _apply_crm_identity(conn, customer_id, identity, now)
+            else:
+                cur_name = (existing.get("name") or "").strip()
+                generic = bool(re.fullmatch(r"לקוח\s+\d+", cur_name))
+                if name and (not cur_name or generic):
+                    conn.execute(
+                        "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
+                        (name, now, customer_id),
+                    )
+                if company and not (existing.get("company") or "").strip():
+                    conn.execute(
+                        "UPDATE customers SET company = ?, updated_at = ? WHERE id = ?",
+                        (company, now, customer_id),
+                    )
             conn.execute(
                 "UPDATE customers SET call_count = call_count + 1, updated_at = ? WHERE id = ?",
                 (now, customer_id),
@@ -306,10 +314,103 @@ def upsert_customer_from_call(
                 """,
                 (str(uuid.uuid4()), customer_id, phone, now),
             )
+            if identity and identity.get("name"):
+                _apply_crm_identity(conn, customer_id, identity, now)
         row = conn.execute(
             "SELECT * FROM customers WHERE id = ?", (customer_id,)
         ).fetchone()
     return row_to_dict(row)
+
+
+def _tika_identity(phone: str, path: Path | None = None) -> Optional[dict]:
+    if len(phone) < 9:
+        return None
+    try:
+        from server.tika_contacts import lookup_identity
+
+        return lookup_identity(phone, path=path)
+    except Exception:
+        logger.debug("tika contact lookup failed", exc_info=True)
+        return None
+
+
+def _apply_crm_identity(conn: Any, customer_id: str, identity: dict, now: str) -> None:
+    """CRM person and company replace a name guessed from the transcript."""
+    conn.execute(
+        "UPDATE customers SET name = ?, updated_at = ? WHERE id = ?",
+        (str(identity.get("name") or "").strip(), now, customer_id),
+    )
+    company = str(identity.get("company") or "").strip()
+    if company:
+        conn.execute(
+            "UPDATE customers SET company = ?, updated_at = ? WHERE id = ?",
+            (company, now, customer_id),
+        )
+    email = str(identity.get("email") or "").strip()
+    if email:
+        conn.execute(
+            "UPDATE customers SET email = ?, updated_at = ? WHERE id = ?",
+            (email, now, customer_id),
+        )
+    contacts = [str(item).strip() for item in (identity.get("contacts") or []) if str(item).strip()]
+    if len(contacts) > 1:
+        note = "אנשי קשר: " + " · ".join(contacts)
+        current = conn.execute(
+            "SELECT notes FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+        existing_notes = str(current["notes"] or "").strip() if current else ""
+        if not existing_notes or existing_notes.startswith("אנשי קשר:"):
+            conn.execute(
+                "UPDATE customers SET notes = ?, updated_at = ? WHERE id = ?",
+                (note, now, customer_id),
+            )
+
+
+def save_phone_identity(
+    phone: str, identity: dict, path: Path | None = None
+) -> Optional[dict]:
+    """Create or update the customer that owns this phone. Does not count a call."""
+    normalized = normalize_phone(phone)
+    if not normalized or not identity or not identity.get("name"):
+        return None
+    now = _now()
+    existing = find_customer_by_phone(normalized, path=path)
+    with connect(path) as conn:
+        if existing:
+            customer_id = existing["id"]
+        else:
+            customer_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO customers(id, name, company, notes, vibe_avg, vibe_count, call_count, created_at, updated_at)
+                VALUES (?, ?, '', '', 0, 0, 0, ?, ?)
+                """,
+                (customer_id, str(identity["name"]), now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO contacts(id, customer_id, phone, label, is_primary, created_at)
+                VALUES (?, ?, ?, 'ראשי', 1, ?)
+                """,
+                (str(uuid.uuid4()), customer_id, normalized, now),
+            )
+        _apply_crm_identity(conn, customer_id, identity, now)
+        row = conn.execute(
+            "SELECT * FROM customers WHERE id = ?", (customer_id,)
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def refresh_call_counts(path: Path | None = None) -> None:
+    with connect(path) as conn:
+        conn.execute(
+            """
+            UPDATE customers
+            SET call_count = (
+              SELECT COUNT(*) FROM calls WHERE calls.customer_id = customers.id
+            )
+            """
+        )
 
 
 def update_customer(
@@ -490,6 +591,15 @@ def save_analyzed_call(
 ) -> dict:
     """Persist call + learn customer/contact/subject/vibe/problems."""
     cid = call_id or str(uuid.uuid4())
+    try:
+        from server.voice_catalog import duplicate_keeper
+
+        keeper = duplicate_keeper(cid)
+    except Exception:
+        keeper = ""
+    if keeper:
+        logger.info("skip CRM save for duplicate bridge %s (kept %s)", cid, keeper)
+        return {"id": cid, "duplicate_of": keeper}
     subject = extract_subject(transcript, language=language)
     vibe = analyze_vibe(transcript)
     customer = upsert_customer_from_call(
@@ -678,7 +788,102 @@ def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
         data["segments"] = load_segments(data["id"])
     except Exception:
         data["segments"] = []
+    try:
+        from server.speaker_names import known_names_for_phone, speaker_names
+
+        phone = str(data.get("source_phone") or "")
+        data["speaker_names"] = speaker_names(
+            data.get("segments") or [],
+            known_names_for_phone(phone),
+        )
+    except Exception:
+        data["speaker_names"] = {}
     return data
+
+
+def delete_call(call_id: str, path: Path | None = None) -> None:
+    """Remove one CRM row. The catalog audio is left on disk."""
+    if not call_id:
+        return
+    with connect(path) as conn:
+        conn.execute("DELETE FROM calls WHERE id = ?", (call_id,))
+
+
+_SPEAKER_LINE = re.compile(r"^(?:נציג|לקוח|משולב)\s*:\s*")
+
+
+def _bridge_transcript(transcript: str) -> str:
+    lines = []
+    for line in (transcript or "").splitlines():
+        bare = _SPEAKER_LINE.sub("", line).strip()
+        if bare:
+            lines.append(bare)
+    return "\n".join(sorted(lines))
+
+
+def _internal_extension(value: str) -> bool:
+    digits = re.sub(r"\D+", "", value or "")
+    return digits.isdigit() and 2 <= len(digits) <= 5
+
+
+def _call_row_score(row: dict) -> int:
+    score = 0
+    if str(row.get("source_phone") or "").strip():
+        score += 2
+    name = str(row.get("customer_name") or "").strip()
+    if name and "לא מזוהה" not in name:
+        score += 2
+    uniqueid = str(row.get("uniqueid") or "")
+    if "." in uniqueid and uniqueid[:1].isdigit():
+        score += 1
+    return score
+
+
+def collapse_duplicate_calls(rows: list[dict]) -> list[dict]:
+    """One card when both extensions of an internal call were stored."""
+    kept: list[dict] = []
+    for row in rows:
+        text = _bridge_transcript(str(row.get("transcript") or ""))
+        if len(text) < 8 or not _internal_extension(str(row.get("extension") or "")):
+            kept.append(row)
+            continue
+        started = _parse_call_time(row.get("started_at"))
+        match_at = None
+        for index, prev in enumerate(kept):
+            if _bridge_transcript(str(prev.get("transcript") or "")) != text:
+                continue
+            if not _internal_extension(str(prev.get("extension") or "")):
+                continue
+            # Both legs of one internal recording: one of them has no caller id.
+            # Two identified calls that happen to share wording stay separate.
+            if str(row.get("source_phone") or "").strip() and str(
+                prev.get("source_phone") or ""
+            ).strip():
+                continue
+            prev_started = _parse_call_time(prev.get("started_at"))
+            if (
+                started is None
+                or prev_started is None
+                or abs((started - prev_started).total_seconds()) > 3
+            ):
+                continue
+            match_at = index
+            break
+        if match_at is None:
+            kept.append(row)
+            continue
+        if _call_row_score(row) > _call_row_score(kept[match_at]):
+            kept[match_at] = row
+    return kept
+
+
+def _parse_call_time(value: Any) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 def search_calls(
@@ -737,7 +942,7 @@ def search_calls(
         except json.JSONDecodeError:
             item["tags"] = []
         out.append(item)
-    return out
+    return collapse_duplicate_calls(out)
 
 
 def list_customers(q: str = "", limit: int = 100, path: Path | None = None) -> list[dict]:

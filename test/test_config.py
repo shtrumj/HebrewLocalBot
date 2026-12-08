@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from server.config import load_asterisk_config, load_credentials, load_dotenv
+from server.config import load_asterisk_config, load_credentials, load_dotenv, share_url
 
 
 def test_load_dotenv_sets_defaults(tmp_path: Path, monkeypatch):
@@ -54,3 +54,11 @@ def test_load_credentials_env_overrides(tmp_path: Path, monkeypatch):
     assert data["port"] == 9001
     assert data["language"] == "en"
     assert data["model"] == "x"
+
+
+def test_share_url_uses_the_network_address(monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://15.19.16.101:8000/")
+    assert share_url("a18c0213484fe2a3d361d3d0eaf20d47") == (
+        "http://15.19.16.101:8000/calls/a18c0213484fe2a3d361d3d0eaf20d47"
+    )
+    assert share_url("") == ""

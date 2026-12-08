@@ -442,3 +442,80 @@ def test_short_reply_stays_its_own_turn_between_the_other_voice():
         ("caller", "אז תשלחי"),
         ("agent", "בבקשה"),
     ]
+
+
+def test_reply_after_a_question_keeps_its_voice_color():
+    """A short answer in the other voice becomes its own turn.
+
+    A pitch spike that continues the same phrase, with no pause, stays with
+    the words around it.
+    """
+    from server.voice_catalog import assign_speakers_by_signature, group_words_into_turns
+
+    rate = 16_000
+
+    def tone(freq: float, seconds: float) -> np.ndarray:
+        step = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (7000 * np.sin(2 * np.pi * freq * step)).astype(np.float32)
+
+    audio = np.concatenate(
+        [
+            tone(145, 1.20),
+            np.zeros(int(0.18 * rate), dtype=np.float32),
+            tone(215, 0.50),
+            np.zeros(int(0.12 * rate), dtype=np.float32),
+            tone(145, 1.10),
+        ]
+    )
+    words = assign_speakers_by_signature(
+        [
+            {"text": "מה", "t0": 0.12, "t1": 0.40, "speaker": "mixed"},
+            {"text": "שלומך?", "t0": 0.50, "t1": 1.08, "speaker": "mixed"},
+            {"text": "בסדר", "t0": 1.46, "t1": 1.78, "speaker": "mixed"},
+            {"text": "זוכרת", "t0": 2.05, "t1": 2.45, "speaker": "mixed"},
+            {"text": "המספר", "t0": 2.50, "t1": 2.95, "speaker": "mixed"},
+        ],
+        audio,
+        sample_rate=rate,
+    )
+    assert [word["speaker"] for word in words] == [
+        "agent",
+        "agent",
+        "caller",
+        "agent",
+        "agent",
+    ]
+    turns = group_words_into_turns(words)
+    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
+        ("agent", "מה שלומך?"),
+        ("caller", "בסדר"),
+        ("agent", "זוכרת המספר"),
+    ]
+
+    spike = np.concatenate(
+        [
+            tone(145, 1.15),
+            tone(230, 0.28),
+            tone(145, 0.90),
+            np.zeros(int(0.30 * rate), dtype=np.float32),
+            tone(215, 1.00),
+        ]
+    )
+    glued = assign_speakers_by_signature(
+        [
+            {"text": "את", "t0": 0.20, "t1": 0.45, "speaker": "mixed"},
+            {"text": "המספר", "t0": 0.55, "t1": 1.08, "speaker": "mixed"},
+            {"text": "שלי?", "t0": 1.16, "t1": 1.40, "speaker": "mixed"},
+            {"text": "כן", "t0": 1.60, "t1": 2.20, "speaker": "mixed"},
+            {"text": "נפרד", "t0": 2.75, "t1": 3.40, "speaker": "mixed"},
+        ],
+        spike,
+        sample_rate=rate,
+    )
+    assert [word["speaker"] for word in glued] == [
+        "agent",
+        "agent",
+        "agent",
+        "agent",
+        "caller",
+    ]

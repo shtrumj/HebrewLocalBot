@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -16,6 +18,48 @@ from server.config import load_asterisk_config
 logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[dict[str, str]], Awaitable[None] | None]
+
+
+def extension_token(value: str) -> str:
+    """A PBX extension (2–5 digits). Outside numbers are not extensions."""
+    digits = re.sub(r"\D+", "", value or "")
+    if digits.isdigit() and 2 <= len(digits) <= 5:
+        return digits
+    return ""
+
+
+def internal_leg_already_live(
+    extension: str,
+    peer: str,
+    peers: dict[str, str],
+    started: dict[str, float],
+    now: float,
+    *,
+    window_s: float = 8.0,
+) -> bool:
+    """True when the other extension of this internal bridge is already recorded.
+
+    An internal call raises two channels. The second one is the same conversation
+    and must not open a second MixMonitor. A later call to a busy extension,
+    after the window, is a different conversation and is left alone.
+    """
+    ext = extension_token(extension)
+    other = extension_token(peer)
+    if not ext or not other or other not in started:
+        return False
+    known = extension_token(peers.get(other) or "")
+    if known == ext:
+        return True
+    return not known and (now - started[other]) <= window_s
+
+
+def peer_extension(event: dict[str, str], channel_extension: str) -> str:
+    """The other internal extension on a Dial/Bridge/Newstate event."""
+    for key in ("ConnectedLineNum", "DestCallerIDNum", "CallerIDNum", "Exten"):
+        token = extension_token(event.get(key) or "")
+        if token and token != channel_extension:
+            return token
+    return ""
 
 
 @dataclass
@@ -410,6 +454,9 @@ class CallSummaryService:
         self._lock = asyncio.Lock()
         self._live_by_channel: dict[str, Any] = {}
         self._live_by_uniqueid: dict[str, str] = {}
+        self._live_by_linkedid: dict[str, str] = {}
+        self._live_ext_peer: dict[str, str] = {}
+        self._live_ext_started: dict[str, float] = {}
 
     async def start(self) -> None:
         from server.live_calls import live_hub
@@ -447,6 +494,9 @@ class CallSummaryService:
                 pass
         self._live_by_channel.clear()
         self._live_by_uniqueid.clear()
+        self._live_by_linkedid.clear()
+        self._live_ext_peer.clear()
+        self._live_ext_started.clear()
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
@@ -548,6 +598,28 @@ class CallSummaryService:
         # Also skip if this exact channel is already covered under another id.
         if channel in self._live_by_channel:
             return
+        # One internal bridge is one conversation. Asterisk 11 has no Linkedid
+        # on every event, so the other extension started moments ago is enough.
+        from server.call_summary import extension_from_channel
+
+        ext = extension_token(extension_from_channel(channel))
+        peer = peer_extension(event, ext)
+        linkedid = event.get("Linkedid") or ""
+        if linkedid and linkedid in self._live_by_linkedid:
+            logger.info(
+                "skip second leg %s; bridge %s already monitored", channel, linkedid
+            )
+            return
+        if internal_leg_already_live(
+            ext, peer, self._live_ext_peer, self._live_ext_started, time.monotonic()
+        ):
+            logger.info(
+                "skip second leg %s; internal bridge %s↔%s already monitored",
+                channel,
+                ext,
+                peer,
+            )
+            return
 
         safe_id = "".join(
             ch if ch.isalnum() or ch in "._-" else "-" for ch in uniqueid
@@ -609,6 +681,11 @@ class CallSummaryService:
         )
         self._live_by_channel[channel] = streamer
         self._live_by_uniqueid[uniqueid] = channel
+        if linkedid:
+            self._live_by_linkedid[linkedid] = channel
+        if ext:
+            self._live_ext_started[ext] = time.monotonic()
+            self._live_ext_peer[ext] = peer
         await self._hub.upsert_call(call)
         streamer.start()
         logger.info("live ASR started for %s → %s", channel, remote_file)
@@ -636,12 +713,22 @@ class CallSummaryService:
 
         await streamer.stop()
         self._live_by_uniqueid.pop(streamer.call.uniqueid, None)
+        for linked, mapped in list(self._live_by_linkedid.items()):
+            if mapped == channel:
+                self._live_by_linkedid.pop(linked, None)
+        from server.call_summary import extension_from_channel
+
+        ended_ext = extension_token(extension_from_channel(channel))
+        if ended_ext:
+            self._live_ext_peer.pop(ended_ext, None)
+            self._live_ext_started.pop(ended_ext, None)
         ended = await self._hub.end_call(call_id)
         logger.info("live ASR ended for %s", channel)
 
         if ended:
-            await self._persist_local_call_record(ended)
-            asyncio.create_task(self._separate_speakers(call_id))
+            keep_recording = await self._persist_local_call_record(ended)
+            if keep_recording:
+                asyncio.create_task(self._separate_speakers(call_id))
             # Temporary MixMonitor audio is only for live ASR — remove from PBX.
             # Permanent catalog stays under data/voice_catalog/ on this machine.
             if self.config.get("ssh_enabled"):
@@ -669,7 +756,7 @@ class CallSummaryService:
                             "failed deleting temp PBX recording %s", remote
                         )
 
-    async def _persist_local_call_record(self, ended: Any) -> None:
+    async def _persist_local_call_record(self, ended: Any) -> bool:
         """Save time/extension/source/text locally — never as the PBX system of record."""
         from datetime import datetime, timezone
 
@@ -677,6 +764,25 @@ class CallSummaryService:
 
         text = (ended.final_text or ended.partial_text or "").strip()
         try:
+            from server.crm import delete_call
+            from server.voice_catalog import collapse_saved_bridge
+
+            decision = await asyncio.to_thread(collapse_saved_bridge, ended.call_id)
+            if decision and decision.get("drop") == ended.call_id:
+                await asyncio.to_thread(delete_call, ended.call_id)
+                logger.info(
+                    "internal bridge already stored as %s; skipped %s",
+                    decision.get("keep"),
+                    ended.call_id,
+                )
+                return False
+            if decision and decision.get("drop"):
+                await asyncio.to_thread(delete_call, decision["drop"])
+                logger.info(
+                    "internal bridge kept %s and dropped duplicate %s",
+                    ended.call_id,
+                    decision["drop"],
+                )
             row = await asyncio.to_thread(
                 save_call_record,
                 text=text,
@@ -711,8 +817,10 @@ class CallSummaryService:
                 row.get("source_phone"),
                 len(text),
             )
+            return True
         except Exception:
             logger.exception("failed saving local call record for %s", ended.call_id)
+            return True
 
     async def _separate_speakers(self, call_id: str) -> None:
         """Transcribe the other bridge leg and store both speakers on this call."""
