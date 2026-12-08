@@ -638,6 +638,20 @@ async def call_retranscribe(call_id: str) -> dict:
     return result
 
 
+@app.post("/api/calls/{call_id}/context-marks")
+async def call_context_marks(call_id: str) -> dict:
+    """Mark words that fit the whole call loosely. Does not rewrite the text."""
+    from server.call_summary import mark_call_loose_context
+
+    try:
+        return await asyncio.to_thread(mark_call_loose_context, call_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("context marks failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.get("/api/voice-catalog")
 async def voice_catalog(limit: int = 100) -> dict:
     rows = list_catalog_calls(limit=max(1, min(limit, 500)))

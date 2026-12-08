@@ -409,6 +409,9 @@ def bridge_partner(call_id: str) -> Optional[dict[str, Any]]:
         if abs(delta) > 45:
             continue
         for kind, path in iter_audio_legs(folder.name):
+            # A sibling mix still contains both people. It is not the other voice.
+            if kind == "mixed":
+                continue
             samples, _other_rate = read_wav_f32(path)
             aligned = align_to_reference(samples, offset_s=delta, sample_rate=rate)
             if aligned.size < rate or signals_match(primary, aligned, sample_rate=rate):
@@ -579,6 +582,175 @@ def assign_speakers_by_energy(
             # Drop it instead of gluing it onto the other speaker's sentence.
             continue
         assigned.append({**word, "speaker": best_leg})
+    return assigned
+
+
+def _reliable_f0(samples: np.ndarray, t0: float, t1: float, sample_rate: int) -> float | None:
+    """Pitch in Hz, folded down when the tracker locked onto a harmonic."""
+    pitched = _median_f0(samples, t0, t1, sample_rate)
+    if not pitched:
+        return None
+    while pitched > 280:
+        pitched /= 2.0
+    if pitched < 75 or pitched > 320:
+        return None
+    return pitched
+
+
+def assign_speakers_by_signature(
+    words: list[dict[str, Any]],
+    samples: np.ndarray,
+    *,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Split a single mixed recording by each speaker's voice signature.
+
+    The signature is the speaker's pitch. Two stable voices become caller and
+    agent. One voice, or two voices that are not distinct, is left unchanged.
+    The voice that speaks first keeps the agent label when the phrases do not
+    already say which side is the desk.
+    """
+    if not words or samples.size < sample_rate:
+        return words
+    speakers = {str(word.get("speaker") or "") for word in words}
+    if speakers & {"caller", "agent"} and len(speakers & {"caller", "agent"}) > 1:
+        return words
+
+    hop = 0.12
+    times: list[float] = []
+    pitches: list[float] = []
+    t = 0.0
+    duration = samples.size / sample_rate
+    while t < duration - 0.28:
+        if _span_rms(samples, t, t + 0.28, sample_rate) >= 700:
+            pitched = _reliable_f0(samples, t, t + 0.32, sample_rate)
+            if pitched:
+                times.append(t)
+                pitches.append(pitched)
+        t += hop
+    if len(pitches) < 8:
+        return words
+
+    logf = np.log(np.asarray(pitches, dtype=np.float64))
+    centers = np.array([float(np.percentile(logf, 30)), float(np.percentile(logf, 70))])
+    labels = np.zeros(logf.shape[0], dtype=np.int64)
+    for _ in range(16):
+        labels = np.abs(logf[:, None] - centers[None, :]).argmin(axis=1)
+        for cluster in (0, 1):
+            if np.any(labels == cluster):
+                centers[cluster] = float(logf[labels == cluster].mean())
+    if float(np.exp(abs(float(centers[0] - centers[1])))) < 1.22:
+        return words
+    if int((labels == 0).sum()) < 3 or int((labels == 1).sum()) < 3:
+        return words
+
+    smoothed = labels.tolist()
+    index = 0
+    while index < len(smoothed):
+        end = index + 1
+        while end < len(smoothed) and smoothed[end] == smoothed[index]:
+            end += 1
+        if times[end - 1] - times[index] < 0.5 and index > 0:
+            smoothed[index:end] = [smoothed[index - 1]] * (end - index)
+        index = end
+
+    def label_at(t0: float, t1: float) -> tuple[int | None, bool]:
+        hits = [
+            smoothed[i]
+            for i, stamp in enumerate(times)
+            if t0 - 0.06 <= stamp <= t1 + 0.06
+        ]
+        if not hits:
+            nearest = min(range(len(times)), key=lambda i: abs(times[i] - ((t0 + t1) / 2)))
+            if abs(times[nearest] - ((t0 + t1) / 2)) > 0.45:
+                return None, False
+            return int(smoothed[nearest]), False
+        return int(np.bincount(np.asarray(hits, dtype=np.int64)).argmax()), True
+
+    labeled: list[dict[str, Any]] = []
+    for word in words:
+        t0 = float(word.get("t0") or 0.0)
+        t1 = float(word.get("t1") or t0)
+        cluster, sure = label_at(t0, t1)
+        labeled.append({**word, "_voice": cluster, "_sure": sure})
+
+    # A one-word blip between two words of the other voice stays with them,
+    # unless its own pitch already picked the other voice.
+    for index, word in enumerate(labeled):
+        if index == 0 or index + 1 == len(labeled):
+            continue
+        prev_id = labeled[index - 1].get("_voice")
+        next_id = labeled[index + 1].get("_voice")
+        if prev_id is None or prev_id != next_id or word.get("_voice") == prev_id:
+            continue
+        if word.get("_sure"):
+            continue
+        if float(word.get("t1") or 0.0) - float(word.get("t0") or 0.0) <= 0.55:
+            word["_voice"] = prev_id
+
+    last_voice = None
+    for word in labeled:
+        if word.get("_voice") is None and last_voice is not None:
+            word["_voice"] = last_voice
+        elif word.get("_voice") is not None:
+            last_voice = word["_voice"]
+    next_voice = None
+    for word in reversed(labeled):
+        if word.get("_voice") is None and next_voice is not None:
+            word["_voice"] = next_voice
+        elif word.get("_voice") is not None:
+            next_voice = word["_voice"]
+    # Words spoken in one breath stay on one signature when one of them has no
+    # pitch of its own. A confident change of signature is a real turn, even
+    # when the gap is only a fraction of a second.
+    for index in range(len(labeled) - 1):
+        gap = float(labeled[index + 1].get("t0") or 0.0) - float(labeled[index].get("t1") or 0.0)
+        if gap > 0.18:
+            continue
+        left = labeled[index].get("_voice")
+        right = labeled[index + 1].get("_voice")
+        if left is None or right is None or left == right:
+            continue
+        if labeled[index].get("_sure") and labeled[index + 1].get("_sure"):
+            continue
+        left_dur = float(labeled[index].get("t1") or 0.0) - float(labeled[index].get("t0") or 0.0)
+        right_dur = float(labeled[index + 1].get("t1") or 0.0) - float(
+            labeled[index + 1].get("t0") or 0.0
+        )
+        winner = left if left_dur >= right_dur else right
+        labeled[index]["_voice"] = winner
+        labeled[index + 1]["_voice"] = winner
+
+    from server.asr_enhance import role_score_agent, role_score_customer
+
+    texts: dict[int, str] = {0: "", 1: ""}
+    for word in labeled:
+        cluster = word.get("_voice")
+        if cluster not in texts:
+            continue
+        token = str(word.get("text") or "").strip()
+        if token:
+            texts[cluster] = f"{texts[cluster]} {token}".strip()
+    score = {
+        cluster: role_score_agent(text) - role_score_customer(text)
+        for cluster, text in texts.items()
+    }
+    if score[0] != score[1]:
+        agent_id = 0 if score[0] > score[1] else 1
+    else:
+        agent_id = next(
+            (int(word["_voice"]) for word in labeled if word.get("_voice") in (0, 1)),
+            0,
+        )
+    names = {agent_id: "agent", 1 - agent_id: "caller"}
+    assigned: list[dict[str, Any]] = []
+    for word in labeled:
+        cluster = word.get("_voice")
+        speaker = names.get(cluster, word.get("speaker") or "mixed")
+        cleaned = {
+            key: value for key, value in word.items() if key not in {"_voice", "_sure"}
+        }
+        assigned.append({**cleaned, "speaker": speaker})
     return assigned
 
 
@@ -954,14 +1126,32 @@ def group_words_into_turns(
             speaker = str(word.get("source_speaker") or "agent")
         t0 = float(word.get("t0") or 0.0)
         t1 = float(word.get("t1") or t0)
-        # Merge with the previous turn of this speaker even if the other
-        # person talked briefly in between — otherwise the opening ~1–2s of a
-        # barged-in sentence becomes its own bubble and playback starts late.
+        # Continue the same sentence across a short pause. A pause that already
+        # holds the other speaker's turn is a new sentence: otherwise one bubble
+        # plays both people.
         prev_same = next(
             (turn for turn in reversed(turns) if turn["speaker"] == speaker),
             None,
         )
-        if prev_same is not None and t0 - float(prev_same["t1"]) <= gap_s:
+        gap_start = float(prev_same["t1"]) if prev_same is not None else t0
+        other_took_the_pause = False
+        for turn in turns:
+            if turn["speaker"] == speaker:
+                continue
+            other_lo = float(turn["t0"])
+            other_hi = float(turn["t1"])
+            inside = min(other_hi, t0) - max(other_lo, gap_start)
+            other_dur = max(0.05, other_hi - other_lo)
+            # The other person spoke in the pause itself. Overlap that starts
+            # during the previous word is a barge-in and stays one sentence.
+            if inside > 0.2 and inside >= other_dur * 0.6:
+                other_took_the_pause = True
+                break
+        if (
+            prev_same is not None
+            and t0 - gap_start <= gap_s
+            and not other_took_the_pause
+        ):
             prev_same["text"] = collapse_stutter_text(f"{prev_same['text']} {text}")
             prev_same["t1"] = max(float(prev_same["t1"]), t1)
             continue

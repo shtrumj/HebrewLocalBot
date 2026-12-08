@@ -185,6 +185,7 @@ def transcribe_file(
     model: str | None = None,
     initial_prompt: str | None = None,
     lexicon: list[str] | None = None,
+    mark_context: bool = False,
 ) -> dict[str, Any]:
     """Run local mlx-whisper on a finished call recording."""
     import mlx_whisper
@@ -340,6 +341,15 @@ def transcribe_file(
         ).strip()
         if joined:
             text = joined
+    if mark_context and segments_out and lang == "he":
+        try:
+            from server.asr_enhance import mark_loose_context
+
+            segments_out = mark_loose_context(
+                segments_out, language=lang, lexicon=lexicon
+            )
+        except Exception:
+            logger.debug("loose context marks failed", exc_info=True)
     return {
         "text": text,
         "language": lang,
@@ -653,6 +663,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     from server.voice_catalog import (
         align_to_reference,
         assign_speakers_by_energy,
+        assign_speakers_by_signature,
         audio_path,
         drop_background_voices,
         prefer_clearer_overlap,
@@ -836,11 +847,19 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
 
     set_retranscribe_progress(call_id, percent=78, message="מפריד דוברים ומלטש תמליל…")
     leg_audio = {source["speaker"]: source["samples"] for source in sources}
-    words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
-    words = prefer_clearer_overlap(words)
-    words = drop_background_voices(words, leg_audio, sample_rate=sample_rate)
+    distinct_legs = {"caller", "agent"} <= set(leg_audio)
+    if not distinct_legs and len(leg_audio) == 1:
+        mixed_audio = next(iter(leg_audio.values()))
+        words = assign_speakers_by_signature(
+            words, mixed_audio, sample_rate=sample_rate
+        )
+    if distinct_legs:
+        words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
+        words = prefer_clearer_overlap(words)
+        words = drop_background_voices(words, leg_audio, sample_rate=sample_rate)
     turns = group_words_into_turns(words)
-    turns = share_voice_over_voice(turns, leg_audio, sample_rate=sample_rate)
+    if distinct_legs:
+        turns = share_voice_over_voice(turns, leg_audio, sample_rate=sample_rate)
     speaker_text = {
         speaker: text
         for speaker, text in timeline_text.items()
@@ -901,6 +920,13 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
                 }
             )
     segments.sort(key=lambda s: (float(s.get("t0") or 0.0), s.get("speaker") or ""))
+    try:
+        from server.asr_enhance import mark_loose_context
+
+        set_retranscribe_progress(call_id, percent=92, message="בודק קונטקסט…")
+        segments = mark_loose_context(segments, language=language, lexicon=lexicon)
+    except Exception:
+        logger.debug("loose context marks failed", exc_info=True)
     labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
     text = "\n".join(
         f"{labels.get(seg.get('speaker') or '', seg.get('speaker') or '')}: {seg.get('text') or ''}".strip()
@@ -972,6 +998,28 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         "model": model_id,
         "initial_prompt": prompt,
     }
+
+
+def mark_call_loose_context(
+    call_id: str, *, language: str = DEFAULT_LANGUAGE
+) -> dict[str, Any]:
+    """Mark loose words on a saved transcript. The heard text stays put."""
+    from server.asr_enhance import crm_lexicon, domain_lexicon, mark_loose_context
+    from server.voice_catalog import load_manifest, load_segments, save_segments
+
+    segments = load_segments(call_id)
+    if not segments:
+        raise FileNotFoundError(f"no transcript for call {call_id}")
+    man = load_manifest(call_id) or {}
+    phone = (man.get("caller") or man.get("source_phone") or "").strip()
+    lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+    originals = [(seg.get("text") or "") for seg in segments]
+    marked = mark_loose_context(segments, language=language, lexicon=lexicon)
+    for seg, text in zip(marked, originals):
+        seg["text"] = text
+    save_segments(call_id, marked)
+    loose_count = sum(len(seg.get("loose") or []) for seg in marked)
+    return {"call_id": call_id, "segments": marked, "loose_count": loose_count}
 
 
 def _fallback_summary(transcript: str, language: str) -> str:
@@ -1072,7 +1120,7 @@ def process_recording(
     metadata: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Transcribe + summarize one recording and persist the result."""
-    asr = transcribe_file(audio_path, language=language)
+    asr = transcribe_file(audio_path, language=language, mark_context=True)
     summary = summarize_transcript(asr["text"], language=language)
     row = save_summary(
         {

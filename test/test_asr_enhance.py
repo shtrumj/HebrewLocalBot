@@ -9,6 +9,7 @@ from server.asr_enhance import (
     confusable_substitution,
     filter_whisper_segments,
     lexicon_correct,
+    mark_loose_context,
     maybe_swap_leg_labels,
     strip_leading_background,
 )
@@ -226,3 +227,85 @@ def test_voice_catalog_roundtrip(tmp_path: Path, monkeypatch):
     assert (tmp_path / "catalog" / call_id / "mixed.wav").exists()
     save_segments(call_id, [{"speaker": "caller", "text": "שלום", "t0": 0, "t1": 1}])
     write_wav_pcm16(base / "agent.wav", pcm)
+
+
+def test_loose_marks_skip_lexicon_and_keep_text():
+    segments = [
+        {
+            "speaker": "agent",
+            "text": "יש בעיה בחשבונית של החודש.",
+            "t0": 0.0,
+            "t1": 2.0,
+        },
+        {
+            "speaker": "caller",
+            "text": "החור פתוח לגמרי. (צחוק) היי אופק. זה אצל סרגי. תגיד לסרגיי.",
+            "t0": 2.0,
+            "t1": 4.0,
+        },
+    ]
+
+    def quotes(_transcript: str):
+        return ["החור", "חשבונית", "(צחוק)", "202", "אופק", "של", "סרגי", "לסרגיי"]
+
+    marked = mark_loose_context(
+        segments, lexicon=["חשבונית"], quote_fn=quotes
+    )
+    assert marked[0]["text"] == segments[0]["text"]
+    assert marked[1]["text"] == segments[1]["text"]
+    assert "loose" not in marked[0]
+    assert marked[1]["loose"] == [{"text": "החור", "level": "call"}]
+
+
+def test_loose_bert_fallback_marks_weak_word_not_lexicon():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "החור בתמיכה היום",
+            "t0": 0.0,
+            "t1": 1.5,
+        }
+    ]
+
+    def score(word: str, _context: str) -> dict:
+        if word == "החור":
+            return {"heard": -2.0, "best_other": 6.0}
+        return {"heard": 5.0, "best_other": 5.2}
+
+    marked = mark_loose_context(
+        segments,
+        lexicon=["תמיכה"],
+        quote_fn=lambda _transcript: None,
+        score_fn=score,
+    )
+    assert marked[0]["text"] == "החור בתמיכה היום"
+    assert marked[0]["loose"] == [{"text": "החור", "level": "word"}]
+
+
+def test_context_marks_word_and_call_with_alternatives():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "החור פתוח לגמרי.",
+            "t0": 0.0,
+            "t1": 1.5,
+        }
+    ]
+
+    def score(word: str, _context: str) -> dict:
+        if word == "החור":
+            return {"heard": -2.0, "best_other": 6.0, "alt": "הכל"}
+        return {"heard": 6.0, "best_other": 6.0}
+
+    def quotes(_transcript: str):
+        return [{"text": "החור פתוח", "alt": "הכל פתוח"}]
+
+    marked = mark_loose_context(
+        segments, lexicon=["תמיכה"], quote_fn=quotes, score_fn=score
+    )
+    assert marked[0]["text"] == "החור פתוח לגמרי."
+    found = {item["text"]: item for item in marked[0]["loose"]}
+    assert found["החור"]["alt"] == "הכל"
+    assert found["החור"]["level"] == "word"
+    assert found["החור פתוח"]["alt"] == "הכל פתוח"
+    assert found["החור פתוח"]["level"] == "call"

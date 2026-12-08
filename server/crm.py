@@ -171,7 +171,12 @@ def analyze_vibe(transcript: str) -> dict[str, Any]:
 
 
 def extract_subject(transcript: str, language: str = "he") -> str:
-    text = re.sub(r"\s+", " ", (transcript or "").strip())
+    lines = []
+    for line in (transcript or "").splitlines() or [transcript or ""]:
+        line = re.sub(r"^(?:נציג|לקוח|משולב)\s*:\s*", "", line).strip()
+        if line:
+            lines.append(line)
+    text = re.sub(r"\s+", " ", " ".join(lines).strip())
     if not text:
         return "שיחה ללא תוכן" if language == "he" else "Empty call"
     parts = [part.strip(" -–—") for part in re.split(r"[.!?؟\n]+", text) if part.strip()]

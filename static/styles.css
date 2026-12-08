@@ -425,6 +425,22 @@ body {
   line-height: 1.55;
   white-space: pre-wrap;
 }
+mark.loose-word {
+  background: rgba(240, 196, 90, 0.28);
+  color: inherit;
+  border-radius: 0.25rem;
+  padding: 0 0.12rem;
+  text-decoration: underline dotted rgba(240, 196, 90, 0.95);
+  text-underline-offset: 0.18em;
+}
+.loose-alt {
+  color: #e7c56a;
+  font-size: 0.82em;
+  margin-inline-start: 0.28rem;
+}
+.loose-alt::before {
+  content: "← ";
+}
 .call-raw summary {
   cursor: pointer;
   color: var(--muted);

@@ -341,3 +341,104 @@ def test_live_hub_snapshot_and_transcript():
         assert ended.status == "ended"
 
     asyncio.run(_run())
+
+
+def test_mixed_recording_splits_two_voice_signatures():
+    from server.voice_catalog import assign_speakers_by_signature, group_words_into_turns
+
+    rate = 16_000
+
+    def tone(freq: float, seconds: float) -> np.ndarray:
+        step = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (7000 * np.sin(2 * np.pi * freq * step)).astype(np.float32)
+
+    gap = np.zeros(int(0.45 * rate), dtype=np.float32)
+    audio = np.concatenate([tone(210, 1.3), gap, tone(130, 2.2)])
+    words = assign_speakers_by_signature(
+        [
+            {"text": "היי", "t0": 0.1, "t1": 0.5, "speaker": "mixed"},
+            {"text": "אופק", "t0": 0.55, "t1": 1.1, "speaker": "mixed"},
+            {"text": "אני", "t0": 1.9, "t1": 2.4, "speaker": "mixed"},
+            {"text": "בסדר", "t0": 2.5, "t1": 3.4, "speaker": "mixed"},
+        ],
+        audio,
+        sample_rate=rate,
+    )
+    assert [word["speaker"] for word in words] == ["agent", "agent", "caller", "caller"]
+    turns = group_words_into_turns(words)
+    assert [turn["text"] for turn in turns] == ["היי אופק", "אני בסדר"]
+    assert [turn["speaker"] for turn in turns] == ["agent", "caller"]
+
+    same = assign_speakers_by_signature(
+        [
+            {"text": "היי", "t0": 0.2, "t1": 0.8, "speaker": "mixed"},
+            {"text": "שלום", "t0": 1.2, "t1": 2.0, "speaker": "mixed"},
+        ],
+        tone(200, 2.4),
+        sample_rate=rate,
+    )
+    assert {word["speaker"] for word in same} == {"mixed"}
+
+
+def test_short_reply_stays_its_own_turn_between_the_other_voice():
+    """A real pitch change in the middle of a sentence is its own bubble.
+
+    Close words must not be painted with the longer neighbor, and the first
+    speaker must not resume across the other person's reply.
+    """
+    from server.voice_catalog import assign_speakers_by_signature, group_words_into_turns
+
+    rate = 16_000
+
+    def tone(freq: float, seconds: float) -> np.ndarray:
+        step = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (7000 * np.sin(2 * np.pi * freq * step)).astype(np.float32)
+
+    audio = np.concatenate(
+        [
+            tone(140, 1.20),
+            np.zeros(int(0.06 * rate), dtype=np.float32),
+            tone(220, 0.75),
+            np.zeros(int(0.06 * rate), dtype=np.float32),
+            tone(140, 1.20),
+        ]
+    )
+    words = assign_speakers_by_signature(
+        [
+            {"text": "אני", "t0": 0.15, "t1": 0.50, "speaker": "mixed"},
+            {"text": "צריך", "t0": 0.60, "t1": 1.16, "speaker": "mixed"},
+            {"text": "של", "t0": 1.30, "t1": 1.52, "speaker": "mixed"},
+            {"text": "אספי", "t0": 1.56, "t1": 1.92, "speaker": "mixed"},
+            {"text": "אני", "t0": 2.08, "t1": 2.40, "speaker": "mixed"},
+            {"text": "אשלח", "t0": 2.48, "t1": 3.10, "speaker": "mixed"},
+        ],
+        audio,
+        sample_rate=rate,
+    )
+    assert [word["speaker"] for word in words] == [
+        "agent",
+        "agent",
+        "caller",
+        "caller",
+        "agent",
+        "agent",
+    ]
+    turns = group_words_into_turns(words)
+    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
+        ("agent", "אני צריך"),
+        ("caller", "של אספי"),
+        ("agent", "אני אשלח"),
+    ]
+
+    # Overlap stays on both sentences: the other voice does not sit in the pause.
+    overlap = group_words_into_turns(
+        [
+            {"text": "אז", "t0": 0.0, "t1": 0.40, "speaker": "caller"},
+            {"text": "בבקשה", "t0": 0.30, "t1": 0.80, "speaker": "agent"},
+            {"text": "תשלחי", "t0": 0.45, "t1": 1.00, "speaker": "caller"},
+        ]
+    )
+    assert [(turn["speaker"], turn["text"]) for turn in overlap] == [
+        ("caller", "אז תשלחי"),
+        ("agent", "בבקשה"),
+    ]

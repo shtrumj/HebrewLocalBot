@@ -1,3 +1,5 @@
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+
 const state = {
   settings: null,
   meta: null,
@@ -31,6 +33,7 @@ const callDetailRaw = document.getElementById("callDetailRaw");
 const callDetailRetranscribeStatus = document.getElementById("callDetailRetranscribeStatus");
 const callDetailDeltas = document.getElementById("callDetailDeltas");
 const retranscribeBtn = document.getElementById("retranscribeBtn");
+const contextMarksBtn = document.getElementById("contextMarksBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
 const shareCallBtn = document.getElementById("shareCallBtn");
@@ -364,11 +367,17 @@ function renderCallDetail(call, callId) {
       ? "תמלול מחדש לפי ערוץ לקוח/נציג"
       : "אין הקלטה מקומית לתמלול מחדש";
   }
+  const hasTranscript = Boolean(
+    (Array.isArray(call.segments) && call.segments.some((s) => (s.text || "").trim())) ||
+      (call.text || call.final_text || call.partial_text || call.transcript || "").trim()
+  );
+  if (contextMarksBtn) {
+    contextMarksBtn.disabled = !hasTranscript;
+    contextMarksBtn.title = hasTranscript
+      ? "סמן מילים עם קשר רופף לשאר השיחה"
+      : "אין תמליל לבדיקת קונטקסט";
+  }
   if (exportTranscriptBtn) {
-    const hasTranscript = Boolean(
-      (Array.isArray(call.segments) && call.segments.some((s) => (s.text || "").trim())) ||
-        (call.text || call.final_text || call.partial_text || call.transcript || "").trim()
-    );
     exportTranscriptBtn.disabled = !hasTranscript;
     exportTranscriptBtn.title = hasTranscript
       ? "ייצוא TXT / SRT / JSON עם הפרדת דוברים"
@@ -403,6 +412,7 @@ function renderCallDetail(call, callId) {
       if (!text) continue;
       const last = turns[turns.length - 1];
       const isFinal = !!seg.final;
+      const loose = Array.isArray(seg.loose) ? seg.loose : [];
       const gap =
         last && seg.t0 != null && last.t1 != null
           ? Number(seg.t0) - Number(last.t1)
@@ -411,18 +421,21 @@ function renderCallDetail(call, callId) {
         if (!isFinal && !last.final) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = loose;
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = mergeLoose(last.loose, loose);
         } else if (isFinal && !last.final) {
           last.text = text;
           last.final = true;
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = loose;
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
       }
     }
     activeCallDetail = { ...call, _turns: turns };
@@ -435,7 +448,7 @@ function renderCallDetail(call, callId) {
             <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
             <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
           </div>
-          <p dir="auto">${escapeHtml(t.text)}</p>
+          <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
         </article>`
       )
       .join("");
@@ -774,7 +787,76 @@ async function openCallDetail(callId) {
   }
 }
 
+function applyLooseText(text, from, to) {
+  const needle = String(from || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!needle) return text;
+  const re = new RegExp(`(?<![\\u0590-\\u05FF])${needle}(?![\\u0590-\\u05FF])`);
+  return String(text || "").replace(re, to);
+}
+
+async function approveLooseSuggestion(button) {
+  const article = button.closest("article.speaker-turn");
+  if (!article || !activeCallDetailId) return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  if (!turn) return;
+  const from = button.dataset.from || "";
+  const to = button.dataset.to || "";
+  const text = applyLooseText(turn.text, from, to);
+  if (!to || text === turn.text) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "ההצעה לא נמצאה בטקסט.";
+    }
+    return;
+  }
+  button.disabled = true;
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/corrections`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          speaker: turn.speaker,
+          t0: Number(turn.t0 || 0),
+          t1: Number(turn.t1 || turn.t0 || 0),
+        }),
+      }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const result = await res.json();
+    renderCallDetail(
+      {
+        ...activeCallDetail,
+        text: result.text,
+        final_text: result.text,
+        transcript: result.text,
+        segments: result.segments || [],
+        speakers: result.speakers || [],
+        audio: result.audio || activeCallDetail.audio || {},
+        status: "ended",
+      },
+      activeCallDetailId
+    );
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "ההצעה אושרה ונשמרה לתיקון.";
+    }
+  } catch (_) {
+    button.disabled = false;
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "אישור ההצעה נכשל.";
+    }
+  }
+}
+
 callDetailSpeakers?.addEventListener("click", (e) => {
+  const approveBtn = e.target.closest?.('[data-role="approve"]');
+  if (approveBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    approveLooseSuggestion(approveBtn);
+    return;
+  }
   const playBtn = e.target.closest?.('[data-role="play"]');
   if (playBtn) {
     e.preventDefault();
@@ -869,6 +951,45 @@ async function retranscribeActiveCall() {
     await poll;
     retranscribeBtn.disabled = false;
     if (compareElevenBtn) compareElevenBtn.disabled = false;
+  }
+}
+
+async function markActiveCallContext() {
+  if (!activeCallDetailId || !contextMarksBtn) return;
+  contextMarksBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "בודק קונטקסט של כל השיחה…";
+  }
+  try {
+    const res = await fetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/context-marks`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const result = await res.json();
+    const segments = result.segments || [];
+    renderCallDetail(
+      {
+        ...(activeCallDetail || {}),
+        call_id: result.call_id || activeCallDetailId,
+        segments,
+      },
+      activeCallDetailId
+    );
+    if (callDetailRetranscribeStatus) {
+      const count = Number(result.loose_count) || 0;
+      callDetailRetranscribeStatus.textContent = count
+        ? `סומנו ${count} מילים עם התאמה חלשה. ההצעה מופיעה ליד הסימון, והטקסט לא השתנה.`
+        : "אין מילים עם התאמה חלשה. הטקסט לא השתנה.";
+    }
+  } catch (_) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "בדיקת הקונטקסט נכשלה — נסה שוב.";
+    }
+    if (contextMarksBtn) contextMarksBtn.disabled = false;
   }
 }
 
@@ -1117,6 +1238,11 @@ retranscribeBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   retranscribeActiveCall();
+});
+contextMarksBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  markActiveCallContext();
 });
 compareElevenBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();

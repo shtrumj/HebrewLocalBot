@@ -201,6 +201,30 @@ def _promote_lexicon(after_text: str) -> None:
             logger.debug("lexicon promote failed for %s", token, exc_info=True)
 
 
+def _loose_still_in_text(segments: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    """Keep marks whose span is still in the corrected text."""
+    kept: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for seg in segments:
+        for mark in seg.get("loose") or []:
+            if isinstance(mark, str):
+                span = mark.strip()
+                stored: dict[str, Any] = {"text": span, "level": "call"}
+            elif isinstance(mark, dict):
+                span = str(mark.get("text") or "").strip()
+                stored = {key: value for key, value in mark.items() if key != "text"}
+                stored["text"] = span
+            else:
+                continue
+            if not span or span in seen:
+                continue
+            if not re.search(rf"(?<![א-ת]){re.escape(span)}(?![א-ת])", text or ""):
+                continue
+            seen.add(span)
+            kept.append(stored)
+    return kept
+
+
 def apply_correction(
     call_id: str,
     *,
@@ -227,7 +251,7 @@ def apply_correction(
         before = (target.get("text") or "").strip()
         t0 = float(target.get("t0") if t0 is None else t0)
         t1 = float(target.get("t1") if t1 is None else t1)
-        segments[segment_index] = {
+        updated = {
             **target,
             "text": after,
             "speaker": speaker,
@@ -236,33 +260,43 @@ def apply_correction(
             "final": True,
             "source": "correction",
         }
+        updated.pop("loose", None)
+        remaining = _loose_still_in_text([target], after)
+        if remaining:
+            updated["loose"] = remaining
+        segments[segment_index] = updated
     else:
         t0_f = float(t0)
         t1_f = float(t1) if float(t1) > float(t0) else float(t0) + 0.5
         kept: list[dict[str, Any]] = []
-        overlapped: list[dict[str, Any]] = []
+        same_speaker: list[dict[str, Any]] = []
         for seg in segments:
             s0 = float(seg.get("t0") or 0.0)
             s1 = float(seg.get("t1") or s0)
             overlap = min(s1, t1_f) - max(s0, t0_f)
-            if overlap <= 0.05:
-                kept.append(seg)
+            seg_speaker = str(seg.get("speaker") or "mixed")
+            # A correction rewrites this speaker only. The other person
+            # talking in the same window stays in the transcript.
+            if overlap > 0.05 and seg_speaker == speaker:
+                same_speaker.append(seg)
             else:
-                overlapped.append(seg)
-        if overlapped:
-            before = " ".join((s.get("text") or "").strip() for s in overlapped).strip()
-            t0_f = min(float(s.get("t0") or t0_f) for s in overlapped)
-            t1_f = max(float(s.get("t1") or t1_f) for s in overlapped)
-        kept.append(
-            {
-                "speaker": speaker,
-                "text": after,
-                "t0": t0_f,
-                "t1": t1_f,
-                "final": True,
-                "source": "correction",
-            }
-        )
+                kept.append(seg)
+        if same_speaker:
+            before = " ".join((s.get("text") or "").strip() for s in same_speaker).strip()
+            t0_f = min(float(s.get("t0") or t0_f) for s in same_speaker)
+            t1_f = max(float(s.get("t1") or t1_f) for s in same_speaker)
+        replacement = {
+            "speaker": speaker,
+            "text": after,
+            "t0": t0_f,
+            "t1": t1_f,
+            "final": True,
+            "source": "correction",
+        }
+        remaining = _loose_still_in_text(same_speaker, after)
+        if remaining:
+            replacement["loose"] = remaining
+        kept.append(replacement)
         kept.sort(key=lambda s: (float(s.get("t0") or 0.0), str(s.get("speaker") or "")))
         segments = kept
         t0, t1 = t0_f, t1_f

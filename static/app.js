@@ -1,3 +1,5 @@
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+
 const SAMPLE_RATE = 16000;
 const MIC_STORAGE_KEY = "whisperasr.microphoneId";
 const MIC_LABEL_KEY = "whisperasr.microphoneLabel";
@@ -1171,22 +1173,26 @@ function renderCallDetail(call, callId) {
       if (!text) continue;
       const last = turns[turns.length - 1];
       const isFinal = !!seg.final;
+      const loose = Array.isArray(seg.loose) ? seg.loose : [];
       if (last && last.speaker === speaker) {
         if (!isFinal && !last.final) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = loose;
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = mergeLoose(last.loose, loose);
         } else if (isFinal && !last.final) {
           last.text = text;
           last.final = true;
           last.t1 = seg.t1 ?? last.t1;
+          last.loose = loose;
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
       }
     }
     callDetailSpeakers.innerHTML = turns
@@ -1194,7 +1200,9 @@ function renderCallDetail(call, callId) {
         (t) => `
         <article class="speaker-turn ${t.speaker}">
           <div class="who">${speakerLabel(t.speaker)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
-          <p dir="auto">${t.text.replace(/</g, "&lt;")}</p>
+          <p dir="auto">${highlightLoose(t.text, t.loose, (value) =>
+            String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")
+          )}</p>
         </article>`
       )
       .join("");

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 from functools import lru_cache
-from typing import Iterable
+from typing import Callable, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -987,6 +989,628 @@ def polish_segments_with_context(
             seg = {**seg, "text": new}
         out.append(seg)
     return out
+
+
+# Glue and greetings. A loose mark is for a word that does not belong,
+# so these stay unmarked even when a model scores them poorly.
+_FUNCTION_WORDS = frozenset(
+    {
+        "של",
+        "את",
+        "על",
+        "עם",
+        "מה",
+        "זה",
+        "זו",
+        "לא",
+        "כן",
+        "אני",
+        "אתה",
+        "את",
+        "היא",
+        "הוא",
+        "יש",
+        "אין",
+        "כל",
+        "גם",
+        "רק",
+        "עוד",
+        "כבר",
+        "טוב",
+        "שלום",
+        "היי",
+        "הי",
+        "אה",
+        "או",
+        "אם",
+        "כי",
+        "אז",
+        "פה",
+        "שם",
+        "לי",
+        "לך",
+        "לו",
+        "לה",
+        "הם",
+        "הן",
+        "אנחנו",
+        "אותו",
+        "אותה",
+        "אותי",
+        "מאוד",
+        "קצת",
+        "עכשיו",
+        "היום",
+        "מחר",
+        "אתמול",
+        "בסדר",
+        "תודה",
+        "בבקשה",
+        "נו",
+    }
+)
+_NAME_CUES = frozenset({"היי", "הי", "שלום"})
+_LOOSE_HEARD_MAX = 1.0
+_LOOSE_MARGIN = 3.5
+_LOOSE_MLM_LIMIT = 30
+_LOOSE_PROMPT = (
+    "אתה בודק תמליל של שיחת טלפון שלמה בעברית, בכל אורך ובכל נושא. "
+    "החזר מערך JSON בלבד. כל פריט הוא אובייקט עם text ו-alt. "
+    "text הוא ציטוט קצר, מילה אחת עד ארבע, שמופיע כלשונו בתמליל "
+    "ויש לו התאמה חלשה לשאר השיחה: לא ממשיך את הנושא, או נשמע כטעות זיהוי. "
+    "alt הוא ניסוח קצר שמתאים יותר להקשר, או מחרוזת ריקה אם אין הצעה בטוחה. "
+    "אל תכלול שמות, מספרים, מונחי דומיין, או (צחוק). "
+    "אם הכל מתחבר, החזר []. בלי הסבר ובלי לשנות את שאר התמליל."
+)
+_LOOSE_LEVELS = ("word", "turn", "call")
+
+
+def _call_transcript(segments: list[dict]) -> str:
+    labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
+    lines: list[str] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        who = labels.get(str(seg.get("speaker") or ""), str(seg.get("speaker") or ""))
+        lines.append(f"{who}: {text}")
+    return "\n".join(lines)
+
+
+def _protected_core(core: str) -> bool:
+    if not core or core in _FUNCTION_WORDS or core == "צחוק":
+        return True
+    return bool(re.fullmatch(r"\d+", core))
+
+
+def _is_lexicon_core(core: str, norms: set[str]) -> bool:
+    if not core:
+        return False
+    if core in norms:
+        return True
+    if len(core) >= 4 and core[0] in "בהולמשכ" and core[1:] in norms:
+        return True
+    return False
+
+
+def _quote_cores(quote: str) -> list[str]:
+    cores: list[str] = []
+    for token in quote.split():
+        _lead, core, _trail = _core_hebrew(token)
+        if core:
+            cores.append(core)
+    return cores
+
+
+def _quote_is_loose_candidate(quote: str, norms: set[str]) -> bool:
+    quote = " ".join((quote or "").split())
+    if not quote or not re.search(r"[א-ת]", quote):
+        return False
+    if re.fullmatch(r"[()\s]*צחוק[()\s]*", quote):
+        return False
+    words = quote.split()
+    if not 1 <= len(words) <= 4:
+        return False
+    if all(re.fullmatch(r"[\d+\-().]+", word) for word in words):
+        return False
+    cores = _quote_cores(quote)
+    if not cores:
+        return False
+    return any(
+        not _protected_core(core) and not _is_lexicon_core(core, norms) for core in cores
+    )
+
+
+def _is_person_reference(quote: str, segments: list[dict]) -> bool:
+    """A name after a greeting or אצל, including לסרגיי when סרגי is said too."""
+    if _is_greeting_name(quote, segments):
+        return True
+    cores = _quote_cores(quote)
+    if len(cores) != 1:
+        return False
+    core = cores[0]
+    bare = core[1:] if len(core) >= 4 and core[0] in "בהולמשכ" else core
+    cues = {"אצל", "עם", "אל"}
+    others: set[str] = set()
+    for seg in segments:
+        prev = ""
+        for token in (seg.get("text") or "").split():
+            other = _core_hebrew(token)[1]
+            if other in {core, bare} and prev in cues:
+                return True
+            if other:
+                others.add(other)
+                prev = other
+    if bare != core:
+        for other in others:
+            if other == core or len(other) < 3:
+                continue
+            if other.startswith(bare) or bare.startswith(other):
+                return True
+    return False
+
+
+def _is_greeting_name(quote: str, segments: list[dict]) -> bool:
+    """A single word that only follows היי / שלום is a name, not a loose fit."""
+    cores = _quote_cores(quote)
+    if len(cores) != 1:
+        return False
+    target = cores[0]
+    found = False
+    for seg in segments:
+        prev = ""
+        for token in (seg.get("text") or "").split():
+            core = _core_hebrew(token)[1]
+            if core == target:
+                found = True
+                if prev not in _NAME_CUES:
+                    return False
+            if core:
+                prev = core
+    return found
+
+
+def _quote_in_text(quote: str, text: str) -> re.Match[str] | None:
+    if not quote or quote not in text:
+        return None
+    return re.search(rf"(?<![א-ת]){re.escape(quote)}(?![א-ת])", text)
+
+
+def _as_loose_mark(raw, *, level: str = "call") -> dict | None:
+    if isinstance(raw, str):
+        text = " ".join(raw.split())
+        alt = ""
+        mark_level = level
+    elif isinstance(raw, dict):
+        text = " ".join(str(raw.get("text") or raw.get("quote") or "").split())
+        alt = " ".join(str(raw.get("alt") or raw.get("suggestion") or "").split())
+        mark_level = str(raw.get("level") or level)
+    else:
+        return None
+    if mark_level not in _LOOSE_LEVELS:
+        mark_level = "call"
+    if not text:
+        return None
+    return {"text": text, "alt": _clean_alt(text, alt), "level": mark_level}
+
+
+def _clean_alt(text: str, alt: str) -> str:
+    alt = " ".join((alt or "").split())
+    if not alt or alt == text:
+        return ""
+    cores = _quote_cores(alt)
+    if len(cores) == 1 and _protected_core(cores[0]):
+        return ""
+    return alt
+
+
+def _merge_loose_marks(marks: Iterable[dict]) -> list[dict]:
+    """Same span keeps the finer resolution and any suggestion."""
+    order = {"word": 0, "turn": 1, "call": 2}
+    merged: dict[str, dict] = {}
+    for raw in marks:
+        mark = raw if raw.get("text") else None
+        if mark is None:
+            continue
+        prev = merged.get(mark["text"])
+        if prev is None:
+            merged[mark["text"]] = dict(mark)
+            continue
+        if not prev.get("alt") and mark.get("alt"):
+            prev["alt"] = mark["alt"]
+        if order.get(mark["level"], 9) < order.get(prev["level"], 9):
+            prev["level"] = mark["level"]
+    return list(merged.values())
+
+
+def apply_loose_quotes(
+    segments: list[dict],
+    quotes: Iterable,
+    *,
+    lexicon: Iterable[str] | None = None,
+) -> list[dict]:
+    """Attach poor-fit spans and suggestions. Segment text is copied as-is."""
+    norms = _lexicon_norms(lexicon or ())
+    kept = _merge_loose_marks(
+        mark
+        for raw in quotes or []
+        if (mark := _as_loose_mark(raw)) is not None
+        and _quote_is_loose_candidate(mark["text"], norms)
+        and not _is_person_reference(mark["text"], segments)
+    )
+    out: list[dict] = []
+    for seg in segments:
+        text = seg.get("text") or ""
+        hits: list[tuple[int, dict]] = []
+        for mark in kept:
+            match = _quote_in_text(mark["text"], text)
+            if match is not None:
+                hits.append((match.start(), mark))
+        hits.sort(key=lambda item: item[0])
+        loose: list[dict] = []
+        seen: set[str] = set()
+        for _pos, mark in hits:
+            if mark["text"] in seen:
+                continue
+            seen.add(mark["text"])
+            stored = {"text": mark["text"], "level": mark["level"]}
+            if mark.get("alt"):
+                stored["alt"] = mark["alt"]
+            loose.append(stored)
+        copied = {key: value for key, value in seg.items() if key != "loose"}
+        copied["text"] = text
+        if loose:
+            copied["loose"] = loose
+        out.append(copied)
+    return out
+
+
+def _parse_quote_list(raw: str) -> list[dict] | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    start = text.find("[")
+    end = text.rfind("]")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
+        return None
+    quotes: list[dict] = []
+    for item in data:
+        mark = _as_loose_mark(item, level="call")
+        if mark is not None:
+            quotes.append(mark)
+    return quotes
+
+
+def _llm_loose_quotes(transcript: str) -> list[str] | None:
+    """One whole-call pass. None means the model was unavailable."""
+    if not (transcript or "").strip():
+        return []
+    try:
+        import httpx
+
+        from server.assistant import resolve_llm_config
+
+        cfg = resolve_llm_config()
+    except Exception:
+        logger.debug("loose-context llm config unavailable", exc_info=True)
+        return None
+    provider = cfg.get("provider") or "auto"
+    anthropic_key = cfg.get("anthropic_api_key") or ""
+    gemini_key = cfg.get("gemini_api_key") or ""
+    raw = ""
+    try:
+        if provider in {"auto", "anthropic"} and anthropic_key:
+            headers = {
+                "x-api-key": anthropic_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            payload = {
+                "model": os.getenv("WHISPER_LLM_MODEL", "claude-haiku-4-5"),
+                "max_tokens": 800,
+                "temperature": 0,
+                "system": _LOOSE_PROMPT,
+                "messages": [{"role": "user", "content": transcript}],
+            }
+            with httpx.Client(timeout=60.0) as client:
+                response = client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers=headers,
+                    json=payload,
+                )
+                response.raise_for_status()
+                data = response.json()
+            parts = [
+                block.get("text", "")
+                for block in data.get("content", [])
+                if block.get("type") == "text"
+            ]
+            raw = " ".join(parts).strip()
+        elif provider in {"auto", "gemini"} and gemini_key:
+            model = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent"
+            )
+            payload = {
+                "system_instruction": {"parts": [{"text": _LOOSE_PROMPT}]},
+                "contents": [{"role": "user", "parts": [{"text": transcript}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 800,
+                    "temperature": 0,
+                    "responseMimeType": "application/json",
+                    "thinkingConfig": {"thinkingBudget": 0},
+                    "responseSchema": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "text": {"type": "STRING"},
+                                "alt": {"type": "STRING"},
+                            },
+                            "required": ["text", "alt"],
+                        },
+                    },
+                },
+            }
+            with httpx.Client(timeout=60.0) as client:
+                response = client.post(
+                    url,
+                    headers={"x-goog-api-key": gemini_key},
+                    json=payload,
+                )
+                response.raise_for_status()
+                data = response.json()
+            candidates = data.get("candidates") or []
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts") or []
+                visible = [
+                    part.get("text") or ""
+                    for part in parts
+                    if not part.get("thought") and (part.get("text") or "").strip()
+                ]
+                if not visible:
+                    visible = [
+                        part.get("text") or ""
+                        for part in parts
+                        if (part.get("text") or "").strip()
+                    ]
+                raw = "\n".join(visible).strip()
+        else:
+            return None
+    except Exception:
+        logger.info("loose-context llm failed; falling back to local scores")
+        return None
+    parsed = _parse_quote_list(raw)
+    if parsed is None:
+        logger.info("loose-context llm returned an unreadable list")
+        return None
+    return parsed
+
+
+def _score_is_loose(core: str, scored: dict, norms: set[str]) -> bool:
+    if _protected_core(core) or _is_lexicon_core(core, norms):
+        return False
+    if scored.get("unknown"):
+        return True
+    heard = scored.get("heard")
+    other = scored.get("best_other")
+    if heard is None or other is None:
+        return False
+    return float(heard) < _LOOSE_HEARD_MAX and float(other) - float(heard) >= _LOOSE_MARGIN
+
+
+def _bert_loose_score(
+    word: str,
+    left: list[str],
+    right: list[str],
+    head: list[str],
+) -> dict:
+    if not _bert_available():
+        return {}
+    if _bert_single_id(word) < 0:
+        return {"unknown": True}
+    try:
+        import torch
+
+        tokenizer, model = _load_alephbert()
+    except Exception:
+        logger.info("Hebrew BERT model not cached/available; skipping loose marks")
+        return {}
+    mask = tokenizer.mask_token or "[MASK]"
+    window = [part for part in [*head, *left, mask, *right] if part]
+    if len(window) > 180:
+        window = [*window[:12], *window[-148:]]
+        if mask not in window:
+            window = [*window[:70], mask, *window[-70:]]
+    encoded = tokenizer(
+        " ".join(window), return_tensors="pt", truncation=True, max_length=256
+    )
+    with torch.no_grad():
+        logits = model(**encoded).logits
+    mask_index = (encoded.input_ids == tokenizer.mask_token_id)[0].nonzero(
+        as_tuple=True
+    )[0]
+    if len(mask_index) == 0:
+        return {}
+    row = logits[0, int(mask_index[0])]
+    origin = _bert_single_id(word)
+    if origin < 0:
+        return {"unknown": True}
+    heard = float(row[origin])
+    top = torch.topk(row, k=12)
+    best_other = None
+    alt = ""
+    alt_score = None
+    for score, index in zip(top.values.tolist(), top.indices.tolist()):
+        decoded = tokenizer.decode([int(index)]).strip()
+        if decoded == word or not re.fullmatch(r"[א-ת]{2,8}", decoded):
+            continue
+        if _protected_core(decoded):
+            continue
+        score = float(score)
+        if best_other is None or score > best_other:
+            best_other = score
+        if confusable_substitution(word, decoded) and (
+            alt_score is None or score > alt_score
+        ):
+            alt = decoded
+            alt_score = score
+    if best_other is None:
+        return {"heard": heard}
+    if alt_score is None or alt_score - heard < _LOOSE_MARGIN:
+        alt = ""
+    return {"heard": heard, "best_other": best_other, "alt": alt}
+
+
+def _nearest_lexicon_term(core: str, lexicon: Iterable[str] | None) -> str:
+    best = ""
+    best_score = 0.0
+    for term in lexicon or []:
+        for part in str(term).split():
+            norm = _normalize_token(part)
+            if len(norm) < 2 or norm == core or abs(len(norm) - len(core)) > 2:
+                continue
+            score = _token_similarity(core, norm)
+            if score > best_score:
+                best_score = score
+                best = part
+    if best_score >= 0.62:
+        return best
+    return ""
+
+
+def _context_window(cores: list[str], index: int, level: str) -> tuple[list[str], list[str], list[str]]:
+    """word is the token's sentence, turn is the neighboring speech, call is the whole transcript."""
+    if level == "word":
+        left = [item for item in cores[max(0, index - 6) : index] if item]
+        right = [item for item in cores[index + 1 : index + 4] if item]
+        return left, right, []
+    if level == "turn":
+        left = [item for item in cores[max(0, index - 18) : index] if item]
+        right = [item for item in cores[index + 1 : index + 12] if item]
+        return left, right, []
+    left = [item for item in cores[max(0, index - 40) : index] if item]
+    right = [item for item in cores[index + 1 : index + 25] if item]
+    head = [item for item in cores[:16] if item] if index > 56 else []
+    return left, right, head
+
+
+def _local_loose_marks(
+    segments: list[dict],
+    *,
+    lexicon: Iterable[str] | None = None,
+    score_fn: Callable[[str, str], dict] | None = None,
+    levels: tuple[str, ...] = ("word", "turn"),
+    use_model: bool = True,
+) -> list[dict]:
+    """Score each content word at the requested resolutions. Never edits text."""
+    norms = _lexicon_norms(lexicon or ())
+    cores: list[str] = []
+    for seg in segments:
+        for token in (seg.get("text") or "").split():
+            cores.append(_core_hebrew(token)[1])
+    counts: dict[str, int] = {}
+    for core in cores:
+        if core:
+            counts[core] = counts.get(core, 0) + 1
+    candidates: list[tuple[int, int, str]] = []
+    for index, core in enumerate(cores):
+        if not re.fullmatch(r"[א-ת]{2,6}", core or ""):
+            continue
+        if _protected_core(core) or _is_lexicon_core(core, norms):
+            continue
+        prev = next((cores[j] for j in range(index - 1, -1, -1) if cores[j]), "")
+        if prev in _NAME_CUES:
+            continue
+        candidates.append((counts.get(core, 1), index, core))
+    candidates.sort()
+    marks: list[dict] = []
+    marked: set[str] = set()
+    mlm = 0
+    for level in levels:
+        for _count, index, core in candidates:
+            if core in marked or len(marks) >= 24:
+                continue
+            left, right, head = _context_window(cores, index, level)
+            context = " ".join([*head, *left, *right])
+            if score_fn is not None:
+                scored = score_fn(core, context) or {}
+            elif not use_model:
+                continue
+            else:
+                if not _bert_available():
+                    return marks
+                if _bert_single_id(core) < 0:
+                    scored = {"unknown": True}
+                elif mlm >= _LOOSE_MLM_LIMIT:
+                    continue
+                else:
+                    mlm += 1
+                    scored = _bert_loose_score(core, left, right, head)
+            if not _score_is_loose(core, scored, norms):
+                continue
+            alt = _clean_alt(core, str(scored.get("alt") or ""))
+            if scored.get("unknown") and not alt:
+                alt = _clean_alt(core, _nearest_lexicon_term(core, lexicon))
+            marks.append({"text": core, "alt": alt, "level": level})
+            marked.add(core)
+    return marks
+
+
+def mark_loose_context(
+    segments: list[dict],
+    *,
+    language: str = "he",
+    lexicon: Iterable[str] | None = None,
+    quote_fn: Callable[[str], list | None] | None = None,
+    score_fn: Callable[[str, str], dict] | None = None,
+) -> list[dict]:
+    """Mark a poor fit at word, turn, and whole-call resolution.
+
+    The heard text is never replaced. Each mark can carry a suggested alt.
+    Word and turn always run. The call pass asks the configured model for a
+    short alternative; without a model, the same words are scored against
+    the whole transcript.
+    """
+    if not segments or language != "he":
+        return segments
+    if lexicon is None:
+        lexicon = domain_lexicon()
+    originals = [seg.get("text") for seg in segments]
+    transcript = _call_transcript(segments)
+    if not transcript:
+        return apply_loose_quotes(segments, [], lexicon=lexicon)
+    marks = _local_loose_marks(
+        segments,
+        lexicon=lexicon,
+        score_fn=score_fn,
+        levels=("word", "turn"),
+        use_model=score_fn is not None or quote_fn is None,
+    )
+    if quote_fn is not None:
+        call_marks = quote_fn(transcript)
+    else:
+        call_marks = _llm_loose_quotes(transcript)
+    if call_marks is None:
+        call_marks = _local_loose_marks(
+            segments,
+            lexicon=lexicon,
+            score_fn=score_fn,
+            levels=("call",),
+            use_model=score_fn is not None or quote_fn is None,
+        )
+    marked = apply_loose_quotes(segments, [*marks, *(call_marks or [])], lexicon=lexicon)
+    for seg, text in zip(marked, originals):
+        seg["text"] = text
+    return marked
 
 
 def bert_contextual_polish(

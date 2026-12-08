@@ -450,6 +450,16 @@ class LiveCallStreamer:
         )
 
         self.call.audio = finalize_call_audio(self.call.call_id)
+        try:
+            from server.asr_enhance import crm_lexicon, domain_lexicon, mark_loose_context
+
+            phone = (self.call.caller or "").strip()
+            lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+            self.call.segments = mark_loose_context(
+                self.call.segments, lexicon=lexicon
+            )
+        except Exception:
+            logger.debug("loose context on live call failed", exc_info=True)
         save_segments(self.call.call_id, self.call.segments)
         save_manifest(
             self.call.call_id,
