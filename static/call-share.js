@@ -16,6 +16,27 @@ function speakerLabel(speaker, names) {
   return "משולב";
 }
 
+function formatDateTime(value, timeZone = "Asia/Jerusalem") {
+  if (value == null || value === "") return "";
+  const raw = String(value).trim();
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return raw;
+  try {
+    return new Intl.DateTimeFormat("he-IL", {
+      timeZone: timeZone || "Asia/Jerusalem",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(dt);
+  } catch (_) {
+    return dt.toLocaleString("he-IL", { hour12: false });
+  }
+}
+
 function formatClock(seconds) {
   const total = Math.max(0, Number(seconds) || 0);
   const whole = Math.floor(total);
@@ -95,7 +116,7 @@ async function loadShare() {
     activeTurns = buildTurns(call.segments);
     shareTitle.textContent = call.subject || call.channel || "תמליל שיחה";
     shareMeta.textContent = [
-      call.started_at || "",
+      formatDateTime(call.started_at, call.display_timezone),
       call.extension ? `שלוחה ${call.extension}` : "",
       call.vibe_label || "",
       (call.speakers || []).map((speaker) => speakerLabel(speaker, call.speaker_names)).join(" · "),
@@ -156,7 +177,9 @@ exportBtn?.addEventListener("click", () => {
   const id = activePayload.share_uuid || "call";
   const lines = [
     `שיחה משותפת: ${id}`,
-    activePayload.started_at ? `זמן: ${activePayload.started_at}` : "",
+    activePayload.started_at
+      ? `זמן: ${formatDateTime(activePayload.started_at, activePayload.display_timezone)}`
+      : "",
     "תמליל עם הפרדת דוברים",
     "",
   ].filter(Boolean);

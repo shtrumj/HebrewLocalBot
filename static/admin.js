@@ -5,7 +5,38 @@ const state = {
   settings: null,
   meta: null,
   user: null,
+  displayTimezone: "Asia/Jerusalem",
 };
+
+function currentTimezone() {
+  return (
+    state.settings?.flat?.display_timezone ||
+    state.settings?.groups?.models?.display_timezone ||
+    state.displayTimezone ||
+    "Asia/Jerusalem"
+  );
+}
+
+function formatDateTime(value) {
+  if (value == null || value === "") return "";
+  const raw = String(value).trim();
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return raw;
+  try {
+    return new Intl.DateTimeFormat("he-IL", {
+      timeZone: currentTimezone(),
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(dt);
+  } catch (_) {
+    return dt.toLocaleString("he-IL", { hour12: false });
+  }
+}
 
 function isAdmin() {
   return (state.user?.role || "") === "admin";
@@ -67,6 +98,42 @@ const usersMsg = document.getElementById("usersMsg");
 const userCreateForm = document.getElementById("userCreateForm");
 const PUBLIC_SHARE_ORIGIN = "http://15.19.16.101:8000";
 
+function tabFromLocation() {
+  const hash = (location.hash || "").replace(/^#/, "").trim();
+  if (hash) return hash;
+  const params = new URLSearchParams(location.search);
+  return (params.get("tab") || "calls").trim() || "calls";
+}
+
+function activateTab(tabName, { updateHash = true } = {}) {
+  let tab = tabName || "calls";
+  let btn = document.querySelector(`.tab[data-tab="${tab}"]`);
+  if (!btn || (!isAdmin() && btn.hasAttribute("data-admin-only"))) {
+    tab = "calls";
+    btn = document.querySelector('.tab[data-tab="calls"]');
+  }
+  if (!btn) return;
+  document.querySelectorAll(".tab").forEach((b) => {
+    const on = b === btn;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll(".panel").forEach((panel) => {
+    const active = panel.id === `panel-${tab}`;
+    panel.classList.toggle("active", active);
+    if (!isAdmin() && panel.hasAttribute("data-admin-only")) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = !active;
+  });
+  if (updateHash && location.hash.replace(/^#/, "") !== tab) {
+    history.replaceState(null, "", `#${tab}`);
+  }
+  if (tab === "corrections") loadCorrections();
+  if (tab === "users" && isAdmin()) loadUsers();
+}
+
 function applyRoleUi() {
   const role = state.user?.role || "read";
   document.body.classList.toggle("role-admin", role === "admin");
@@ -77,22 +144,16 @@ function applyRoleUi() {
     authUserLabel.textContent = `${state.user.username} · ${roleHe}`;
   }
   if (role !== "admin") {
-    document.querySelectorAll("[data-admin-only]").forEach((el) => {
+    document.querySelectorAll(".tab[data-admin-only], .panel[data-admin-only]").forEach((el) => {
       el.hidden = true;
     });
-    const active = document.querySelector(".tab.active");
-    if (active?.hasAttribute("data-admin-only")) {
-      const callsTab = document.querySelector('.tab[data-tab="calls"]');
-      callsTab?.click();
-    }
+    activateTab("calls");
     return;
   }
   document.querySelectorAll(".tab[data-admin-only]").forEach((el) => {
     el.hidden = false;
   });
-  document.querySelectorAll(".panel[data-admin-only]").forEach((panel) => {
-    panel.hidden = !panel.classList.contains("active");
-  });
+  activateTab(tabFromLocation());
 }
 let activeCallDetailId = "";
 let activeCallDetail = null;
@@ -117,7 +178,11 @@ function fieldInput(key, value, meta) {
   let input;
   if (conf.type === "select") {
     input = document.createElement("select");
-    for (const opt of conf.options || []) {
+    const options = [...(conf.options || [])];
+    if (value != null && value !== "" && !options.map(String).includes(String(value))) {
+      options.unshift(String(value));
+    }
+    for (const opt of options) {
       const option = document.createElement("option");
       option.value = opt;
       option.textContent = opt;
@@ -168,12 +233,22 @@ function collectForm(form) {
   return data;
 }
 
+function syncDisplayTimezone(from) {
+  const tz =
+    from?.flat?.display_timezone ||
+    from?.groups?.models?.display_timezone ||
+    from?.display_timezone ||
+    "";
+  if (tz) state.displayTimezone = tz;
+}
+
 async function loadSettings() {
   if (!isAdmin()) return;
   const res = await apiFetch("/api/admin/settings");
   const data = await res.json();
   state.settings = data;
   state.meta = data.meta;
+  syncDisplayTimezone(data);
   renderSettingsForms();
 }
 
@@ -196,13 +271,18 @@ async function saveGroup(group, form, msgEl) {
   const data = await res.json();
   state.settings = data;
   state.meta = data.meta;
+  syncDisplayTimezone(data);
   renderSettingsForms();
   msgEl.textContent = "נשמר בהצלחה";
+  const callsForm = document.getElementById("callsSearch");
+  if (callsForm) searchCalls(callsForm);
+  if (activeCallDetail) renderCallDetail(activeCallDetail, activeCallDetailId);
 }
 
 async function loadDashboard() {
   const res = await apiFetch("/api/admin/dashboard");
   const data = await res.json();
+  syncDisplayTimezone(data);
   const s = data.stats || {};
   statsRow.innerHTML = `
     <div class="stat"><strong>${s.calls ?? 0}</strong><span>שיחות</span></div>
@@ -354,7 +434,7 @@ function buildTranscriptExport(format = "txt") {
 
   const header = [
     `שיחה: ${id}`,
-    call.started_at ? `זמן: ${call.started_at}` : "",
+    call.started_at ? `זמן: ${formatDateTime(call.started_at)}` : "",
     call.channel ? `ערוץ: ${call.channel}` : "",
     "תמליל עם הפרדת דוברים",
     "",
@@ -407,7 +487,7 @@ function renderCallDetail(call, callId) {
     call.caller || call.source_phone || call.customer_name || call.channel || id;
   callDetailTitle.textContent = who;
   callDetailMeta.textContent = [
-    call.started_at || "",
+    formatDateTime(call.started_at),
     call.extension || call.connected_line
       ? `שלוחה ${call.extension || call.connected_line}`
       : "",
@@ -1068,7 +1148,7 @@ function renderCalls(items) {
         return `
     <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
       <div class="card-meta">
-        <span>${escapeHtml(c.started_at || "")}</span>
+        <span>${escapeHtml(formatDateTime(c.started_at))}</span>
         <span>שלוחה ${escapeHtml(c.extension || "-")}</span>
         <span>מ-${escapeHtml(c.source_phone || "-")}</span>
         <span>${escapeHtml(customerLabel(c) || "לקוח לא מזוהה")}</span>
@@ -1223,23 +1303,11 @@ async function loadCorrections() {
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (!isAdmin() && btn.hasAttribute("data-admin-only")) return;
-    const tab = btn.dataset.tab;
-    document.querySelectorAll(".tab").forEach((b) => {
-      b.classList.toggle("active", b === btn);
-      b.setAttribute("aria-selected", b === btn ? "true" : "false");
-    });
-    document.querySelectorAll(".panel").forEach((panel) => {
-      const active = panel.id === `panel-${tab}`;
-      panel.classList.toggle("active", active);
-      if (!isAdmin() && panel.hasAttribute("data-admin-only")) {
-        panel.hidden = true;
-        return;
-      }
-      panel.hidden = !active;
-    });
-    if (tab === "corrections") loadCorrections();
-    if (tab === "users" && isAdmin()) loadUsers();
+    activateTab(btn.dataset.tab || "calls");
   });
+});
+window.addEventListener("hashchange", () => {
+  activateTab(tabFromLocation(), { updateHash: false });
 });
 
 asrTrainBtn?.addEventListener("click", async () => {

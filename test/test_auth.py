@@ -91,6 +91,11 @@ def test_login_cookie_and_rbac(authed_client):
 
     denied = client.get("/api/admin/dashboard")
     assert denied.status_code == 401
+    home = client.get("/", follow_redirects=False)
+    assert home.status_code in {302, 307}
+    assert "/login" in (home.headers.get("location") or "")
+    assert client.get("/api/health").status_code == 401
+    assert client.get("/api/metrics").status_code == 401
 
     bad = client.post("/api/auth/login", json={"username": "boss", "password": "nope"})
     assert bad.status_code == 401
@@ -107,6 +112,8 @@ def test_login_cookie_and_rbac(authed_client):
     assert me.json()["authenticated"] is True
     assert client.get("/api/admin/dashboard").status_code == 200
     assert client.get("/api/admin/settings").status_code == 200
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/").status_code == 200
 
     auth.create_user("viewer", "secret1", "read", path=db)
     client.post("/api/auth/logout")
@@ -120,3 +127,17 @@ def test_login_cookie_and_rbac(authed_client):
     assert client.get("/api/admin/settings").status_code == 403
     assert client.get("/api/admin/calls").status_code == 200
     assert client.get("/api/admin/users").status_code == 403
+
+
+def test_share_links_stay_anonymous(authed_client):
+    client, _db = authed_client
+    # Unknown uuid → 404 from the share handler, never a login challenge.
+    page = client.get(
+        "/calls/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        follow_redirects=False,
+    )
+    assert page.status_code == 404
+    api = client.get("/api/calls/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert api.status_code == 404
+    assert client.get("/login").status_code == 200
+    assert client.get("/static/login.js?v=1").status_code == 200

@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from server.config import public_base_url
 from server.db import connect, row_to_dict
+from server.settings_store import get_setting
 
 logger = logging.getLogger(__name__)
 
@@ -253,4 +254,5 @@ def public_call_payload(call_id: str, path: Path | None = None) -> Optional[dict
         "audio": audio,
         "share_path": f"/calls/{share_uuid}",
         "share_url": f"{public_base_url()}/calls/{share_uuid}",
+        "display_timezone": get_setting("display_timezone", "Asia/Jerusalem"),
     }

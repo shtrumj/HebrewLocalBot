@@ -15,42 +15,44 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=16" />
+    <link rel="stylesheet" href="/static/admin.css?v=17" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
     <div class="admin-shell">
-      <header class="admin-top">
-        <div>
-          <p class="brand-mark">HebrewLocalBot</p>
-          <h1>מרכז ניהול שיחות ו-CRM</h1>
-        </div>
-        <nav class="top-links" aria-label="ניווט ראשי">
-          <span id="authUserLabel" class="auth-user" hidden></span>
-          <a href="/">שיחה חיה</a>
-          <a href="/admin" aria-current="page">ניהול</a>
-          <button id="logoutBtn" class="ghost-btn logout-btn" type="button">יציאה</button>
+      <div class="admin-chrome">
+        <header class="admin-top">
+          <div>
+            <p class="brand-mark">HebrewLocalBot</p>
+            <h1>מרכז ניהול שיחות ו-CRM</h1>
+          </div>
+          <nav class="top-links" aria-label="ניווט ראשי">
+            <span id="authUserLabel" class="auth-user" hidden></span>
+            <a href="/">שיחה חיה</a>
+            <a href="/admin#calls" aria-current="page">ניהול</a>
+            <button id="logoutBtn" class="ghost-btn logout-btn" type="button">יציאה</button>
+          </nav>
+        </header>
+
+        <nav class="tabs" role="tablist" aria-label="טאבים">
+          <button class="tab" role="tab" aria-selected="false" data-tab="models" data-admin-only>מודלים</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="pbx" data-admin-only>PBX</button>
+          <button class="tab active" role="tab" aria-selected="true" data-tab="calls">שיחות</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="corrections">תיקוני ASR</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="users" data-admin-only hidden>משתמשים</button>
         </nav>
-      </header>
+      </div>
 
       <section class="stats" id="statsRow" aria-label="מדדים"></section>
 
-      <nav class="tabs" role="tablist" aria-label="טאבים">
-        <button class="tab active" role="tab" aria-selected="true" data-tab="models" data-admin-only>מודלים</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="pbx" data-admin-only>PBX</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="calls">שיחות</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="customers">לקוחות</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="corrections">תיקוני ASR</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
-        <button class="tab" role="tab" aria-selected="false" data-tab="users" data-admin-only hidden>משתמשים</button>
-      </nav>
-
-      <section id="panel-models" class="panel active" role="tabpanel" data-admin-only>
+      <section id="panel-models" class="panel" role="tabpanel" hidden data-admin-only>
         <header class="panel-head">
           <div>
             <h2>הגדרות מודלים</h2>
-            <p>Whisper, LLM ו-TTS — נשמר מקומית ומשפיע על הריצה הנוכחית.</p>
+            <p>Whisper, LLM, TTS ואזור זמן לתצוגת תאריכים — נשמר מקומית.</p>
           </div>
           <button id="saveModelsBtn" class="primary-btn admin-write" type="button">שמירה</button>
         </header>
@@ -71,25 +73,33 @@
         <div id="pbxStatus" class="status-card"></div>
       </section>
 
-      <section id="panel-calls" class="panel" role="tabpanel" hidden>
+      <section id="panel-calls" class="panel active" role="tabpanel">
         <header class="panel-head">
           <div>
             <h2>כל השיחות</h2>
-            <p>חיפוש לפי לקוח, נושא אחרי תמלול, טלפון, שלוחה וטון. לחץ על שיחה לפתיחת הקלטה ותמליל.</p>
+            <p>סינון לפי תאריך, לקוח, טון, נושא, טלפון ושלוחה. לחץ על שיחה לפתיחת הקלטה ותמליל.</p>
           </div>
         </header>
-        <form id="callsSearch" class="search-bar" aria-label="חיפוש שיחות">
+        <form id="callsSearch" class="search-bar calls-search" aria-label="חיפוש שיחות">
           <input name="q" type="search" placeholder="חיפוש חופשי בתמליל / נושא / טלפון" />
           <input name="customer" type="search" placeholder="לקוח" />
-          <input name="subject" type="search" placeholder="נושא" />
-          <input name="phone" type="search" placeholder="טלפון מקור" />
-          <input name="extension" type="search" placeholder="שלוחה" />
-          <select name="vibe">
+          <label class="date-field">
+            מתאריך
+            <input name="date_from" type="date" />
+          </label>
+          <label class="date-field">
+            עד תאריך
+            <input name="date_to" type="date" />
+          </label>
+          <select name="vibe" aria-label="טון">
             <option value="">כל הטון</option>
             <option value="חיובי">חיובי</option>
             <option value="ניטרלי">ניטרלי</option>
             <option value="שלילי">שלילי</option>
           </select>
+          <input name="subject" type="search" placeholder="נושא" />
+          <input name="phone" type="search" placeholder="טלפון מקור" />
+          <input name="extension" type="search" placeholder="שלוחה" />
           <button class="primary-btn" type="submit">חפש</button>
         </form>
         <div id="callsResults" class="results"></div>
@@ -235,6 +245,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=25" type="module"></script>
+    <script src="/static/admin.js?v=27" type="module"></script>
   </body>
 </html>

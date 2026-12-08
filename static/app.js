@@ -1128,6 +1128,27 @@ function speakerLabel(speaker, names) {
   return "משולב";
 }
 
+function formatDateTime(value, timeZone = "Asia/Jerusalem") {
+  if (value == null || value === "") return "";
+  const raw = String(value).trim();
+  const dt = new Date(raw);
+  if (Number.isNaN(dt.getTime())) return raw;
+  try {
+    return new Intl.DateTimeFormat("he-IL", {
+      timeZone: timeZone || "Asia/Jerusalem",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(dt);
+  } catch (_) {
+    return dt.toLocaleString("he-IL", { hour12: false });
+  }
+}
+
 function renderCallDetail(call, callId) {
   call.speaker_names = speakerNamesFromCall(call);
   const id = call.call_id || callId;
@@ -1135,7 +1156,7 @@ function renderCallDetail(call, callId) {
   const who = call.caller || call.source_phone || call.channel || id;
   callDetailTitle.textContent = who;
   callDetailMeta.textContent = [
-    call.started_at || "",
+    formatDateTime(call.started_at, call.display_timezone),
     call.connected_line ? `שלוחה/יעד ${call.connected_line}` : "",
     call.status || "",
     (call.speakers || []).map(speakerLabel).join(" · "),
@@ -1431,5 +1452,14 @@ function connectLiveCallsWs() {
     } catch (_) {}
   });
 }
+
+document.getElementById("logoutBtn")?.addEventListener("click", async () => {
+  try {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+  } catch (_) {
+    /* still leave */
+  }
+  location.replace("/login?next=/");
+});
 
 connectLiveCallsWs();

@@ -886,6 +886,15 @@ def _parse_call_time(value: Any) -> datetime | None:
         return None
 
 
+def _date_bound(value: str, *, end: bool = False) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if "T" in raw:
+        return raw
+    return f"{raw}T23:59:59.999999" if end else f"{raw}T00:00:00"
+
+
 def search_calls(
     *,
     q: str = "",
@@ -894,6 +903,8 @@ def search_calls(
     subject: str = "",
     extension: str = "",
     vibe: str = "",
+    date_from: str = "",
+    date_to: str = "",
     limit: int = 50,
     path: Path | None = None,
 ) -> list[dict]:
@@ -921,6 +932,14 @@ def search_calls(
     if vibe:
         clauses.append("calls.vibe_label = ?")
         params.append(vibe)
+    start = _date_bound(date_from, end=False)
+    if start:
+        clauses.append("calls.started_at >= ?")
+        params.append(start)
+    end = _date_bound(date_to, end=True)
+    if end:
+        clauses.append("calls.started_at <= ?")
+        params.append(end)
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     sql = f"""

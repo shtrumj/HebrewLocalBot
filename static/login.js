@@ -3,9 +3,12 @@ const msg = document.getElementById("loginMsg");
 
 function nextTarget() {
   const params = new URLSearchParams(location.search);
-  const raw = (params.get("next") || "/admin").trim();
+  const raw = (params.get("next") || "/admin#calls").trim();
   if (!raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/login")) {
-    return "/admin";
+    return "/admin#calls";
+  }
+  if (raw === "/admin" || raw === "/admin/") {
+    return "/admin#calls";
   }
   return raw;
 }

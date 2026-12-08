@@ -15,6 +15,7 @@ SETTINGS_GROUPS = {
     "models": [
         "whisper_model",
         "language",
+        "display_timezone",
         "llm_provider",
         "llm_model",
         "llm_max_tokens",
@@ -60,6 +61,7 @@ def _defaults() -> dict[str, str]:
         "host": str(creds.get("host", "127.0.0.1")),
         "port": str(creds.get("port", 8000)),
         "language": str(creds.get("language", "he")),
+        "display_timezone": os.getenv("DISPLAY_TIMEZONE", "Asia/Jerusalem"),
         "whisper_model": str(creds.get("model", "")),
         "llm_provider": str(creds.get("llm_provider", "auto")),
         "llm_model": os.getenv("WHISPER_LLM_MODEL", "claude-haiku-4-5"),
@@ -137,6 +139,7 @@ def update_settings(values: dict[str, Any], path: Path | None = None) -> dict[st
     env_map = {
         "whisper_model": "WHISPER_MODEL",
         "language": "LANGUAGE",
+        "display_timezone": "DISPLAY_TIMEZONE",
         "llm_provider": "WHISPER_LLM_PROVIDER",
         "llm_model": "WHISPER_LLM_MODEL",
         "llm_max_tokens": "WHISPER_LLM_MAX_TOKENS",
@@ -199,6 +202,19 @@ def settings_meta() -> dict[str, Any]:
         "fields": {
             "whisper_model": {"label": "Whisper model", "type": "text"},
             "language": {"label": "שפת ברירת מחדל", "type": "select", "options": ["he", "en", "ar"]},
+            "display_timezone": {
+                "label": "אזור זמן לתצוגה",
+                "type": "select",
+                "options": [
+                    "Asia/Jerusalem",
+                    "UTC",
+                    "Europe/London",
+                    "Europe/Berlin",
+                    "Europe/Athens",
+                    "America/New_York",
+                    "America/Los_Angeles",
+                ],
+            },
             "llm_provider": {"label": "LLM provider", "type": "select", "options": ["auto", "anthropic", "gemini", "fallback"]},
             "llm_model": {"label": "LLM model", "type": "text"},
             "llm_max_tokens": {"label": "LLM max tokens", "type": "number"},

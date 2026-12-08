@@ -56,6 +56,12 @@ def test_save_call_learns_customer_and_search(tmp_path: Path):
     by_subject = search_calls(subject="תקלה", path=db)
     assert len(by_subject) >= 1
 
+    by_day = search_calls(date_from="2026-12-07", date_to="2026-12-07", path=db)
+    assert len(by_day) == 1
+    assert search_calls(date_from="2026-12-08", path=db) == []
+    by_tone = search_calls(vibe=row["vibe_label"], customer="יונתן", path=db)
+    assert len(by_tone) >= 1
+
     customers = list_customers(q="052", path=db)
     assert len(customers) == 1
     assert "0521234567" in (customers[0].get("phones") or "")

@@ -77,42 +77,21 @@ app = FastAPI(title="WhisperASR Streaming", version="0.1.0")
 
 
 def _auth_is_public(path: str) -> bool:
+    """Only login plumbing, static assets, and anonymous share links stay open."""
     if path in {
-        "/",
         "/login",
         "/favicon.ico",
-        "/api/health",
         "/api/auth/login",
         "/api/auth/logout",
         "/api/auth/me",
-        "/api/metrics",
-        "/api/assistant",
     }:
         return True
-    prefixes = (
-        "/static/",
-        "/calls/",
-        "/api/calls/share/",
-        "/api/reply",
-        "/api/tts",
-        "/api/history",
-        "/ws/transcribe",
-    )
-    return any(path == p.rstrip("/") or path.startswith(p) for p in prefixes)
-
-
-def _auth_needs_login(path: str) -> bool:
-    if path == "/admin" or path.startswith("/admin/"):
+    if path.startswith("/static/"):
         return True
-    if path.startswith("/api/admin"):
+    # Public share pages: /calls/<uuid> and their API/audio.
+    if path.startswith("/calls/"):
         return True
-    if path.startswith("/api/asterisk"):
-        return True
-    if path.startswith("/api/voice-catalog"):
-        return True
-    if path.startswith("/ws/live-calls"):
-        return True
-    if path.startswith("/api/calls/") and not path.startswith("/api/calls/share/"):
+    if path.startswith("/api/calls/share/"):
         return True
     return False
 
@@ -142,7 +121,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         method = request.method.upper()
-        if method == "OPTIONS" or _auth_is_public(path) or not _auth_needs_login(path):
+        if method == "OPTIONS" or _auth_is_public(path):
             return await call_next(request)
 
         from server.auth import request_user, role_at_least, ROLE_ADMIN
@@ -160,6 +139,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
         ):
             return JSONResponse({"detail": "forbidden"}, status_code=403)
         return await call_next(request)
+
+
+async def _websocket_require_login(websocket: WebSocket) -> bool:
+    """WebSockets skip HTTP middleware — enforce the same cookie session here."""
+    from server.auth import COOKIE_NAME, session_user
+
+    token = websocket.cookies.get(COOKIE_NAME) or ""
+    user = session_user(token)
+    if not user:
+        await websocket.close(code=4401)
+        return False
+    websocket.state.user = user
+    return True
 
 
 app.add_middleware(AuthMiddleware)
@@ -378,11 +370,14 @@ async def admin_settings_put(body: SettingsUpdateRequest) -> dict:
 
 @app.get("/api/admin/dashboard")
 async def admin_dashboard() -> dict:
+    from server.settings_store import get_setting
+
     return {
         "stats": dashboard_stats(),
         "insights": list_insights(limit=10),
         "top_problems": list_problems(limit=10),
         "asterisk": call_summary_service.snapshot(),
+        "display_timezone": get_setting("display_timezone", "Asia/Jerusalem"),
     }
 
 
@@ -394,6 +389,8 @@ async def admin_calls(
     subject: str = "",
     extension: str = "",
     vibe: str = "",
+    date_from: str = "",
+    date_to: str = "",
     limit: int = 50,
 ) -> dict:
     rows = search_calls(
@@ -403,6 +400,8 @@ async def admin_calls(
         subject=subject,
         extension=extension,
         vibe=vibe,
+        date_from=date_from,
+        date_to=date_to,
         limit=limit,
     )
     return {"count": len(rows), "items": rows}
@@ -858,6 +857,8 @@ async def voice_catalog(limit: int = 100) -> dict:
 @app.websocket("/ws/live-calls")
 async def ws_live_calls(websocket: WebSocket) -> None:
     await websocket.accept()
+    if not await _websocket_require_login(websocket):
+        return
     await live_hub.subscribe(websocket)
     try:
         while True:
@@ -1077,6 +1078,8 @@ async def _send_update(websocket: WebSocket, update: TranscriptUpdate) -> None:
 @app.websocket("/ws/transcribe")
 async def ws_transcribe(websocket: WebSocket) -> None:
     await websocket.accept()
+    if not await _websocket_require_login(websocket):
+        return
     creds = load_credentials()
     language = creds.get("language", DEFAULT_LANGUAGE)
     model = creds.get("model", MODEL)
