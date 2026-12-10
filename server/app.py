@@ -667,6 +667,7 @@ class CorrectionRequest(BaseModel):
     t0: float = 0.0
     t1: float = 0.0
     segment_index: Optional[int] = None
+    confirm_terms: Optional[list[str]] = None
 
 
 @app.post("/api/calls/{call_id}/corrections")
@@ -680,6 +681,7 @@ async def call_correction(call_id: str, body: CorrectionRequest) -> dict:
             t0=body.t0,
             t1=body.t1,
             segment_index=body.segment_index,
+            confirm_terms=body.confirm_terms,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

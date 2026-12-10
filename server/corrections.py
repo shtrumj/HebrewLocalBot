@@ -8,7 +8,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import numpy as np
 
@@ -201,6 +201,35 @@ def _promote_lexicon(after_text: str) -> None:
             logger.debug("lexicon promote failed for %s", token, exc_info=True)
 
 
+def _promote_confirmed_terms(terms: Iterable[str]) -> None:
+    """Teach the lexicon that a detected word (e.g. a name) is correct as heard."""
+    from server.lexicon_store import add_term
+
+    for raw in terms:
+        token = " ".join(str(raw or "").split())
+        if not token:
+            continue
+        kind = "name" if len(re.findall(r"[א-תA-Za-z]", token)) <= 8 else "term"
+        try:
+            add_term(token, kind=kind, notes="confirmed detected ASR term")
+        except Exception:
+            logger.debug("lexicon confirm failed for %s", token, exc_info=True)
+
+
+def _drop_confirmed_loose(
+    marks: list[dict[str, Any]], confirmed: set[str]
+) -> list[dict[str, Any]]:
+    if not confirmed:
+        return marks
+    kept: list[dict[str, Any]] = []
+    for mark in marks:
+        text = str(mark.get("text") or "").strip()
+        if text in confirmed:
+            continue
+        kept.append(mark)
+    return kept
+
+
 def _loose_still_in_text(segments: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
     """Keep marks whose span is still in the corrected text."""
     kept: list[dict[str, Any]] = []
@@ -233,9 +262,14 @@ def apply_correction(
     t0: float = 0.0,
     t1: float = 0.0,
     segment_index: int | None = None,
+    confirm_terms: Optional[list[str]] = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Rewrite a turn, cut a gold clip, and promote corrected terms."""
+    """Rewrite a turn, cut a gold clip, and promote corrected terms.
+
+    ``confirm_terms`` keeps detected words as heard: drops their loose marks and
+    promotes them into the lexicon (e.g. names like מריאנה / דקס).
+    """
     ensure_corrections_table(path)
     after = " ".join((text or "").strip().split())
     if not after:
@@ -243,6 +277,11 @@ def apply_correction(
     speaker = (speaker or "mixed").strip().lower()
     if speaker not in {"caller", "agent", "mixed"}:
         speaker = "mixed"
+    confirmed = {
+        " ".join(str(term or "").split())
+        for term in (confirm_terms or [])
+        if " ".join(str(term or "").split())
+    }
 
     segments = load_segments(call_id)
     before = ""
@@ -261,7 +300,9 @@ def apply_correction(
             "source": "correction",
         }
         updated.pop("loose", None)
-        remaining = _loose_still_in_text([target], after)
+        remaining = _drop_confirmed_loose(
+            _loose_still_in_text([target], after), confirmed
+        )
         if remaining:
             updated["loose"] = remaining
         segments[segment_index] = updated
@@ -293,7 +334,9 @@ def apply_correction(
             "final": True,
             "source": "correction",
         }
-        remaining = _loose_still_in_text(same_speaker, after)
+        remaining = _drop_confirmed_loose(
+            _loose_still_in_text(same_speaker, after), confirmed
+        )
         if remaining:
             replacement["loose"] = remaining
         kept.append(replacement)
@@ -335,7 +378,10 @@ def apply_correction(
     except Exception:
         logger.debug("CRM update after correction failed", exc_info=True)
 
-    _promote_lexicon(after)
+    if confirmed:
+        _promote_confirmed_terms(confirmed)
+    if before != after:
+        _promote_lexicon(after)
 
     with connect(path) as conn:
         overlapping = _find_overlapping_corrections(
@@ -345,6 +391,18 @@ def apply_correction(
             t0=float(t0),
             t1=float(t1),
         )
+        # Confirm-only (keep detected word): no gold clip / no noop row.
+        if before == after and confirmed:
+            return {
+                "correction": {},
+                "segments": segments,
+                "text": text_out,
+                "speakers": speakers,
+                "audio": man.get("audio") or {},
+                "manifest": man,
+                "confirmed_terms": sorted(confirmed),
+                "deduped": True,
+            }
         # Same window already gold-labeled with this text — keep one row.
         if before == after:
             for item in overlapping:

@@ -362,16 +362,34 @@ def bridge_identity_score(man: dict[str, Any] | None) -> int:
     return score
 
 
+def _internal_desk_token(value: str) -> str:
+    digits = re.sub(r"\D+", "", value or "")
+    if digits.isdigit() and 2 <= len(digits) <= 5:
+        return digits
+    return ""
+
+
 def find_same_mix(call_id: str, *, window_s: float = 3.0) -> Optional[str]:
-    """Another catalog whose mixed file is this same conversation."""
+    """Another catalog whose mixed file is this same conversation.
+
+    Falls back to matching desk extensions in the same time window when one
+    leg's WAV is not ready yet (common hangup race between the two MixMonitors).
+    """
     man = load_manifest(call_id)
     started = _parse_started(man.get("started_at"))
+    if started is None or not CATALOG_ROOT.exists():
+        return None
     path = audio_path(call_id, "mixed")
-    if started is None or path is None or not CATALOG_ROOT.exists():
-        return None
-    primary, rate = read_wav_f32(path)
-    if primary.size < rate // 4:
-        return None
+    primary = None
+    rate = 16_000
+    if path is not None:
+        primary, rate = read_wav_f32(path)
+        if primary.size < rate // 4:
+            primary = None
+    our_ids = bridge_identity_tokens(man)
+    our_channel_ext = _internal_desk_token(
+        extension_from_channel(str(man.get("channel") or ""))
+    )
     best: Optional[str] = None
     best_score = -1
     for folder in CATALOG_ROOT.iterdir():
@@ -387,11 +405,27 @@ def find_same_mix(call_id: str, *, window_s: float = 3.0) -> Optional[str]:
             continue
         if abs((other_started - started).total_seconds()) > window_s:
             continue
+        matched = False
         other_path = audio_path(folder.name, "mixed")
-        if other_path is None:
-            continue
-        samples, _other_rate = read_wav_f32(other_path)
-        if not signals_match(primary, samples, sample_rate=rate):
+        if primary is not None and other_path is not None:
+            samples, _other_rate = read_wav_f32(other_path)
+            if signals_match(primary, samples, sample_rate=rate):
+                matched = True
+        if not matched:
+            # Metadata fallback: the anonymous SIP-* leg shares the desk pair.
+            other_ids = bridge_identity_tokens(other)
+            other_channel_ext = _internal_desk_token(
+                extension_from_channel(str(other.get("channel") or ""))
+            )
+            if our_channel_ext and other_channel_ext and our_channel_ext == other_channel_ext:
+                matched = False
+            elif our_ids and other_ids and (our_ids & other_ids):
+                matched = True
+            elif our_channel_ext and our_channel_ext in other_ids:
+                matched = True
+            elif other_channel_ext and other_channel_ext in our_ids:
+                matched = True
+        if not matched:
             continue
         score = bridge_identity_score(other)
         if best is None or score > best_score:

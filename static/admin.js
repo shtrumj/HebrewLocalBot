@@ -1,4 +1,4 @@
-import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import {
   goLogin as goLoginShared,
@@ -957,20 +957,11 @@ function applyLooseText(text, from, to) {
   return String(text || "").replace(re, to);
 }
 
-async function approveLooseSuggestion(button) {
+async function postLooseDecision(button, payload, okMessage, failMessage) {
   const article = button.closest("article.speaker-turn");
   if (!article || !activeCallDetailId) return;
   const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
   if (!turn) return;
-  const from = button.dataset.from || "";
-  const to = button.dataset.to || "";
-  const text = applyLooseText(turn.text, from, to);
-  if (!to || text === turn.text) {
-    if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = "ההצעה לא נמצאה בטקסט.";
-    }
-    return;
-  }
   button.disabled = true;
   try {
     const res = await apiFetch(
@@ -979,10 +970,10 @@ async function approveLooseSuggestion(button) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text,
           speaker: turn.speaker,
           t0: Number(turn.t0 || 0),
           t1: Number(turn.t1 || turn.t0 || 0),
+          ...payload,
         }),
       }
     );
@@ -1002,17 +993,62 @@ async function approveLooseSuggestion(button) {
       activeCallDetailId
     );
     if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = "ההצעה אושרה ונשמרה לתיקון.";
+      callDetailRetranscribeStatus.textContent = okMessage;
     }
   } catch (_) {
     button.disabled = false;
     if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = "אישור ההצעה נכשל.";
+      callDetailRetranscribeStatus.textContent = failMessage;
     }
   }
 }
 
+async function approveLooseSuggestion(button) {
+  const article = button.closest("article.speaker-turn");
+  if (!article || !activeCallDetailId) return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  if (!turn) return;
+  const from = button.dataset.from || "";
+  const to = button.dataset.to || "";
+  const text = applyLooseText(turn.text, from, to);
+  if (!to || text === turn.text) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "ההצעה לא נמצאה בטקסט.";
+    }
+    return;
+  }
+  await postLooseDecision(
+    button,
+    { text },
+    "ההצעה אושרה ונשמרה לתיקון.",
+    "אישור ההצעה נכשל."
+  );
+}
+
+async function keepLooseDetected(button) {
+  const article = button.closest("article.speaker-turn");
+  if (!article || !activeCallDetailId) return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  if (!turn) return;
+  const term = String(button.dataset.term || "").trim();
+  if (!term) return;
+  await postLooseDecision(
+    button,
+    { text: turn.text, confirm_terms: [term] },
+    `נשמרה המילה שזוהתה: ${term}`,
+    "שמירת המילה שזוהתה נכשלה."
+  );
+}
+
 callDetailSpeakers?.addEventListener("click", (e) => {
+  const keepBtn = e.target.closest?.('[data-role="keep"]');
+  if (keepBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isAdmin()) return;
+    keepLooseDetected(keepBtn);
+    return;
+  }
   const approveBtn = e.target.closest?.('[data-role="approve"]');
   if (approveBtn) {
     e.preventDefault();

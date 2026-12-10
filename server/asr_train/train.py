@@ -93,6 +93,40 @@ def start_train_job() -> dict[str, Any]:
     return {**job, "status": "running", "stats": stats}
 
 
+def _load_train_audio(path: str | Path, *, min_samples: int = 1600) -> Any:
+    """Load a gold WAV as a 1-D float32 waveform for mlx_tune's collator.
+
+    Passing only ``{"path": ...}`` makes the collator do ``np.array(None)`` → a
+    0-d NaN, which then crashes Whisper ``pad_or_trim`` with
+    ``tuple index out of range``.
+    """
+    import numpy as np
+
+    from server.voice_catalog import read_wav_f32
+
+    samples, rate = read_wav_f32(Path(path))
+    if samples.size < min_samples:
+        raise ValueError(f"audio too short ({samples.size} samples): {path}")
+    # Whisper expects float waveform roughly in [-1, 1].
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    if peak > 1.5:
+        samples = samples / 32768.0
+    if int(rate or 0) not in {0, 16_000}:
+        try:
+            from mlx_audio.stt.utils import resample_audio
+
+            samples = np.asarray(
+                resample_audio(samples, int(rate), 16_000), dtype=np.float32
+            )
+        except Exception:
+            import librosa
+
+            samples = librosa.resample(
+                samples.astype(np.float32), orig_sr=int(rate), target_sr=16_000
+            ).astype(np.float32)
+    return np.asarray(samples, dtype=np.float32).reshape(-1)
+
+
 def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     try:
         from mlx_tune import FastSTTModel, STTDataCollator, STTSFTConfig, STTSFTTrainer
@@ -117,13 +151,27 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     )
 
     train_data: list[dict[str, Any]] = []
+    skipped = 0
     for row in rows:
+        try:
+            waveform = _load_train_audio(row["audio"])
+        except Exception:
+            skipped += 1
+            logger.warning("skip bad gold clip %s", row.get("audio"), exc_info=True)
+            continue
         train_data.append(
             {
-                "audio": {"path": row["audio"], "sampling_rate": 16_000},
+                "audio": {"array": waveform, "sampling_rate": 16_000},
                 "sentence": row["sentence"],
             }
         )
+    if len(train_data) < 5:
+        raise RuntimeError(
+            f"אין מספיק קבצי אודיו תקינים לאימון ({len(train_data)} אחרי סינון"
+            f"{f', דולגו {skipped}' if skipped else ''})"
+        )
+    if skipped:
+        logger.info("ASR train skipped %s unreadable gold clips", skipped)
 
     collator = STTDataCollator(
         model=model,

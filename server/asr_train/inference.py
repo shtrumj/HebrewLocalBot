@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any, Optional
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 _adapter_model = None
 _adapter_path: Optional[str] = None
+_adapter_failed_path: Optional[str] = None
 
 
 def active_adapter_path() -> str:
@@ -40,9 +42,10 @@ def set_active_adapter(path: str) -> str:
     except Exception:
         rel = str(path)
     update_settings({"asr_active_adapter": rel})
-    global _adapter_model, _adapter_path
+    global _adapter_model, _adapter_path, _adapter_failed_path
     _adapter_model = None
     _adapter_path = None
+    _adapter_failed_path = None
     return rel
 
 
@@ -50,9 +53,28 @@ def clear_active_adapter() -> None:
     from server.settings_store import update_settings
 
     update_settings({"asr_active_adapter": ""})
-    global _adapter_model, _adapter_path
+    global _adapter_model, _adapter_path, _adapter_failed_path
     _adapter_model = None
     _adapter_path = None
+    _adapter_failed_path = None
+
+
+def resolve_adapter_weights_dir(path: str | Path) -> Path:
+    """Return the directory that contains adapters.safetensors + adapter_config.json.
+
+    mlx_tune's STT trainer writes ``<job>/adapters/``; our job root also keeps a
+    README. Either the job root or the nested adapters folder is accepted.
+    """
+    root = Path(path)
+    candidates = [root, root / "adapters"]
+    for candidate in candidates:
+        if (candidate / "adapters.safetensors").exists() and (
+            candidate / "adapter_config.json"
+        ).exists():
+            return candidate
+    raise FileNotFoundError(
+        f"No adapters.safetensors + adapter_config.json under {path}"
+    )
 
 
 def _load_adapter(path: str):
@@ -66,10 +88,24 @@ def _load_adapter(path: str):
             "mlx-tune is required to load an ASR adapter. "
             "Install with: pip install 'mlx-tune[audio]'"
         ) from exc
-    model, _processor = FastSTTModel.from_pretrained(path)
+
+    weights_dir = resolve_adapter_weights_dir(path)
+    config: dict[str, Any] = {}
+    try:
+        config = json.loads(
+            (weights_dir / "adapter_config.json").read_text(encoding="utf-8")
+        )
+    except Exception:
+        logger.debug("adapter_config read failed for %s", weights_dir, exc_info=True)
+    base = str(config.get("model_name") or MODEL).strip() or MODEL
+
+    # LoRA dirs are not full STT models — load the base, then inject adapters.
+    model, _processor = FastSTTModel.from_pretrained(base)
+    model.load_adapter(str(weights_dir))
     FastSTTModel.for_inference(model)
     _adapter_model = model
     _adapter_path = path
+    logger.info("ASR LoRA adapter ready from %s (base=%s)", weights_dir, base)
     return model
 
 
@@ -107,12 +143,15 @@ def transcribe_with_active_model(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Transcribe with the active LoRA adapter, or fall back to mlx_whisper."""
+    global _adapter_failed_path
     adapter = active_adapter_path()
-    if adapter:
+    if adapter and adapter != _adapter_failed_path:
         try:
             model = _load_adapter(adapter)
             samples = _as_float_audio(audio)
-            text = model.transcribe(samples, language=language if language != "auto" else None)
+            text = model.transcribe(
+                samples, language=language if language != "auto" else None
+            )
             return {
                 "text": (text or "").strip(),
                 "segments": [],
@@ -120,7 +159,11 @@ def transcribe_with_active_model(
                 "adapter": adapter,
             }
         except Exception:
-            logger.exception("adapter decode failed; falling back to stock mlx_whisper")
+            _adapter_failed_path = adapter
+            logger.exception(
+                "adapter decode failed for %s; using stock mlx_whisper until adapter changes",
+                adapter,
+            )
 
     import mlx_whisper
 

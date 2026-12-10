@@ -43,10 +43,19 @@ export function highlightLoose(text, loose, escapeHtml, options = {}) {
       const open = (before.match(/<mark\b/g) || []).length;
       const close = (before.match(/<\/mark>/g) || []).length;
       if (open > close) return match;
-      const title = item.alt ? `הצעה: ${item.alt}` : "קשר רופף";
+      const title = item.alt
+        ? `זוהה: ${item.text} · הצעה: ${item.alt}`
+        : `זוהה: ${item.text}`;
+      // Keep detected as-is (names like מריאנה / דקס).
+      const keep = options.approve
+        ? `<button type="button" class="loose-approve loose-keep" data-role="keep" data-term="${escapeHtml(
+            item.text
+          )}" title="השאר את המילה שזוהתה" aria-label="השאר את המילה שזוהתה">✓</button>`
+        : "";
       const alt = item.alt
         ? `<span class="loose-alt">${escapeHtml(item.alt)}</span>`
         : "";
+      // Accept suggested replacement.
       const approve =
         options.approve && item.alt
           ? `<button type="button" class="loose-approve" data-role="approve" data-from="${escapeHtml(
@@ -57,7 +66,7 @@ export function highlightLoose(text, loose, escapeHtml, options = {}) {
           : "";
       return `<mark class="loose-word" data-level="${escapeHtml(
         item.level
-      )}" title="${escapeHtml(title)}">${match}</mark>${alt}${approve}`;
+      )}" title="${escapeHtml(title)}">${match}</mark>${keep}${alt}${approve}`;
     });
   }
   return html;

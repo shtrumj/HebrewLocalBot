@@ -416,16 +416,19 @@ def _uncovered_speech_gaps(
     *,
     sample_rate: int = 16_000,
     rms_min: float = 450.0,
-    min_gap_s: float = 0.18,
+    min_gap_s: float = 0.32,
 ) -> list[tuple[float, float]]:
     """Speech on this leg that no word timestamp covers.
 
     Full-file Whisper often starts a barged-in sentence ~1–2s late and leaves
     the opening word (e.g. אז) as uncovered energy.
+
+    Ignore sub-1/3s spikes (crosstalk clicks) — those decode into gibberish
+    like "חככה" when re-listened in isolation.
     """
     import numpy as np
 
-    audio = np.asarray(samples)
+    audio = np.asarray(samples, dtype=np.float32)
     if audio.size < sample_rate // 5:
         return []
     frame = max(1, int(0.1 * sample_rate))
@@ -560,6 +563,8 @@ def _recover_uncovered_words(
     sample_rate: int = 16_000,
 ) -> list[dict[str, Any]]:
     """Decode short loud gaps the full-file pass left without words."""
+    from server.asr_enhance import is_whole_hebrew_word
+
     extra: list[dict[str, Any]] = []
     for gap0, gap1 in _uncovered_speech_gaps(
         samples, words, sample_rate=sample_rate
@@ -591,6 +596,12 @@ def _recover_uncovered_words(
                 continue
             text = str(word.get("text") or "").strip()
             if not text:
+                continue
+            probability = float(word.get("probability") or 0.0)
+            # Crosstalk clicks decode as confident-looking gibberish (חככה).
+            if probability and probability < 0.55:
+                continue
+            if language == "he" and not is_whole_hebrew_word(text):
                 continue
             extra.append({**word, "text": text, "speaker": speaker})
     if extra:
@@ -1037,7 +1048,13 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
 
     save_segments(call_id, segments)
     speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
+    # Re-read so a concurrent collapse_saved_bridge `duplicate_of` is preserved.
+    fresh = load_manifest(call_id) or {}
+    duplicate_of = str(
+        fresh.get("duplicate_of") or man.get("duplicate_of") or ""
+    ).strip()
     man = {
+        **fresh,
         **man,
         "text": text,
         "speakers": speakers,
@@ -1057,29 +1074,72 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             "bridge_mode": "dual-legs" if dual else ("partner" if partner else "local"),
         },
     }
+    if duplicate_of:
+        man["duplicate_of"] = duplicate_of
     save_manifest(call_id, man)
 
     try:
-        from server.crm import save_analyzed_call
+        from server.crm import delete_call, save_analyzed_call
+        from server.voice_catalog import collapse_saved_bridge
 
-        save_analyzed_call(
-            call_id=call_id,
-            started_at=man.get("started_at")
-            or datetime.now(timezone.utc).isoformat(),
-            ended_at=man.get("retranscribed_at")
-            or datetime.now(timezone.utc).isoformat(),
-            extension=man.get("connected_line") or "",
-            source_phone=phone,
-            channel=man.get("channel") or "",
-            uniqueid=man.get("uniqueid") or call_id,
-            transcript=text,
-            summary="",
-            language=language,
-            speakers=speakers,
-            audio=man.get("audio") or {},
-            segments=segments,
-            connected_line=str(man.get("connected_line") or ""),
-        )
+        # Audio is final now — collapse the anonymous SIP-* twin if present.
+        decision = collapse_saved_bridge(call_id)
+        if decision and decision.get("drop") == call_id:
+            delete_call(call_id)
+            logger.info(
+                "retranscribe skipped CRM for duplicate bridge %s (kept %s)",
+                call_id,
+                decision.get("keep"),
+            )
+            set_retranscribe_progress(
+                call_id, percent=100, message="תמלול מחדש הושלם", status="done"
+            )
+            return {
+                "call_id": call_id,
+                "text": text,
+                "segments": segments,
+                "audio": man.get("audio") or {},
+                "manifest": man,
+                "speakers": speakers,
+                "processing_ms": total_ms,
+                "audio_seconds": total_audio,
+                "model": model_id,
+                "initial_prompt": prompt,
+                "duplicate_of": decision.get("keep"),
+            }
+        if decision and decision.get("drop"):
+            delete_call(decision["drop"])
+            logger.info(
+                "retranscribe dropped duplicate bridge %s (kept %s)",
+                decision["drop"],
+                call_id,
+            )
+        if duplicate_of:
+            delete_call(call_id)
+            logger.info(
+                "retranscribe skipped CRM for marked duplicate %s (kept %s)",
+                call_id,
+                duplicate_of,
+            )
+        else:
+            save_analyzed_call(
+                call_id=call_id,
+                started_at=man.get("started_at")
+                or datetime.now(timezone.utc).isoformat(),
+                ended_at=man.get("retranscribed_at")
+                or datetime.now(timezone.utc).isoformat(),
+                extension=man.get("connected_line") or "",
+                source_phone=phone,
+                channel=man.get("channel") or "",
+                uniqueid=man.get("uniqueid") or call_id,
+                transcript=text,
+                summary="",
+                language=language,
+                speakers=speakers,
+                audio=man.get("audio") or {},
+                segments=segments,
+                connected_line=str(man.get("connected_line") or ""),
+            )
     except Exception:
         logger.debug("CRM update after retranscribe failed", exc_info=True)
 

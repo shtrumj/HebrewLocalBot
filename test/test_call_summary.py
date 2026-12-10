@@ -93,6 +93,47 @@ def test_summarize_transcript_fallback_hebrew(monkeypatch):
     assert result["processing_ms"] >= 0
 
 
+def test_uncovered_recovery_skips_crosstalk_gibberish(monkeypatch):
+    """A sub-second bleed spike must not become a fake Hebrew word like חככה."""
+    import numpy as np
+
+    from server import call_summary
+
+    samples = np.zeros(16_000, dtype=np.float32)
+    # 0.2s loud click with no real speech around it.
+    samples[int(0.5 * 16_000) : int(0.7 * 16_000)] = 3000.0
+    words = [
+        {"text": "אוקיי.", "t0": 0.0, "t1": 0.3, "probability": 0.95, "speaker": "agent"},
+        {"text": "אוקיי.", "t0": 1.2, "t1": 1.5, "probability": 0.95, "speaker": "agent"},
+    ]
+
+    def fake_decode(*_args, **_kwargs):
+        return [
+            {
+                "text": "חככה",
+                "t0": 0.45,
+                "t1": 0.75,
+                "probability": 0.35,
+            }
+        ]
+
+    monkeypatch.setattr(call_summary, "_decode_clip", fake_decode)
+    monkeypatch.setattr(
+        call_summary,
+        "_uncovered_speech_gaps",
+        lambda *_a, **_k: [(0.5, 0.7)],
+    )
+    recovered = call_summary._recover_uncovered_words(
+        words,
+        samples,
+        speaker="agent",
+        model_id="test",
+        language="he",
+        sample_rate=16_000,
+    )
+    assert not any("חככה" in str(w.get("text") or "") for w in recovered)
+
+
 def test_opening_words_come_back_in_front_of_the_sentence():
     words = [
         {"text": "!", "t0": 0.0, "t1": 0.1, "speaker": "caller"},

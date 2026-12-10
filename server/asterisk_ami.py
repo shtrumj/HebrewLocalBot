@@ -42,15 +42,29 @@ def internal_leg_already_live(
     An internal call raises two channels. The second one is the same conversation
     and must not open a second MixMonitor. A later call to a busy extension,
     after the window, is a different conversation and is left alone.
+
+    The second leg often arrives with an empty ConnectedLineNum. In that case we
+    still skip when another desk already listed us as its peer.
     """
     ext = extension_token(extension)
     other = extension_token(peer)
-    if not ext or not other or other not in started:
+    if not ext:
         return False
-    known = extension_token(peers.get(other) or "")
-    if known == ext:
-        return True
-    return not known and (now - started[other]) <= window_s
+    if other and other in started:
+        known = extension_token(peers.get(other) or "")
+        if known == ext:
+            return True
+        if not known and (now - started[other]) <= window_s:
+            return True
+    # Reverse: the live desk already knows we are its peer (we may lack CallerID).
+    for live_ext, live_peer in peers.items():
+        if extension_token(live_peer) != ext:
+            continue
+        if live_ext not in started:
+            continue
+        if (now - started[live_ext]) <= window_s:
+            return True
+    return False
 
 
 def peer_extension(event: dict[str, str], channel_extension: str) -> str:
@@ -452,6 +466,7 @@ class CallSummaryService:
         self._tasks: list[asyncio.Task] = []
         self._seen_files: set[str] = set()
         self._lock = asyncio.Lock()
+        self._live_start_lock = asyncio.Lock()
         self._live_by_channel: dict[str, Any] = {}
         self._live_by_uniqueid: dict[str, str] = {}
         self._live_by_linkedid: dict[str, str] = {}
@@ -638,6 +653,22 @@ class CallSummaryService:
 
         if self.ami is None:
             return
+        # AMI events are task-dispatched; serialize so both bridge legs cannot
+        # pass the "already live" check before either registers.
+        async with self._live_start_lock:
+            await self._start_live_locked(event, channel_key=channel_key)
+
+    async def _start_live_locked(
+        self, event: dict[str, str], *, channel_key: str = "Channel"
+    ) -> None:
+        from server.live_calls import (
+            LiveCallState,
+            LiveCallStreamer,
+            is_monitorable_channel,
+        )
+
+        if self.ami is None:
+            return
         channel = event.get(channel_key) or event.get("Channel") or ""
         if not is_monitorable_channel(channel):
             return
@@ -681,7 +712,17 @@ class CallSummaryService:
                 "skip second leg %s; bridge %s already monitored", channel, linkedid
             )
             return
-        if internal_leg_already_live(
+        # Prefer the identified desk: if a blank-peer leg is already live for this
+        # bridge, stop it so we keep the channel that knows both extensions.
+        replaced = await self._replace_weak_internal_leg(ext, peer)
+        if replaced:
+            logger.info(
+                "replaced weak internal leg %s with identified %s↔%s",
+                replaced,
+                ext,
+                peer,
+            )
+        elif internal_leg_already_live(
             ext, peer, self._live_ext_peer, self._live_ext_started, time.monotonic()
         ):
             logger.info(
@@ -776,6 +817,71 @@ class CallSummaryService:
         await self._hub.upsert_call(call)
         streamer.start()
         logger.info("live ASR started for %s → %s", channel, remote_file)
+
+    async def _replace_weak_internal_leg(self, ext: str, peer: str) -> str:
+        """Abort a blank-peer live leg when the identified peer of the same bridge arrives.
+
+        Does not persist the weak leg — the identified channel becomes the only record.
+        """
+        other = extension_token(peer)
+        if not ext or not other:
+            return ""
+        now = time.monotonic()
+        # Only replace when the other desk is live with no peer (or peer = us).
+        if other not in self._live_ext_started:
+            return ""
+        if (now - self._live_ext_started[other]) > 8.0:
+            return ""
+        known = extension_token(self._live_ext_peer.get(other) or "")
+        if known and known != ext:
+            return ""
+        weak_channel = ""
+        weak_streamer = None
+        for channel, streamer in list(self._live_by_channel.items()):
+            from server.call_summary import extension_from_channel
+
+            live_ext = extension_token(extension_from_channel(channel))
+            if live_ext != other:
+                continue
+            # Weak = no remote caller / connected line on the live state.
+            caller = extension_token(getattr(streamer.call, "caller", "") or "")
+            connected = extension_token(
+                getattr(streamer.call, "connected_line", "") or ""
+            )
+            if caller or connected:
+                # Already identified enough — do not replace.
+                if caller == ext or connected == ext or known == ext:
+                    return ""
+                continue
+            weak_channel = channel
+            weak_streamer = streamer
+            break
+        if not weak_channel or weak_streamer is None:
+            return ""
+        self._live_by_channel.pop(weak_channel, None)
+        self._live_by_uniqueid.pop(weak_streamer.call.uniqueid, None)
+        for linked, mapped in list(self._live_by_linkedid.items()):
+            if mapped == weak_channel:
+                self._live_by_linkedid.pop(linked, None)
+        self._live_ext_peer.pop(other, None)
+        self._live_ext_started.pop(other, None)
+        try:
+            if self.ami is not None:
+                await self.ami.send_action(
+                    {"Action": "StopMixMonitor", "Channel": weak_channel}
+                )
+        except Exception:
+            logger.exception("StopMixMonitor failed while replacing %s", weak_channel)
+        try:
+            await weak_streamer.stop()
+        except Exception:
+            logger.exception("failed stopping weak live leg %s", weak_channel)
+        try:
+            await self._hub.end_call(weak_streamer.call.call_id)
+            await self._hub.remove_call(weak_streamer.call.call_id)
+        except Exception:
+            logger.debug("hub cleanup for weak leg failed", exc_info=True)
+        return weak_channel
 
     async def _stop_live(self, event: dict[str, str]) -> None:
         channel = event.get("Channel") or ""

@@ -1,4 +1,4 @@
-import { highlightLoose, mergeLoose } from "./loose-marks.js?v=2";
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import {
   goLogin,

@@ -675,6 +675,9 @@ mark.loose-word {
   vertical-align: middle;
   padding: 0;
 }
+.loose-keep {
+  margin-inline-start: 0.18rem;
+}
 .loose-approve:hover {
   background: rgba(61, 214, 198, 0.32);
 }

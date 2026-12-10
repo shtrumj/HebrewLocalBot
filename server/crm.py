@@ -860,6 +860,60 @@ def _call_row_score(row: dict) -> int:
     return score
 
 
+def _transcripts_compatible(left: str, right: str) -> bool:
+    """True when two bridge transcripts are the same conversation.
+
+    Live ASR and retranscribe split turns differently, so exact equality is too
+    strict — word overlap catches the anonymous SIP-* twin of an identified leg.
+    """
+    a = _bridge_transcript(left)
+    b = _bridge_transcript(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) < 8 or len(b) < 8:
+        return False
+    wa = {tok for tok in re.findall(r"[\wא-ת]+", a.lower()) if len(tok) > 1}
+    wb = {tok for tok in re.findall(r"[\wא-ת]+", b.lower()) if len(tok) > 1}
+    if not wa or not wb:
+        return False
+    overlap = len(wa & wb) / float(min(len(wa), len(wb)))
+    return overlap >= 0.45
+
+
+def _same_internal_bridge(row: dict, prev: dict) -> bool:
+    """Both CRM rows are the two MixMonitor legs of one internal call."""
+    if not _internal_extension(str(row.get("extension") or "")):
+        return False
+    if not _internal_extension(str(prev.get("extension") or "")):
+        return False
+    row_src = str(row.get("source_phone") or "").strip()
+    prev_src = str(prev.get("source_phone") or "").strip()
+    # Two fully identified external-looking rows stay separate.
+    if row_src and prev_src:
+        row_ext = re.sub(r"\D+", "", str(row.get("extension") or ""))
+        prev_ext = re.sub(r"\D+", "", str(prev.get("extension") or ""))
+        row_peer = re.sub(r"\D+", "", row_src)
+        prev_peer = re.sub(r"\D+", "", prev_src)
+        cross = (row_ext == prev_peer and prev_ext == row_peer) or (
+            row_ext == prev_peer or prev_ext == row_peer
+        )
+        if not cross:
+            return False
+    started = _parse_call_time(row.get("started_at"))
+    prev_started = _parse_call_time(prev.get("started_at"))
+    if (
+        started is None
+        or prev_started is None
+        or abs((started - prev_started).total_seconds()) > 3
+    ):
+        return False
+    return _transcripts_compatible(
+        str(row.get("transcript") or ""), str(prev.get("transcript") or "")
+    )
+
+
 def collapse_duplicate_calls(rows: list[dict]) -> list[dict]:
     """One card when both extensions of an internal call were stored."""
     kept: list[dict] = []
@@ -868,25 +922,9 @@ def collapse_duplicate_calls(rows: list[dict]) -> list[dict]:
         if len(text) < 8 or not _internal_extension(str(row.get("extension") or "")):
             kept.append(row)
             continue
-        started = _parse_call_time(row.get("started_at"))
         match_at = None
         for index, prev in enumerate(kept):
-            if _bridge_transcript(str(prev.get("transcript") or "")) != text:
-                continue
-            if not _internal_extension(str(prev.get("extension") or "")):
-                continue
-            # Both legs of one internal recording: one of them has no caller id.
-            # Two identified calls that happen to share wording stay separate.
-            if str(row.get("source_phone") or "").strip() and str(
-                prev.get("source_phone") or ""
-            ).strip():
-                continue
-            prev_started = _parse_call_time(prev.get("started_at"))
-            if (
-                started is None
-                or prev_started is None
-                or abs((started - prev_started).total_seconds()) > 3
-            ):
+            if not _same_internal_bridge(row, prev):
                 continue
             match_at = index
             break
