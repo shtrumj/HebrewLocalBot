@@ -470,6 +470,8 @@ class CallSummaryService:
         # One hangup speaker-split at a time — Metal cannot run two file ASRs.
         self._speaker_split_lock = asyncio.Lock()
         self._speaker_split_pending: set[str] = set()
+        self._speaker_split_inflight: set[str] = set()
+        self._speaker_split_by_call: dict[str, asyncio.Lock] = {}
         self._live_by_channel: dict[str, Any] = {}
         self._live_by_uniqueid: dict[str, str] = {}
         self._live_by_linkedid: dict[str, str] = {}
@@ -812,6 +814,7 @@ class CallSummaryService:
             call_id=safe_id,
             channel=channel,
             uniqueid=uniqueid,
+            linkedid=linkedid,
             # Store the remote party as caller for CRM/UI; local desk stays in channel.
             caller=parties.get("remote") or raw_caller,
             connected_line=raw_connected or parties.get("remote") or "",
@@ -1080,12 +1083,24 @@ class CallSummaryService:
             logger.exception("failed saving local call record for %s", ended.call_id)
             return True
 
+    def _speaker_lock_for(self, call_id: str) -> asyncio.Lock:
+        """One in-flight speaker-split/retranscribe job per call_id."""
+        lock = self._speaker_split_by_call.get(call_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._speaker_split_by_call[call_id] = lock
+        return lock
+
     def _enqueue_speaker_split(self, call_id: str) -> None:
         """Queue dual-leg retranscribe; survives brief GPU backlog."""
         cid = (call_id or "").strip()
         if not cid:
             return
+        if cid in self._speaker_split_inflight:
+            logger.info("speaker split already in flight for %s", cid)
+            return
         self._speaker_split_pending.add(cid)
+        self._speaker_split_inflight.add(cid)
         try:
             from server.voice_catalog import load_manifest, save_manifest
 
@@ -1099,70 +1114,80 @@ class CallSummaryService:
         )
 
     async def _separate_speakers(self, call_id: str) -> None:
-        """Transcribe both MixMonitor legs and store speaker turns on this call."""
+        """Transcribe both MixMonitor legs and store speaker turns on this call.
+
+        Jobs are keyed 1:1 by call_id. Retranscribe may only import another
+        catalog when Linkedid/identity proof succeeds inside voice_catalog.
+        """
         cid = (call_id or "").strip()
         if not cid:
             return
-        async with self._speaker_split_lock:
-            last_exc: Exception | None = None
-            result: dict[str, Any] | None = None
-            for attempt in range(1, 4):
-                try:
-                    from server.call_summary import retranscribe_call
+        try:
+            async with self._speaker_lock_for(cid):
+                async with self._speaker_split_lock:
+                    last_exc: Exception | None = None
+                    result: dict[str, Any] | None = None
+                    for attempt in range(1, 4):
+                        try:
+                            from server.call_summary import retranscribe_call
 
-                    result = await asyncio.to_thread(retranscribe_call, cid)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    logger.warning(
-                        "speaker split attempt %d/3 failed for %s: %s",
-                        attempt,
+                            result = await asyncio.to_thread(retranscribe_call, cid)
+                            last_exc = None
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            logger.warning(
+                                "speaker split attempt %d/3 failed for %s: %s",
+                                attempt,
+                                cid,
+                                exc,
+                            )
+                            await asyncio.sleep(0.8 * attempt)
+                    if last_exc is not None or result is None:
+                        logger.error(
+                            "speaker split failed for %s after retries",
+                            cid,
+                            exc_info=last_exc,
+                        )
+                        # Still try Gemini + Tika on whatever transcript we already saved.
+                        await self._auto_gemini_and_tika(cid)
+                        return
+                    speakers = {
+                        str(s)
+                        for s in (result.get("speakers") or [])
+                        if str(s) in {"agent", "caller"}
+                    }
+                    await self._hub.apply_retranscript(
                         cid,
-                        exc,
+                        text=result.get("text") or "",
+                        segments=list(result.get("segments") or []),
+                        audio=result.get("audio") or {},
                     )
-                    await asyncio.sleep(0.8 * attempt)
-            if last_exc is not None or result is None:
-                logger.error(
-                    "speaker split failed for %s after retries",
-                    cid,
-                    exc_info=last_exc,
-                )
-                # Still try Gemini + Tika on whatever transcript we already saved.
-                await self._auto_gemini_and_tika(cid)
-                return
-            speakers = {
-                str(s)
-                for s in (result.get("speakers") or [])
-                if str(s) in {"agent", "caller"}
-            }
-            await self._hub.apply_retranscript(
-                cid,
-                text=result.get("text") or "",
-                segments=list(result.get("segments") or []),
-                audio=result.get("audio") or {},
-            )
-            self._speaker_split_pending.discard(cid)
-            try:
-                from server.voice_catalog import load_manifest, save_manifest
+                    self._speaker_split_pending.discard(cid)
+                    try:
+                        from server.voice_catalog import load_manifest, save_manifest
 
-                man = load_manifest(cid) or {}
-                save_manifest(
-                    cid,
-                    {
-                        **man,
-                        "speaker_split_pending": False,
-                        "speakers": sorted(speakers) or list(result.get("speakers") or []),
-                    },
-                )
-            except Exception:
-                logger.debug("clear speaker_split_pending failed", exc_info=True)
-            logger.info(
-                "speaker split saved %s speakers=%s",
-                cid,
-                result.get("speakers"),
-            )
-            await self._auto_gemini_and_tika(cid)
+                        man = load_manifest(cid) or {}
+                        save_manifest(
+                            cid,
+                            {
+                                **man,
+                                "speaker_split_pending": False,
+                                "speakers": sorted(speakers)
+                                or list(result.get("speakers") or []),
+                            },
+                        )
+                    except Exception:
+                        logger.debug("clear speaker_split_pending failed", exc_info=True)
+                    logger.info(
+                        "speaker split saved %s speakers=%s",
+                        cid,
+                        result.get("speakers"),
+                    )
+                    await self._auto_gemini_and_tika(cid)
+        finally:
+            self._speaker_split_inflight.discard(cid)
+            self._speaker_split_pending.discard(cid)
 
     async def _auto_gemini_and_tika(self, call_id: str) -> None:
         """After a call is stored: Gemini 3-line summary → Tika open-ticket enrich."""

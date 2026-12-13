@@ -825,12 +825,25 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     )
 
     set_retranscribe_progress(call_id, percent=8, message="מאתר ערוצי שיחה…")
+    from server.voice_catalog import empty_recorded_side_leg, save_manifest
+
+    # MixMonitor wrote a zero-byte caller side → never hunt foreign catalogs via
+    # bridge_partner. dual_legs still needs Linkedid/identity proof inside
+    # voice_catalog (mix-only catalogs without a caller file are OK).
+    if empty_recorded_side_leg(call_id, "caller") and not man.get("missing_caller_leg"):
+        man = {**man, "missing_caller_leg": True}
+        save_manifest(call_id, man)
+        logger.info(
+            "retranscribe %s: empty caller leg — partner glue disabled",
+            call_id,
+        )
     keepers, echoes = partition_legs(call_id)
     if not keepers:
         mixed = audio_path(call_id, "mixed")
         if mixed is None or not mixed.exists():
             raise FileNotFoundError(f"no local audio for call {call_id}")
         keepers = [("mixed", mixed)]
+    # No soft-fallback to a nearby catalog; bridging is identity/Linkedid gated.
     dual = bridge_dual_legs(call_id) if len(keepers) == 1 else None
     partner = None if dual else (bridge_partner(call_id) if len(keepers) == 1 else None)
 

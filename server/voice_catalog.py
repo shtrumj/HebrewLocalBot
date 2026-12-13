@@ -54,6 +54,55 @@ def bridge_identity_tokens(man: dict[str, Any] | None) -> set[str]:
     return tokens
 
 
+def manifest_linkedid(man: dict[str, Any] | None) -> str:
+    man = man or {}
+    return str(man.get("linkedid") or man.get("Linkedid") or "").strip()
+
+
+def bridge_catalogs_related(
+    our_man: dict[str, Any] | None,
+    other_man: dict[str, Any] | None,
+) -> bool:
+    """True only with Linkedid equality or shared phone/extension identity.
+
+    Time proximity alone is never enough — that glued unrelated concurrent
+    desk calls when one MixMonitor leg was empty.
+    """
+    our_lid = manifest_linkedid(our_man)
+    other_lid = manifest_linkedid(other_man)
+    if our_lid and other_lid and our_lid == other_lid:
+        return True
+    our_ids = bridge_identity_tokens(our_man)
+    other_ids = bridge_identity_tokens(other_man)
+    return bool(our_ids and other_ids and (our_ids & other_ids))
+
+
+def missing_side_leg(call_id: str, kind: str = "caller") -> bool:
+    """True when a MixMonitor side file never received meaningful audio."""
+    if kind not in {"caller", "agent", "mixed"}:
+        return True
+    base = catalog_dir(call_id)
+    pcm = base / f"{kind}.pcm"
+    wav = audio_path(call_id, kind)
+    pcm_empty = (not pcm.exists()) or pcm.stat().st_size < 1000
+    wav_empty = wav is None or (not wav.exists()) or wav.stat().st_size < 1000
+    return pcm_empty and wav_empty
+
+
+def empty_recorded_side_leg(call_id: str, kind: str = "caller") -> bool:
+    """True when MixMonitor created a side PCM that stayed empty/tiny.
+
+    Distinct from a mix-only catalog that never had a caller file at all —
+    those may still dual-bridge via Linkedid/identity.
+    """
+    if kind not in {"caller", "agent", "mixed"}:
+        return False
+    pcm = catalog_dir(call_id) / f"{kind}.pcm"
+    if not pcm.exists():
+        return False
+    return pcm.stat().st_size < 1000
+
+
 def catalog_dir(call_id: str) -> Path:
     """Resolved call folder (archived storage_path or local staging)."""
     from server.storage import resolve_call_dir
@@ -451,18 +500,14 @@ def find_same_mix(call_id: str, *, window_s: float = 3.0) -> Optional[str]:
             if signals_match(primary, samples, sample_rate=rate):
                 matched = True
         if not matched:
-            # Metadata fallback: the anonymous SIP-* leg shares the desk pair.
-            other_ids = bridge_identity_tokens(other)
+            # Metadata fallback only with Linkedid or shared identity proof —
+            # never "same desk, nearby time" alone (glues concurrent external calls).
             other_channel_ext = _internal_desk_token(
                 extension_from_channel(str(other.get("channel") or ""))
             )
             if our_channel_ext and other_channel_ext and our_channel_ext == other_channel_ext:
                 matched = False
-            elif our_ids and other_ids and (our_ids & other_ids):
-                matched = True
-            elif our_channel_ext and our_channel_ext in other_ids:
-                matched = True
-            elif other_channel_ext and other_channel_ext in our_ids:
+            elif bridge_catalogs_related(man, other):
                 matched = True
         if not matched:
             continue
@@ -593,11 +638,18 @@ def bridge_partner(call_id: str) -> Optional[dict[str, Any]]:
 
     Returns the sibling leg that is not a copy of our audio, with the offset
     that places its timestamps on our timeline.
+
+    Requires Linkedid equality or shared phone/extension identity. Never picks
+    the "most dissimilar" overlapping call — that mixed concurrent desk calls.
     """
     keepers, _echoes = partition_legs(call_id)
     if len(keepers) != 1 or not CATALOG_ROOT.exists():
         return None
-    started = _parse_started((load_manifest(call_id) or {}).get("started_at"))
+    man = load_manifest(call_id) or {}
+    # MixMonitor wrote a zero-byte caller.pcm — never hunt foreign catalogs.
+    if man.get("missing_caller_leg") or empty_recorded_side_leg(call_id, "caller"):
+        return None
+    started = _parse_started(man.get("started_at"))
     if started is None:
         return None
     primary, rate = read_wav_f32(keepers[0][1])
@@ -610,7 +662,10 @@ def bridge_partner(call_id: str) -> Optional[dict[str, Any]]:
             continue
         if not (folder / "manifest.json").exists():
             continue
-        other_started = _parse_started((load_manifest(folder.name) or {}).get("started_at"))
+        other_man = load_manifest(folder.name) or {}
+        if not bridge_catalogs_related(man, other_man):
+            continue
+        other_started = _parse_started(other_man.get("started_at"))
         if other_started is None:
             continue
         delta = (other_started - started).total_seconds()
@@ -628,8 +683,7 @@ def bridge_partner(call_id: str) -> Optional[dict[str, Any]]:
             rms = float(np.sqrt(np.mean(np.square(window))))
             if rms < 40:
                 continue
-            # The mix of the sibling is still mostly our own voice. Prefer the
-            # leg that shares the least audio with us.
+            # Among proven siblings, prefer the leg that is not our own voice.
             corr = best_lag_correlation(primary, aligned, sample_rate=rate)
             key = (corr, -rms)
             if best_key is None or key < best_key:
@@ -659,8 +713,6 @@ def bridge_dual_legs(call_id: str) -> Optional[dict[str, Any]]:
     primary, rate = read_wav_f32(keepers[0][1])
     if primary.size < rate:
         return None
-    our_ids = bridge_identity_tokens(man)
-
     best: Optional[dict[str, Any]] = None
     best_key: Optional[tuple] = None
     for folder in CATALOG_ROOT.iterdir():
@@ -669,6 +721,8 @@ def bridge_dual_legs(call_id: str) -> Optional[dict[str, Any]]:
         if not (folder / "manifest.json").exists():
             continue
         other_man = load_manifest(folder.name) or {}
+        if not bridge_catalogs_related(man, other_man):
+            continue
         other_started = _parse_started(other_man.get("started_at"))
         if other_started is None:
             continue
@@ -691,14 +745,15 @@ def bridge_dual_legs(call_id: str) -> Optional[dict[str, Any]]:
         a_rms = float(np.sqrt(np.mean(np.square(agent_al[: min(agent_al.size, rate * 30)]))))
         if c_rms < 40 or a_rms < 40:
             continue
-        other_ids = bridge_identity_tokens(other_man)
-        id_hit = 1 if (our_ids and other_ids and our_ids & other_ids) else 0
-        # Mix/mono correlation is often weak; phone or extension+time is the key.
+        lid_hit = 1 if (
+            manifest_linkedid(man)
+            and manifest_linkedid(man) == manifest_linkedid(other_man)
+        ) else 0
         corr = max(
             best_lag_correlation(primary, caller_al, sample_rate=rate),
             best_lag_correlation(primary, agent_al, sample_rate=rate),
         )
-        key = (id_hit, corr, -abs(delta), c_rms + a_rms)
+        key = (lid_hit, corr, -abs(delta), c_rms + a_rms)
         if best_key is None or key > best_key:
             best_key = key
             best = {
@@ -711,11 +766,7 @@ def bridge_dual_legs(call_id: str) -> Optional[dict[str, Any]]:
                 "mixed_path": keepers[0][1],
                 "local_kind": keepers[0][0],
             }
-    # Require an identity match or at least a modest audio link so random
-    # overlapping calls are not glued together.
     if best is None or best_key is None:
-        return None
-    if best_key[0] < 1 and best_key[1] < 0.08:
         return None
     return best
 

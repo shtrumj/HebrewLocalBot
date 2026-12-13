@@ -1359,18 +1359,73 @@ function partyLabel(call) {
   return alias || "לקוח לא מזוהה";
 }
 
+function tikaStatusLabel(status) {
+  const raw = String(status || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (["close", "closed", "סגורה", "סגור"].includes(raw)) return "סגורה";
+  if (["in_progress", "in-progress", "progress", "בטיפול"].includes(raw))
+    return "בטיפול";
+  if (["open", "פתוחה", "פתוח"].includes(raw)) return "פתוחה";
+  return String(status || "").trim();
+}
+
+function tikaTicketIsClosed(ticket) {
+  const raw = String(ticket?.status || "").trim().toLowerCase();
+  return ["close", "closed", "סגורה", "סגור"].includes(raw);
+}
+
+function tikaCollectTickets(tika) {
+  const buckets = [
+    tika?.open_tickets,
+    tika?.candidates,
+    tika?.tickets,
+    tika?.closed_tickets,
+    tika?.recent_tickets,
+  ];
+  const byId = new Map();
+  for (const group of buckets) {
+    if (!Array.isArray(group)) continue;
+    for (const ticket of group) {
+      if (!ticket || typeof ticket !== "object") continue;
+      const id = ticket.id != null ? String(ticket.id) : "";
+      if (!id) continue;
+      const prev = byId.get(id);
+      if (!prev) {
+        byId.set(id, { ...ticket });
+        continue;
+      }
+      // Prefer richer issue/status when merging duplicate ids.
+      byId.set(id, {
+        ...prev,
+        ...ticket,
+        issue: ticket.issue || prev.issue,
+        status: ticket.status || prev.status,
+      });
+    }
+  }
+  return [...byId.values()];
+}
+
 function tikaTicketBadge(c) {
   const tika = c?.tika && typeof c.tika === "object" ? c.tika : null;
   if (!tika) return "";
+  const all = tikaCollectTickets(tika);
   const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
   if (tika.linked && linked.length) {
     const first = linked[0];
     const label = first?.id != null ? `#${first.id}` : "קריאה";
-    return `<span class="badge pos" title="${escapeHtml(first?.issue || "")}">Tika ${escapeHtml(String(label))}</span>`;
+    const st = tikaStatusLabel(first?.status);
+    return `<span class="badge pos" title="${escapeHtml(first?.issue || "")}">Tika ${escapeHtml(String(label))}${st ? ` · ${escapeHtml(st)}` : ""}</span>`;
   }
-  const candidates = Array.isArray(tika.candidates) ? tika.candidates : [];
-  if (candidates.length) {
-    return `<span class="badge neu">Tika ${candidates.length} מועמדות</span>`;
+  const closed = all.filter(tikaTicketIsClosed);
+  if (closed.length) {
+    const first = closed[0];
+    const label = first?.id != null ? `#${first.id}` : "קריאה";
+    return `<span class="badge neu" title="${escapeHtml(first?.issue || "")}">Tika ${escapeHtml(String(label))} · סגורה</span>`;
+  }
+  const openish = all.filter((t) => !tikaTicketIsClosed(t));
+  if (openish.length) {
+    return `<span class="badge neu">Tika ${openish.length} מועמדות</span>`;
   }
   if (tika.id != null) {
     return `<span class="badge neu">Tika נשמר</span>`;
@@ -1383,11 +1438,12 @@ function renderCallTika(call) {
   const tika = call?.tika && typeof call.tika === "object" ? call.tika : null;
   const reminder =
     tika?.reminder && typeof tika.reminder === "object" ? tika.reminder : null;
+  const allTickets = tikaCollectTickets(tika);
   if (
     !tika ||
     (tika.id == null &&
       !tika.linked &&
-      !(tika.candidates || []).length &&
+      !allTickets.length &&
       !reminder)
   ) {
     callDetailTika.hidden = true;
@@ -1395,7 +1451,10 @@ function renderCallTika(call) {
     return;
   }
   const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
-  const candidates = Array.isArray(tika.candidates) ? tika.candidates : [];
+  const linkedIds = new Set(linked.map((t) => String(t?.id ?? "")));
+  const openish = allTickets.filter((t) => !tikaTicketIsClosed(t));
+  const closed = allTickets.filter(tikaTicketIsClosed);
+  const candidates = openish.filter((t) => !linkedIds.has(String(t.id)));
   const who = [tika.customer_name, tika.first_name, tika.last_name]
     .map((part) => String(part || "").trim())
     .filter(Boolean);
@@ -1410,10 +1469,13 @@ function renderCallTika(call) {
         <ul>
           ${items
             .map((t) => {
-              const issue = escapeHtml(String(t.issue || t.status || ""));
+              const issue = escapeHtml(String(t.issue || ""));
               const id = t.id != null ? `#${escapeHtml(String(t.id))}` : "";
-              const status = t.status ? ` · ${escapeHtml(String(t.status))}` : "";
-              return `<li><span dir="ltr">${id}</span>${status}${issue ? ` — ${issue}` : ""}</li>`;
+              const status = tikaStatusLabel(t.status);
+              const statusBit = status
+                ? ` · ${escapeHtml(status)}`
+                : "";
+              return `<li><span dir="ltr">${id}</span>${statusBit}${issue ? ` — ${issue}` : ""}</li>`;
             })
             .join("")}
         </ul>
@@ -1447,31 +1509,28 @@ function renderCallTika(call) {
         </ul>
       </div>`
     : "";
+  const linkNote = tika.linked
+    ? "מקושר לקריאה"
+    : closed.length && !linked.length
+      ? "נשמר · יש קריאות סגורות"
+      : "נשמר ללא קישור";
   callDetailTika.hidden = false;
   callDetailTika.innerHTML = `
     <div class="tika-head">
       <strong>Tika CRM</strong>
-      <span>${tika.linked ? "מקושר לקריאה" : "נשמר ללא קישור"}</span>
+      <span>${linkNote}</span>
       ${person ? `<span>${person}</span>` : ""}
       ${listen}
     </div>
     ${ticketList(linked, "קריאות מקושרות")}
-    ${
-      !linked.length
-        ? ticketList(candidates, "קריאות פתוחות (מועמדות)")
-        : candidates.length > linked.length
-          ? ticketList(
-              candidates.filter(
-                (c) => !linked.some((l) => String(l.id) === String(c.id))
-              ),
-              "מועמדות נוספות"
-            )
-          : ""
-    }
+    ${ticketList(
+      !linked.length ? openish : candidates,
+      !linked.length ? "קריאות פתוחות / בטיפול (מועמדות)" : "מועמדות נוספות"
+    )}
+    ${ticketList(closed, "קריאות סגורות")}
     ${reminderBlock}
   `;
 }
-
 function callDayKey(value) {
   if (value == null || value === "") return "";
   const dt = new Date(String(value).trim());
@@ -1933,11 +1992,14 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
     if (callDetailRetranscribeStatus) {
       const tika = payload.tika || {};
       const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
+      const closed = tikaCollectTickets(tika).filter(tikaTicketIsClosed);
       const tikaNote = tika.linked
         ? ` · Tika קריאה #${linked[0]?.id ?? "?"}`
-        : tika.id != null
-          ? " · נשלח ל-Tika"
-          : "";
+        : closed.length
+          ? ` · Tika קריאה סגורה #${closed[0]?.id ?? "?"}`
+          : tika.id != null
+            ? " · נשלח ל-Tika"
+            : "";
       if (payload.skipped) {
         callDetailRetranscribeStatus.textContent = `כבר יש סיכום לשיחה.${tikaNote}`;
       } else if (payload.provider === "fallback") {

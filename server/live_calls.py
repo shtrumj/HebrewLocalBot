@@ -64,6 +64,7 @@ class LiveCallState:
     call_id: str
     channel: str
     uniqueid: str
+    linkedid: str = ""
     caller: str = ""
     connected_line: str = ""
     remote_file: str = ""
@@ -104,6 +105,7 @@ class LiveCallHub:
             "call_id": call.call_id,
             "channel": call.channel,
             "uniqueid": call.uniqueid,
+            "linkedid": call.linkedid,
             "caller": call.caller,
             "connected_line": call.connected_line,
             "started_at": call.started_at,
@@ -378,6 +380,7 @@ class LiveCallStreamer:
                 "connected_line": call.connected_line,
                 "started_at": call.started_at,
                 "uniqueid": call.uniqueid,
+                "linkedid": call.linkedid,
                 "share_uuid": new_share_uuid(),
             },
         )
@@ -501,6 +504,14 @@ class LiveCallStreamer:
         except Exception:
             logger.debug("loose context on live call failed", exc_info=True)
         save_segments(self.call.call_id, self.call.segments)
+        # Mark empty MixMonitor sides so offline ASR never hunts foreign catalogs.
+        missing_caller = False
+        try:
+            from server.voice_catalog import empty_recorded_side_leg
+
+            missing_caller = empty_recorded_side_leg(self.call.call_id, "caller")
+        except Exception:
+            missing_caller = False
         save_manifest(
             self.call.call_id,
             {
@@ -510,6 +521,8 @@ class LiveCallStreamer:
                 "connected_line": self.call.connected_line,
                 "started_at": self.call.started_at,
                 "uniqueid": self.call.uniqueid,
+                "linkedid": self.call.linkedid,
+                "missing_caller_leg": missing_caller,
                 "text": self.call.final_text or self.call.partial_text,
                 "audio": self.call.audio,
                 "speakers": sorted(

@@ -23,6 +23,7 @@ def test_upsample_doubles_samples():
 
 def test_delayed_copy_is_one_signal_and_bridge_partner_is_the_other(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path)
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path)
     from server.voice_catalog import (
         assign_speakers_by_energy,
         bridge_partner,
@@ -50,13 +51,28 @@ def test_delayed_copy_is_one_signal_and_bridge_partner_is_the_other(tmp_path: Pa
     local = catalog_dir("local-209")
     write_wav_pcm16(local / "caller.wav", pcm(voice))
     write_wav_pcm16(local / "mixed.wav", pcm(delayed))
-    save_manifest("local-209", {"started_at": "2026-12-07T09:12:18+00:00"})
+    save_manifest(
+        "local-209",
+        {
+            "started_at": "2026-12-07T09:12:18+00:00",
+            "caller": "209",
+            "connected_line": "0523797971",
+            "linkedid": "bridge-209-012",
+        },
+    )
 
     silence = np.zeros(rate * 15, dtype=np.float32)
     sibling = catalog_dir("trunk-012")
     write_wav_pcm16(sibling / "agent.wav", pcm(np.concatenate([silence, voice])))
     write_wav_pcm16(sibling / "caller.wav", pcm(np.concatenate([silence, other])))
-    save_manifest("trunk-012", {"started_at": "2026-12-07T09:12:03+00:00"})
+    save_manifest(
+        "trunk-012",
+        {
+            "started_at": "2026-12-07T09:12:03+00:00",
+            "caller": "0523797971",
+            "linkedid": "bridge-209-012",
+        },
+    )
 
     partner = bridge_partner("local-209")
     assert partner is not None
@@ -299,6 +315,7 @@ def test_delayed_copy_is_one_signal_and_bridge_partner_is_the_other(tmp_path: Pa
 
 def test_repair_truncated_mix_rebuilds_full_length(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path)
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path)
     call_id = "call-cut"
     base = catalog_dir(call_id)
     rate = 16_000
@@ -312,6 +329,84 @@ def test_repair_truncated_mix_rebuilds_full_length(tmp_path: Path, monkeypatch):
     mixed = np.frombuffer((base / "mixed.pcm").read_bytes(), dtype="<i2")
     assert mixed.size == caller.size
     assert (base / "mixed.wav").exists()
+
+
+def test_bridge_partner_rejects_unrelated_overlapping_call(tmp_path: Path, monkeypatch):
+    """Empty caller + concurrent desk call must NOT glue foreign audio."""
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path)
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path)
+    from server.voice_catalog import bridge_partner, catalog_dir, save_manifest, write_wav_pcm16
+
+    rate = 16_000
+    rng = np.random.default_rng(1)
+    kernel = np.ones(2000, dtype=np.float32) / 2000
+    voice_a = np.convolve(rng.normal(0, 1, rate * 6).astype(np.float32), kernel, mode="same") * 8000
+    voice_b = np.convolve(rng.normal(0, 1, rate * 6).astype(np.float32), kernel, mode="same") * 8000
+
+    def pcm(samples: np.ndarray) -> bytes:
+        return samples.astype("<i2").tobytes()
+
+    # Call A: agent≈mixed, empty caller.pcm (the production failure mode).
+    a_id, b_id = "mix-guard-a", "mix-guard-b"
+    a = catalog_dir(a_id)
+    write_wav_pcm16(a / "agent.wav", pcm(voice_a))
+    write_wav_pcm16(a / "mixed.wav", pcm(voice_a))
+    (a / "caller.pcm").write_bytes(b"")
+    save_manifest(
+        a_id,
+        {
+            "started_at": "2026-12-13T12:58:51+00:00",
+            "caller": "0526292200",
+            "connected_line": "0526292200",
+            "channel": "SIP/201-000038be",
+            "uniqueid": a_id,
+            "linkedid": a_id,
+        },
+    )
+
+    # Unrelated concurrent call B on another desk (slightly earlier, padded).
+    silence = np.zeros(rate * 2, dtype=np.float32)
+    b = catalog_dir(b_id)
+    write_wav_pcm16(b / "caller.wav", pcm(np.concatenate([silence, voice_b])))
+    write_wav_pcm16(b / "agent.wav", pcm(np.concatenate([silence, voice_b * 0.5])))
+    save_manifest(
+        b_id,
+        {
+            "started_at": "2026-12-13T12:58:49+00:00",
+            "caller": "207",
+            "connected_line": "207",
+            "channel": "SIP/200-000038bd",
+            "uniqueid": b_id,
+            "linkedid": b_id,
+        },
+    )
+
+    assert bridge_partner(a_id) is None
+
+    # Same Linkedid + shared phone, with a real single local keeper → partner OK.
+    (a / "caller.pcm").unlink(missing_ok=True)
+    save_manifest(
+        a_id,
+        {
+            "started_at": "2026-12-13T12:58:51+00:00",
+            "caller": "0526292200",
+            "channel": "SIP/201-000038be",
+            "linkedid": "shared-bridge-1",
+            "missing_caller_leg": False,
+        },
+    )
+    save_manifest(
+        b_id,
+        {
+            "started_at": "2026-12-13T12:58:49+00:00",
+            "caller": "0526292200",
+            "channel": "SIP/012-000038bf",
+            "linkedid": "shared-bridge-1",
+        },
+    )
+    partner = bridge_partner(a_id)
+    assert partner is not None
+    assert partner["call_id"] == b_id
 
 
 def test_is_monitorable_channel():

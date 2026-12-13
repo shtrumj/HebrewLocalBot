@@ -9,12 +9,31 @@ from server.tika_contacts import (
     enrich_calls_from_tika,
     external_phone,
     identity_from_matches,
+    normalize_tika_tickets,
     push_call_summary,
     push_reminder_for_call,
     push_summary_for_call,
     push_ticket_reminder,
     remind_at_from_event,
 )
+
+
+def test_normalize_tika_tickets_keeps_closed_visible():
+    normalized = normalize_tika_tickets(
+        {
+            "linked": False,
+            "open_tickets": [],
+            "candidates": [
+                {"id": 100, "status": "in_progress", "issue": "פתוח"},
+                {"id": 9471, "status": "closed", "issue": "צבי רענן"},
+            ],
+            "closed_tickets": [],
+        }
+    )
+    assert [t["id"] for t in normalized["candidates"]] == [100]
+    assert normalized["closed_tickets"][0]["id"] == 9471
+    assert {t["id"] for t in normalized["tickets"]} == {100, 9471}
+
 
 
 def test_one_contact_is_the_person_and_the_company():

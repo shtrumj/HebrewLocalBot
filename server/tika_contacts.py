@@ -464,6 +464,82 @@ def push_ticket_reminder(
     return data if isinstance(data, dict) else None
 
 
+_CLOSED_STATUSES = frozenset({"close", "closed", "סגורה", "סגור"})
+_OPENISH_STATUSES = frozenset(
+    {"open", "in_progress", "in-progress", "progress", "פתוחה", "פתוח", "בטיפול"}
+)
+
+
+def _ticket_status(raw: Any) -> str:
+    return str(raw or "").strip().lower()
+
+
+def _is_closed_ticket(ticket: dict[str, Any]) -> bool:
+    return _ticket_status(ticket.get("status")) in _CLOSED_STATUSES
+
+
+def normalize_tika_tickets(payload: dict[str, Any]) -> dict[str, Any]:
+    """Split / merge ticket lists so closed tickets stay visible in the UI.
+
+    Accepts ``open_tickets``, ``candidates``, ``tickets``, ``closed_tickets``,
+    and ``recent_tickets``. Closed statuses are moved into ``closed_tickets``
+    while open / in_progress stay in ``open_tickets`` / ``candidates``.
+    """
+    out = dict(payload or {})
+    buckets = (
+        out.get("open_tickets"),
+        out.get("candidates"),
+        out.get("tickets"),
+        out.get("closed_tickets"),
+        out.get("recent_tickets"),
+    )
+    by_id: dict[str, dict[str, Any]] = {}
+    for group in buckets:
+        if not isinstance(group, list):
+            continue
+        for item in group:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            key = str(item["id"])
+            prev = by_id.get(key) or {}
+            by_id[key] = {
+                **prev,
+                **item,
+                "issue": item.get("issue") or prev.get("issue") or "",
+                "status": item.get("status") or prev.get("status") or "",
+            }
+    openish: list[dict[str, Any]] = []
+    closed: list[dict[str, Any]] = []
+    for ticket in by_id.values():
+        status = _ticket_status(ticket.get("status"))
+        if status in _CLOSED_STATUSES or (
+            status and status not in _OPENISH_STATUSES and "close" in status
+        ):
+            closed.append(ticket)
+        else:
+            openish.append(ticket)
+    openish.sort(key=lambda t: int(t["id"]) if str(t.get("id")).isdigit() else 0, reverse=True)
+    closed.sort(key=lambda t: int(t["id"]) if str(t.get("id")).isdigit() else 0, reverse=True)
+    # Preserve linked open_tickets order when Tika already chose winners.
+    linked_raw = out.get("open_tickets") if isinstance(out.get("open_tickets"), list) else []
+    linked_ids = {
+        str(item.get("id"))
+        for item in linked_raw
+        if isinstance(item, dict) and item.get("id") is not None and not _is_closed_ticket(item)
+    }
+    linked = [t for t in openish if str(t.get("id")) in linked_ids] or [
+        t for t in openish if out.get("linked") and len(openish) == 1
+    ]
+    candidates = list(openish)
+    out["open_tickets"] = linked if out.get("linked") else [
+        t for t in linked_raw if isinstance(t, dict) and not _is_closed_ticket(t)
+    ]
+    out["candidates"] = candidates
+    out["closed_tickets"] = closed
+    out["tickets"] = [*openish, *closed]
+    return out
+
+
 def store_call_tika(
     call_id: str,
     payload: dict[str, Any],
@@ -476,7 +552,7 @@ def store_call_tika(
 
     ensure_db(path)
     cid = (call_id or "").strip()
-    stored = dict(payload or {})
+    stored = normalize_tika_tickets(dict(payload or {}))
     if merge:
         with connect(path) as conn:
             row = conn.execute(
@@ -494,7 +570,13 @@ def store_call_tika(
         # Nested reminder object replaces rather than deep-merging lists.
         if "reminder" in stored:
             merged["reminder"] = stored["reminder"]
-        stored = merged
+        # Keep previously known closed tickets when a fresh push returns none.
+        for key in ("closed_tickets", "tickets", "candidates", "open_tickets"):
+            old = existing.get(key) if isinstance(existing.get(key), list) else []
+            new = merged.get(key) if isinstance(merged.get(key), list) else []
+            if old and not new and key == "closed_tickets":
+                merged[key] = old
+        stored = normalize_tika_tickets(merged)
     stored["pushed_at"] = _now()
     with connect(path) as conn:
         conn.execute(
