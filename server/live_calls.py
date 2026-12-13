@@ -301,7 +301,11 @@ class LiveCallStreamer:
         language: str = DEFAULT_LANGUAGE,
         model: str = MODEL,
     ) -> None:
-        from server.asr_enhance import build_initial_prompt, crm_lexicon
+        from server.asr_enhance import (
+            build_initial_prompt,
+            crm_lexicon,
+            is_desk_opener_call,
+        )
         from server.voice_catalog import catalog_dir, save_manifest
 
         self.call = call
@@ -348,8 +352,6 @@ class LiveCallStreamer:
         if customer_name and customer_name not in lexicon:
             lexicon = [customer_name, *lexicon]
         self._session.known_terms = lexicon
-        from server.asr_enhance import is_desk_opener_call
-
         # Desk channel (e.g. SIP/209) answering outside or internal — opens "טרוט שלום".
         desk_opener = is_desk_opener_call(
             channel=call.channel,

@@ -111,11 +111,20 @@ def test_trot_shalom_greeting_repair():
 
 
 def test_tiru_et_shalom_is_trott_greeting():
-    # Common Whisper garble on internal-extension desk openers.
+    # Common Whisper garble on desk-extension openers.
+    from server.asr_enhance import is_desk_opener_call, repair_desk_greeting
+
     fixed = enhance_transcript("תראו את שלום", use_bert=False)
     assert fixed == "טרוט שלום"
     fixed2 = enhance_transcript("תראה את שלום, מה נשמע?", use_bert=False)
     assert fixed2.startswith("טרוט שלום")
+    assert repair_desk_greeting("תראו את שלום — תראו שלום") == "טרוט שלום"
+    # Outside caller answered on desk SIP/209 still counts as desk opener.
+    assert is_desk_opener_call(
+        channel="SIP/209-00003904",
+        caller="0559461215",
+        connected_line="0559461215",
+    )
 
 
 def test_ma_nishma_not_ma_shalom():

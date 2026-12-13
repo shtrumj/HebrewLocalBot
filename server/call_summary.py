@@ -1054,26 +1054,25 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
 
         for turn in turns:
-            turn["text"] = enhance_transcript(
-                turn["text"], language=language, use_bert=False, lexicon=lexicon
+            turn["text"] = repair_desk_greeting(
+                enhance_transcript(
+                    turn["text"], language=language, use_bert=False, lexicon=lexicon
+                )
             )
-            if desk_opener:
-                turn["text"] = repair_desk_greeting(turn["text"])
         use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
         if use_bert and turns:
             turns = polish_segments_with_context(turns, language=language)
         turns = retroactive_name_repair(turns, extra_terms=lexicon)
-        if desk_opener:
-            for turn in turns:
-                turn["text"] = repair_desk_greeting(turn.get("text") or "")
+        for turn in turns:
+            turn["text"] = repair_desk_greeting(turn.get("text") or "")
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
 
     segments: list[dict[str, Any]] = []
     for turn in turns:
-        turn_text = collapse_laughter((turn.get("text") or "").strip())
-        if desk_opener:
-            turn_text = repair_desk_greeting(turn_text)
+        turn_text = repair_desk_greeting(
+            collapse_laughter((turn.get("text") or "").strip())
+        )
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
         segments.append(
@@ -1089,7 +1088,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     if not segments:
         # No word times: keep one block per leg so the call is not blank.
         for speaker, result in leg_results.items():
-            text = (result.get("text") or "").strip()
+            text = repair_desk_greeting((result.get("text") or "").strip())
             if not text:
                 continue
             segments.append(
@@ -1166,6 +1165,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             "processing_ms": total_ms,
             "audio_seconds": total_audio,
             "initial_prompt": prompt,
+            "desk_opener": bool(desk_opener),
             "mode": "dual-leg" if len(sources) > 1 else sources[0]["speaker"],
             "legs_swapped": bool(relabel),
             "bridge_partner": (
