@@ -1381,7 +1381,15 @@ function tikaTicketBadge(c) {
 function renderCallTika(call) {
   if (!callDetailTika) return;
   const tika = call?.tika && typeof call.tika === "object" ? call.tika : null;
-  if (!tika || (tika.id == null && !tika.linked && !(tika.candidates || []).length)) {
+  const reminder =
+    tika?.reminder && typeof tika.reminder === "object" ? tika.reminder : null;
+  if (
+    !tika ||
+    (tika.id == null &&
+      !tika.linked &&
+      !(tika.candidates || []).length &&
+      !reminder)
+  ) {
     callDetailTika.hidden = true;
     callDetailTika.innerHTML = "";
     return;
@@ -1416,6 +1424,29 @@ function renderCallTika(call) {
     /^https?:\/\//i.test(tika.recording_url)
       ? `<a class="tika-listen" href="${escapeHtml(tika.recording_url)}" target="_blank" rel="noopener">האזנה לשיחה</a>`
       : "";
+  const reminderBlock = reminder
+    ? `<div class="tika-block">
+        <strong>תזכורת Tika${
+          reminder.status ? ` · ${escapeHtml(String(reminder.status))}` : ""
+        }</strong>
+        <ul>
+          <li>${escapeHtml(String(reminder.message || ""))}</li>
+          <li>התראה: ${escapeHtml(
+            String(reminder.remind_at_display || reminder.remind_at || "")
+          )}${
+            reminder.event_at_display || reminder.event_at
+              ? ` · אירוע: ${escapeHtml(
+                  String(reminder.event_at_display || reminder.event_at || "")
+                )}`
+              : ""
+          }${
+            reminder.ticket_id != null
+              ? ` · #${escapeHtml(String(reminder.ticket_id))}`
+              : ""
+          }</li>
+        </ul>
+      </div>`
+    : "";
   callDetailTika.hidden = false;
   callDetailTika.innerHTML = `
     <div class="tika-head">
@@ -1437,6 +1468,7 @@ function renderCallTika(call) {
             )
           : ""
     }
+    ${reminderBlock}
   `;
 }
 

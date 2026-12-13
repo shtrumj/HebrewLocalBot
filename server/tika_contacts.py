@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONTACTS_URL = "https://tika.trot.co.il/api/contacts/by-phone"
 DEFAULT_SUMMARIES_URL = "https://tika.trot.co.il/api/calls/summaries"
+DEFAULT_REMINDERS_URL = "https://tika.trot.co.il/api/calls/reminders"
 _MIN_PHONE = 9
 
 
@@ -50,6 +51,11 @@ def contacts_api_url() -> str:
 def summaries_api_url() -> str:
     load_dotenv()
     return (os.getenv("TIKA_SUMMARIES_URL") or DEFAULT_SUMMARIES_URL).strip()
+
+
+def reminders_api_url() -> str:
+    load_dotenv()
+    return (os.getenv("TIKA_REMINDERS_URL") or DEFAULT_REMINDERS_URL).strip()
 
 
 def identity_from_matches(matches: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -357,11 +363,113 @@ def push_call_summary(
     return data if isinstance(data, dict) else None
 
 
+def remind_at_from_event(event_at: str, *, lead_minutes: int = 5) -> str:
+    """PBX API wants flash time (= event − 5m). Manual Tika UI uses event time."""
+    from datetime import timedelta
+
+    text = (event_at or "").strip()
+    if not text:
+        return ""
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    flash = when - timedelta(minutes=max(0, int(lead_minutes)))
+    return flash.isoformat()
+
+
+def push_ticket_reminder(
+    *,
+    external_id: str,
+    ticket_id: int | str,
+    message: str,
+    remind_at: str = "",
+    event_at: str = "",
+    call_uuid: str = "",
+) -> Optional[dict[str, Any]]:
+    """POST a ticket reminder to Tika.
+
+    For this PBX endpoint, ``remind_at`` is the **flash** time on signed-in
+    pages (typically event − 5 minutes). Tika stores the real event as
+    ``remind_at + 5 minutes`` and returns both ``remind_at`` / ``event_at``.
+    Pass ``event_at`` alone to derive the flash time automatically.
+    """
+    key = contacts_api_key()
+    if not key:
+        logger.info("tika reminder push skipped; TIKA_API_CONTACTS_QUERY is empty")
+        return None
+    ext = (external_id or "").strip()
+    msg = (message or "").strip()
+    when = (remind_at or "").strip()
+    if not when and (event_at or "").strip():
+        when = remind_at_from_event(event_at)
+    try:
+        tid = int(ticket_id)
+    except (TypeError, ValueError):
+        tid = 0
+    if not ext or not msg or not when or tid <= 0:
+        logger.info("tika reminder push skipped; missing fields for %s", ext[:24])
+        return None
+    payload: dict[str, Any] = {
+        "external_id": ext,
+        "ticket_id": tid,
+        "message": msg,
+        "remind_at": when,
+    }
+    uuid_s = (call_uuid or "").strip()
+    if uuid_s:
+        payload["call_uuid"] = uuid_s
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        reminders_api_url(),
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-Key": key,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        logger.warning(
+            "tika reminder push HTTP %s for ticket %s %s",
+            exc.code,
+            tid,
+            detail,
+        )
+        return None
+    except Exception:
+        logger.warning(
+            "tika reminder push failed for ticket %s",
+            tid,
+            exc_info=True,
+        )
+        return None
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        logger.warning("tika reminder push returned non-JSON for ticket %s", tid)
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def store_call_tika(
     call_id: str,
     payload: dict[str, Any],
     *,
     path: Path | None = None,
+    merge: bool = False,
 ) -> dict[str, Any]:
     """Persist Tika link result on the CRM call row."""
     from server.db import ensure_db
@@ -369,6 +477,24 @@ def store_call_tika(
     ensure_db(path)
     cid = (call_id or "").strip()
     stored = dict(payload or {})
+    if merge:
+        with connect(path) as conn:
+            row = conn.execute(
+                "SELECT tika_json FROM calls WHERE id = ?", (cid,)
+            ).fetchone()
+        existing: dict[str, Any] = {}
+        if row:
+            try:
+                existing = json.loads(row["tika_json"] or "{}")
+            except json.JSONDecodeError:
+                existing = {}
+            if not isinstance(existing, dict):
+                existing = {}
+        merged = {**existing, **stored}
+        # Nested reminder object replaces rather than deep-merging lists.
+        if "reminder" in stored:
+            merged["reminder"] = stored["reminder"]
+        stored = merged
     stored["pushed_at"] = _now()
     with connect(path) as conn:
         conn.execute(
@@ -376,6 +502,71 @@ def store_call_tika(
             (json.dumps(stored, ensure_ascii=False), cid),
         )
     return stored
+
+
+def push_reminder_for_call(
+    call_id: str,
+    *,
+    ticket_id: int | str | None = None,
+    message: str = "",
+    remind_at: str = "",
+    event_at: str = "",
+    path: Path | None = None,
+) -> Optional[dict[str, Any]]:
+    """Create/update a Tika ticket reminder for a linked CRM call.
+
+    Prefer ``event_at`` (real action time); flash ``remind_at`` is derived as
+    event − 5 minutes to match the PBX reminders API contract.
+    """
+    from server.crm import get_call
+    from server.share_ids import ensure_call_share_uuid
+
+    row = get_call(call_id, path=path)
+    if not row:
+        return None
+    tika = row.get("tika") if isinstance(row.get("tika"), dict) else {}
+    linked = tika.get("open_tickets") if isinstance(tika.get("open_tickets"), list) else []
+    tid = ticket_id
+    if tid is None and linked:
+        tid = linked[0].get("id")
+    if tid is None:
+        logger.info("tika reminder skipped; no ticket for %s", call_id)
+        return None
+    share = str(row.get("share_uuid") or "").strip()
+    if not share:
+        share = ensure_call_share_uuid(str(row.get("id") or call_id), path=path) or ""
+    msg = (message or "").strip()
+    if not msg:
+        company = str(tika.get("customer_name") or row.get("customer_company") or "").strip()
+        subject = str(row.get("subject") or "").strip()
+        msg = subject or (f"תזכורת לקריאה #{tid}" + (f" · {company}" if company else ""))
+    when = (remind_at or "").strip()
+    event = (event_at or "").strip()
+    if not when and event:
+        when = remind_at_from_event(event)
+    if not when:
+        logger.info(
+            "tika reminder skipped; remind_at/event_at required for %s", call_id
+        )
+        return None
+    # Stable upsert key: one active PBX reminder per ticket+call.
+    external_id = f"pbx-reminder-{tid}-{str(row.get('id') or call_id)}"
+    result = push_ticket_reminder(
+        external_id=external_id,
+        ticket_id=tid,
+        message=msg,
+        remind_at=when,
+        call_uuid=share,
+    )
+    if not result:
+        return None
+    stored = store_call_tika(
+        str(row.get("id") or call_id),
+        {"reminder": result},
+        path=path,
+        merge=True,
+    )
+    return stored.get("reminder") if isinstance(stored.get("reminder"), dict) else result
 
 
 def push_summary_for_call(

@@ -10,7 +10,10 @@ from server.tika_contacts import (
     external_phone,
     identity_from_matches,
     push_call_summary,
+    push_reminder_for_call,
     push_summary_for_call,
+    push_ticket_reminder,
+    remind_at_from_event,
 )
 
 
@@ -224,3 +227,132 @@ def test_push_summary_for_call_stores_tika_json(tmp_path: Path, monkeypatch):
     row = get_call("sum-1", path=db)
     assert row["tika"]["candidates"][0]["issue"].startswith("Outlook")
     assert row["tika"]["recording_url"].startswith("http://")
+
+
+def test_remind_at_from_event_is_five_minutes_before():
+    assert (
+        remind_at_from_event("2026-12-13T12:00:00+02:00")
+        == "2026-12-13T11:55:00+02:00"
+    )
+
+
+def test_push_ticket_reminder_posts_json_with_api_key_header(monkeypatch):
+    captured: dict = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "id": 1,
+                    "external_id": "pbx-reminder-9437",
+                    "ticket_id": 9437,
+                    "message": "ביצוע ריסטרט לשרתי העמותה לקידום מקצועי",
+                    "remind_at": "2026-12-13T09:55:00+00:00",
+                    "remind_at_display": "13/12/2026 11:55",
+                    "event_at": "2026-12-13T10:00:00+00:00",
+                    "event_at_display": "13/12/2026 12:00",
+                    "call_uuid": "b69c3360daa56f9d067f8259afd98910",
+                    "ticket_url": "/support/edit/9437",
+                    "source": "pbx",
+                    "status": "active",
+                }
+            ).encode("utf-8")
+
+    def fake_urlopen(request, timeout=0):
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return _Resp()
+
+    monkeypatch.setenv("TIKA_API_CONTACTS_QUERY", "test-key")
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    # Prefer event_at → PBX flash remind_at (= event − 5m).
+    result = push_ticket_reminder(
+        external_id="pbx-reminder-9437",
+        ticket_id=9437,
+        message="ביצוע ריסטרט לשרתי העמותה לקידום מקצועי",
+        event_at="2026-12-13T12:00:00+02:00",
+        call_uuid="b69c3360daa56f9d067f8259afd98910",
+    )
+    assert result["ticket_id"] == 9437
+    assert result["event_at_display"] == "13/12/2026 12:00"
+    assert result["source"] == "pbx"
+    assert result["status"] == "active"
+    assert captured["method"] == "POST"
+    assert captured["url"].endswith("/api/calls/reminders")
+    assert "key=" not in captured["url"].lower()
+    assert captured["headers"].get("x-api-key") == "test-key"
+    assert captured["body"]["ticket_id"] == 9437
+    assert captured["body"]["remind_at"].startswith("2026-12-13T11:55")
+    assert "event_at" not in captured["body"]  # PBX API sends flash time only
+
+
+def test_push_reminder_for_call_stores_on_tika_json(tmp_path: Path, monkeypatch):
+    db = tmp_path / "tika-rem.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="rem-1",
+        started_at="2026-12-13T07:00:00+00:00",
+        ended_at="2026-12-13T07:03:00+00:00",
+        extension="201",
+        source_phone="0501234567",
+        channel="SIP/201-1",
+        uniqueid="rem-1",
+        transcript="ריסטרט ב-12",
+        summary="תיאום ריסטרט שרתים ב-12\nהוסכם\nהמשך",
+        path=db,
+    )
+    from server.tika_contacts import store_call_tika
+
+    store_call_tika(
+        "rem-1",
+        {
+            "id": 6,
+            "linked": True,
+            "open_tickets": [{"id": 9437, "status": "in_progress", "issue": "עדכון"}],
+        },
+        path=db,
+    )
+
+    captured: dict = {}
+
+    def fake_push(**kwargs):
+        captured.update(kwargs)
+        return {
+            "id": 1,
+            "external_id": kwargs["external_id"],
+            "ticket_id": kwargs["ticket_id"],
+            "message": kwargs["message"],
+            "remind_at": "2026-12-13T09:55:00+00:00",
+            "remind_at_display": "13/12/2026 11:55",
+            "event_at": "2026-12-13T10:00:00+00:00",
+            "event_at_display": "13/12/2026 12:00",
+            "call_uuid": kwargs.get("call_uuid") or "",
+            "ticket_url": "/support/edit/9437",
+            "source": "pbx",
+            "status": "active",
+        }
+
+    monkeypatch.setattr("server.tika_contacts.push_ticket_reminder", fake_push)
+    stored = push_reminder_for_call(
+        "rem-1",
+        message="ביצוע ריסטרט לשרתי העמותה לקידום מקצועי",
+        event_at="2026-12-13T12:00:00+02:00",
+        path=db,
+    )
+    assert stored["ticket_id"] == 9437
+    assert captured["remind_at"].startswith("2026-12-13T11:55")
+    from server.crm import get_call
+
+    row = get_call("rem-1", path=db)
+    assert row["tika"]["reminder"]["remind_at_display"] == "13/12/2026 11:55"
+    assert row["tika"]["reminder"]["event_at_display"] == "13/12/2026 12:00"
+    assert row["tika"]["open_tickets"][0]["id"] == 9437
