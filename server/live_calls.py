@@ -466,10 +466,35 @@ class LiveCallStreamer:
 
         self.call.audio = finalize_call_audio(self.call.call_id)
         try:
-            from server.asr_enhance import crm_lexicon, domain_lexicon, mark_loose_context
+            from pathlib import Path
 
+            from server.asr_enhance import (
+                crm_lexicon,
+                domain_lexicon,
+                drop_noise_hallucinations,
+                mark_loose_context,
+                retroactive_name_repair,
+            )
+            from server.config import ROOT
+
+            audio_by: dict[str, Path] = {}
+            for kind, rel in (self.call.audio or {}).items():
+                if not rel:
+                    continue
+                path = Path(str(rel))
+                if not path.is_absolute():
+                    path = ROOT / path
+                if path.is_file():
+                    audio_by[str(kind)] = path
+            self.call.segments = drop_noise_hallucinations(
+                self.call.segments or [],
+                audio_by_speaker=audio_by or None,
+            )
             phone = (self.call.caller or "").strip()
             lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+            self.call.segments = retroactive_name_repair(
+                self.call.segments or [], extra_terms=lexicon
+            )
             self.call.segments = mark_loose_context(
                 self.call.segments, lexicon=lexicon
             )

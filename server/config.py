@@ -40,8 +40,7 @@ def load_dotenv(path: Path | None = None) -> dict[str, str]:
         for key, value in values.items():
             if key is None or value is None:
                 continue
-            loaded[str(key)] = str(value)
-            os.environ.setdefault(str(key), str(value))
+            _apply_dotenv_value(loaded, str(key), str(value))
         return loaded
     except Exception:
         pass
@@ -55,9 +54,23 @@ def load_dotenv(path: Path | None = None) -> dict[str, str]:
         value = value.strip().strip("'").strip('"')
         if not key:
             continue
-        loaded[key] = value
-        os.environ.setdefault(key, value)
+        _apply_dotenv_value(loaded, key, value)
     return loaded
+
+
+def _apply_dotenv_value(loaded: dict[str, str], key: str, value: str) -> None:
+    """Load .env into os.environ.
+
+    Blank placeholders (GEMINI_API_KEY=) must not permanently mask a later
+    real value already in the file or a non-empty file value when the process
+    inherited an empty env var from `source .env` / the parent shell.
+    """
+    loaded[key] = value
+    current = os.environ.get(key)
+    if current is None or (not str(current).strip() and str(value).strip()):
+        os.environ[key] = value
+    else:
+        os.environ.setdefault(key, value)
 
 
 # Load once on import so other modules see env values.

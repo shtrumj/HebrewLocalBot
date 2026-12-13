@@ -336,7 +336,9 @@ body {
   border: 1px solid var(--line);
   border-radius: 18px;
   padding: 0;
-  width: min(760px, calc(100vw - 1.5rem));
+  width: min(1120px, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
+  overflow-x: hidden;
   background: #102420;
   color: var(--ink);
   box-shadow: var(--shadow);
@@ -386,13 +388,19 @@ body {
   display: grid;
   gap: 0.65rem;
   max-height: 48vh;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  min-width: 0;
 }
 .speaker-turn {
   border: 1px solid rgba(61, 214, 198, 0.14);
   border-radius: 12px;
   padding: 0.7rem 0.8rem;
   background: rgba(0, 0, 0, 0.18);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .speaker-turn.caller {
   border-color: rgba(240, 164, 93, 0.75);
@@ -424,6 +432,16 @@ body {
   margin: 0;
   line-height: 1.55;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.speaker-turn.is-karaoke {
+  border-color: rgba(250, 204, 21, 0.95);
+  box-shadow:
+    0 0 0 1px rgba(250, 204, 21, 0.45),
+    0 0 22px rgba(250, 204, 21, 0.28);
+  background: rgba(250, 204, 21, 0.14);
+  transition: box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease;
 }
 mark.loose-word {
   background: rgba(240, 196, 90, 0.28);

@@ -1,5 +1,6 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
+import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 import {
   goLogin as goLoginShared,
   startSessionKeepAlive,
@@ -88,6 +89,9 @@ const callDetailRaw = document.getElementById("callDetailRaw");
 const callDetailRetranscribeStatus = document.getElementById("callDetailRetranscribeStatus");
 const callDetailDeltas = document.getElementById("callDetailDeltas");
 const retranscribeBtn = document.getElementById("retranscribeBtn");
+const summarizeCallBtn = document.getElementById("summarizeCallBtn");
+const callDetailSummary = document.getElementById("callDetailSummary");
+const callDetailTika = document.getElementById("callDetailTika");
 const contextMarksBtn = document.getElementById("contextMarksBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
@@ -137,6 +141,7 @@ function activateTab(tabName, { updateHash = true } = {}) {
   if (tab === "corrections") loadCorrections();
   if (tab === "users" && isAdmin()) loadUsers();
   if (tab === "pbx" && isAdmin()) loadExtensionAliases();
+  if (tab === "storage" && isAdmin()) loadStorage();
 }
 
 function applyRoleUi() {
@@ -484,19 +489,70 @@ function downloadTranscriptExport(format = "txt") {
   }
 }
 
+function isExternalPhone(value) {
+  const digits = String(value || "").replace(/\D+/g, "");
+  return digits.length >= 9;
+}
+
+function externalPhone(call) {
+  const source = String((call && call.source_phone) || "").trim();
+  return isExternalPhone(source) ? source : "";
+}
+
+function isGenericCustomerName(name) {
+  return /^לקוח\s+\d+$/.test(String(name || "").trim());
+}
+
+function looksLikeAsrGarbageName(name) {
+  const n = String(name || "").trim();
+  if (!n || isGenericCustomerName(n)) return true;
+  if (n.includes("לא מזוהה")) return true;
+  if (n.split(/\s+/).length > 4) return true;
+  // Common ASR garble from line prompts / bad speaker ID (not a CRM contact).
+  if (/מחובר|מחוברת|אצטטל|ממוכשב|נתכם/.test(n)) return true;
+  return false;
+}
+
+function isIdentifiedCustomer(call) {
+  const name = String((call && call.customer_name) || "").trim();
+  // Generic / ASR-guessed labels are not a real contact — show the external number.
+  if (!name || looksLikeAsrGarbageName(name)) return false;
+  return true;
+}
+
 function applyExtensionSpeakerNames(call) {
   const names = { ...(call.speaker_names || {}) };
   const localAlias = String(call.extension_alias || "").trim();
   const remoteAlias = String(call.remote_alias || "").trim();
   const source = String(call.source_phone || "").trim();
   const ext = String(call.extension || "").trim();
+  const phone = externalPhone(call);
   const internalPeer = /^\d{2,5}$/.test(source) && source !== ext;
   // Monitored on the local desk: agent = local extension, caller = remote party.
   if (localAlias) names.agent = localAlias;
   if (remoteAlias) names.caller = remoteAlias;
+  else if (isIdentifiedCustomer(call)) names.caller = String(call.customer_name).trim();
+  else if (phone) names.caller = phone;
   else if (internalPeer) names.caller = `שלוחה ${source}`;
   call.speaker_names = names;
   return call;
+}
+
+function resolveCallTitle(call, fallbackId) {
+  if (isIdentifiedCustomer(call)) return customerLabel(call);
+  const phone = externalPhone(call);
+  if (phone) return phone;
+  const remote = remotePartyLabel(call);
+  if (remote) return remote;
+  const alias = String(call.extension_alias || "").trim();
+  if (alias) return alias;
+  return (
+    call.caller ||
+    call.source_phone ||
+    call.channel ||
+    fallbackId ||
+    ""
+  );
 }
 
 function renderCallDetail(call, callId) {
@@ -504,15 +560,7 @@ function renderCallDetail(call, callId) {
   applyExtensionSpeakerNames(call);
   const id = call.call_id || call.id || callId;
   activeCallDetailId = id;
-  const who =
-    call.extension_alias ||
-    call.remote_alias ||
-    call.caller ||
-    call.source_phone ||
-    call.customer_name ||
-    call.channel ||
-    id;
-  callDetailTitle.textContent = who;
+  callDetailTitle.textContent = resolveCallTitle(call, id);
   callDetailMeta.textContent = [
     formatDateTime(call.started_at),
     extensionLabel(call),
@@ -524,6 +572,23 @@ function renderCallDetail(call, callId) {
   ]
     .filter(Boolean)
     .join(" · ");
+
+  if (callDetailSummary) {
+    const summary = String(call.summary || "").trim();
+    callDetailSummary.hidden = !summary;
+    callDetailSummary.textContent = summary;
+  }
+  renderCallTika(call);
+  if (summarizeCallBtn) {
+    const hasText = Boolean(
+      (Array.isArray(call.segments) && call.segments.some((s) => (s.text || "").trim())) ||
+        (call.text || call.final_text || call.transcript || "").trim()
+    );
+    summarizeCallBtn.disabled = !hasText;
+    summarizeCallBtn.title = hasText
+      ? "סיכום 3 שורות · Gemini 3.5 Flash-Lite"
+      : "אין תמליל לסיכום";
+  }
 
   const audio = call.audio || {};
   const kinds = [
@@ -608,10 +673,13 @@ function renderCallDetail(call, callId) {
     callDetailSpeakers.innerHTML = turns
       .map(
         (t, index) => `
-        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}">
+        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who-row">
             <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
-            <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+            <div class="turn-play-group">
+              <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+              <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
+            </div>
           </div>
           <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
         </article>`
@@ -631,6 +699,7 @@ function renderCallDetail(call, callId) {
     callDetailDeltas.hidden = true;
     callDetailDeltas.innerHTML = "";
   }
+  startKaraokeSync();
 }
 
 function renderDeltas(payload) {
@@ -721,11 +790,42 @@ async function compareActiveCallWithEleven() {
 
 let turnPlayTimer = null;
 let turnPlayAudio = null;
+let turnPlayEndedHandler = null;
+let unbindKaraoke = null;
+
+function stopKaraokeSync() {
+  if (typeof unbindKaraoke === "function") {
+    try {
+      unbindKaraoke();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  unbindKaraoke = null;
+}
+
+function startKaraokeSync() {
+  stopKaraokeSync();
+  if (!callDetailAudio || !callDetailSpeakers) return;
+  unbindKaraoke = bindMixedAudioKaraoke({
+    audioRoot: callDetailAudio,
+    speakersRoot: callDetailSpeakers,
+    getTurns: () => activeCallDetail?._turns || [],
+  });
+}
 
 function stopTurnPlayback() {
   if (turnPlayTimer) {
     clearTimeout(turnPlayTimer);
     turnPlayTimer = null;
+  }
+  if (turnPlayAudio && turnPlayEndedHandler) {
+    try {
+      turnPlayAudio.removeEventListener("ended", turnPlayEndedHandler);
+    } catch (_) {
+      /* ignore */
+    }
+    turnPlayEndedHandler = null;
   }
   if (turnPlayAudio) {
     try {
@@ -737,9 +837,13 @@ function stopTurnPlayback() {
   }
   document.querySelectorAll(".turn-play.is-playing").forEach((btn) => {
     btn.classList.remove("is-playing");
-    btn.textContent = "▶";
-    btn.setAttribute("aria-label", "השמע תור");
-    btn.title = "השמע תור";
+    const toEnd = btn.dataset.role === "play-to-end";
+    btn.textContent = toEnd ? "▶|" : "▶";
+    btn.setAttribute(
+      "aria-label",
+      toEnd ? "השמע עד הסוף" : "השמע תור"
+    );
+    btn.title = toEnd ? "השמע עד סוף השיחה" : "השמע תור";
   });
 }
 
@@ -754,7 +858,7 @@ function resolveTurnAudio() {
   );
 }
 
-function playTurnSegment(t0, t1, speaker, button) {
+function playTurnSegment(t0, t1, speaker, button, { untilEnd = false } = {}) {
   const audio = resolveTurnAudio();
   if (!audio) {
     if (callDetailRetranscribeStatus) {
@@ -790,6 +894,11 @@ function playTurnSegment(t0, t1, speaker, button) {
     if (playPromise?.catch) {
       playPromise.catch(() => stopTurnPlayback());
     }
+    if (untilEnd) {
+      turnPlayEndedHandler = () => stopTurnPlayback();
+      audio.addEventListener("ended", turnPlayEndedHandler);
+      return;
+    }
     const ms = Math.max(250, (playEnd - playStart) * 1000);
     turnPlayTimer = setTimeout(() => {
       try {
@@ -813,7 +922,10 @@ function beginTurnEdit(article) {
   article.innerHTML = `
     <div class="who-row">
       <div class="who">תיקון תור · ${speakerLabel(turn.speaker, activeCallDetail?.speaker_names)}</div>
-      <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+      <div class="turn-play-group">
+        <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
+        <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
+      </div>
     </div>
     <div class="turn-edit">
       <textarea dir="auto">${escapeHtml(turn.text)}</textarea>
@@ -829,14 +941,22 @@ function beginTurnEdit(article) {
         <button type="button" class="ghost-btn" data-role="cancel">ביטול</button>
       </div>
     </div>`;
-  article.querySelector('[data-role="play"]')?.addEventListener("click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const playFromEdit = (button, untilEnd) => {
     const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
     const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
     const speaker =
       article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
-    playTurnSegment(t0, t1, speaker, e.currentTarget);
+    playTurnSegment(t0, t1, speaker, button, { untilEnd });
+  };
+  article.querySelector('[data-role="play"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    playFromEdit(e.currentTarget, false);
+  });
+  article.querySelector('[data-role="play-to-end"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    playFromEdit(e.currentTarget, true);
   });
   article.querySelector('[data-role="cancel"]')?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -891,11 +1011,13 @@ function beginTurnEdit(article) {
 
 callDetailDialog?.addEventListener("close", () => {
   stopTurnPlayback();
+  stopKaraokeSync();
 });
 
 async function openCallDetail(callId) {
   if (!callDetailDialog || !callId) return;
   stopTurnPlayback();
+  stopKaraokeSync();
   activeCallDetailId = callId;
   callDetailTitle.textContent = "טוען שיחה…";
   callDetailMeta.textContent = "";
@@ -1057,7 +1179,7 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     approveLooseSuggestion(approveBtn);
     return;
   }
-  const playBtn = e.target.closest?.('[data-role="play"]');
+  const playBtn = e.target.closest?.('[data-role="play"], [data-role="play-to-end"]');
   if (playBtn) {
     e.preventDefault();
     e.stopPropagation();
@@ -1066,7 +1188,9 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     const index = Number(article.dataset.turnIndex);
     const turn = activeCallDetail?._turns?.[index];
     if (!turn) return;
-    playTurnSegment(turn.t0, turn.t1, turn.speaker, playBtn);
+    playTurnSegment(turn.t0, turn.t1, turn.speaker, playBtn, {
+      untilEnd: playBtn.dataset.role === "play-to-end",
+    });
     return;
   }
   const article = e.target.closest?.("article.speaker-turn");
@@ -1223,12 +1347,128 @@ function remotePartyLabel(call) {
 }
 
 function partyLabel(call) {
-  const customer = customerLabel(call);
-  if (customer) return customer;
+  const phone = externalPhone(call);
+  if (isIdentifiedCustomer(call)) {
+    const customer = customerLabel(call);
+    return phone ? `${customer} · ${phone}` : customer;
+  }
+  if (phone) return phone;
   const remote = remotePartyLabel(call);
   if (remote) return remote;
   const alias = String((call && call.extension_alias) || "").trim();
   return alias || "לקוח לא מזוהה";
+}
+
+function tikaTicketBadge(c) {
+  const tika = c?.tika && typeof c.tika === "object" ? c.tika : null;
+  if (!tika) return "";
+  const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
+  if (tika.linked && linked.length) {
+    const first = linked[0];
+    const label = first?.id != null ? `#${first.id}` : "קריאה";
+    return `<span class="badge pos" title="${escapeHtml(first?.issue || "")}">Tika ${escapeHtml(String(label))}</span>`;
+  }
+  const candidates = Array.isArray(tika.candidates) ? tika.candidates : [];
+  if (candidates.length) {
+    return `<span class="badge neu">Tika ${candidates.length} מועמדות</span>`;
+  }
+  if (tika.id != null) {
+    return `<span class="badge neu">Tika נשמר</span>`;
+  }
+  return "";
+}
+
+function renderCallTika(call) {
+  if (!callDetailTika) return;
+  const tika = call?.tika && typeof call.tika === "object" ? call.tika : null;
+  if (!tika || (tika.id == null && !tika.linked && !(tika.candidates || []).length)) {
+    callDetailTika.hidden = true;
+    callDetailTika.innerHTML = "";
+    return;
+  }
+  const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
+  const candidates = Array.isArray(tika.candidates) ? tika.candidates : [];
+  const who = [tika.customer_name, tika.first_name, tika.last_name]
+    .map((part) => String(part || "").trim())
+    .filter(Boolean);
+  const person = who.length
+    ? escapeHtml(who.join(" · "))
+    : "";
+  const ticketList = (items, title) => {
+    if (!items.length) return "";
+    return `
+      <div class="tika-block">
+        <strong>${title}</strong>
+        <ul>
+          ${items
+            .map((t) => {
+              const issue = escapeHtml(String(t.issue || t.status || ""));
+              const id = t.id != null ? `#${escapeHtml(String(t.id))}` : "";
+              const status = t.status ? ` · ${escapeHtml(String(t.status))}` : "";
+              return `<li><span dir="ltr">${id}</span>${status}${issue ? ` — ${issue}` : ""}</li>`;
+            })
+            .join("")}
+        </ul>
+      </div>`;
+  };
+  const listen =
+    typeof tika.recording_url === "string" &&
+    /^https?:\/\//i.test(tika.recording_url)
+      ? `<a class="tika-listen" href="${escapeHtml(tika.recording_url)}" target="_blank" rel="noopener">האזנה לשיחה</a>`
+      : "";
+  callDetailTika.hidden = false;
+  callDetailTika.innerHTML = `
+    <div class="tika-head">
+      <strong>Tika CRM</strong>
+      <span>${tika.linked ? "מקושר לקריאה" : "נשמר ללא קישור"}</span>
+      ${person ? `<span>${person}</span>` : ""}
+      ${listen}
+    </div>
+    ${ticketList(linked, "קריאות מקושרות")}
+    ${
+      !linked.length
+        ? ticketList(candidates, "קריאות פתוחות (מועמדות)")
+        : candidates.length > linked.length
+          ? ticketList(
+              candidates.filter(
+                (c) => !linked.some((l) => String(l.id) === String(c.id))
+              ),
+              "מועמדות נוספות"
+            )
+          : ""
+    }
+  `;
+}
+
+function callListPreview(c) {
+  const summary = String(c.summary || "").trim();
+  const isAuto =
+    summary.startsWith("סיכום אוטומטי") ||
+    summary.toLowerCase().startsWith("auto summary:");
+  const tikaBadge = tikaTicketBadge(c);
+  if (summary && !isAuto) {
+    const lines = summary
+      .split(/\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const title = lines[0] || c.subject || "ללא נושא";
+    const body = lines.slice(1).join("\n");
+    return {
+      title,
+      badge: `<span class="badge neu">Gemini</span>${tikaBadge}`,
+      body: body
+        ? `<p class="call-summary-preview">${escapeHtml(body)}</p>`
+        : "",
+    };
+  }
+  const transcript = String(c.transcript || "");
+  return {
+    title: c.subject || "ללא נושא",
+    badge: tikaBadge,
+    body: `<p>${escapeHtml(transcript.slice(0, 280))}${
+      transcript.length > 280 ? "…" : ""
+    }</p>`,
+  };
 }
 
 function renderCalls(items) {
@@ -1236,6 +1476,7 @@ function renderCalls(items) {
     items
       .map((c) => {
         const id = c.call_id || c.id || "";
+        const preview = callListPreview(c);
         return `
     <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
       <div class="card-meta">
@@ -1243,9 +1484,10 @@ function renderCalls(items) {
         <span>${escapeHtml(extensionLabel(c))}</span>
         <span>${escapeHtml(partyLabel(c))}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
+        ${preview.badge}
       </div>
-      <h3>${escapeHtml(c.subject || "ללא נושא")}</h3>
-      <p>${escapeHtml((c.transcript || "").slice(0, 280))}${(c.transcript || "").length > 280 ? "…" : ""}</p>
+      <h3>${escapeHtml(preview.title)}</h3>
+      ${preview.body}
       <p class="open-hint">לחץ לפתיחת הקלטה + תמליל מלא</p>
     </article>`;
       })
@@ -1470,6 +1712,104 @@ retranscribeBtn?.addEventListener("click", (ev) => {
   ev.stopPropagation();
   retranscribeActiveCall();
 });
+
+let summarizeAllTimer = null;
+
+function renderSummarizeAllProgress(data) {
+  const el = document.getElementById("summarizeAllStatus");
+  if (!el || !data) return;
+  if (data.running) {
+    el.textContent = `מסכם עם Gemini… ${data.done || 0}/${data.total || 0} · נכשלו ${data.failed || 0} · דולגו ${data.skipped || 0}${data.current ? ` · ${data.current}` : ""}`;
+    return;
+  }
+  if (data.total) {
+    el.textContent = `הסתיים: ${data.done || 0} סוכמו, ${data.skipped || 0} דולגו, ${data.failed || 0} נכשלו${data.error ? ` · ${data.error}` : ""}`;
+  }
+}
+
+function startSummarizeAllPolling() {
+  if (summarizeAllTimer) return;
+  summarizeAllTimer = setInterval(async () => {
+    const res = await apiFetch("/api/admin/calls/summarize-all/progress");
+    if (!res.ok) return;
+    const data = await res.json();
+    renderSummarizeAllProgress(data);
+    if (!data.running) {
+      clearInterval(summarizeAllTimer);
+      summarizeAllTimer = null;
+      await searchCalls(document.getElementById("callsSearch"));
+    }
+  }, 1500);
+}
+
+document.getElementById("summarizeAllBtn")?.addEventListener("click", async () => {
+  const onlyMissing = document.getElementById("summarizeOnlyMissing")?.checked !== false;
+  const res = await apiFetch("/api/admin/calls/summarize-all", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ only_missing: onlyMissing }),
+  });
+  const detail = await res.text();
+  if (!res.ok) {
+    const el = document.getElementById("summarizeAllStatus");
+    if (el) el.textContent = detail.slice(0, 220) || "סיכום מרוכז נכשל — בדוק GEMINI_API_KEY.";
+    return;
+  }
+  const data = JSON.parse(detail);
+  renderSummarizeAllProgress(data.summarize || data);
+  startSummarizeAllPolling();
+});
+
+summarizeCallBtn?.addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (!activeCallDetailId || !summarizeCallBtn) return;
+  summarizeCallBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "מסכם עם Gemini 3.5 Flash-Lite…";
+  }
+  try {
+    const res = await apiFetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/summarize?force=true`,
+      { method: "POST" }
+    );
+    const detail = await res.text();
+    if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
+    const payload = JSON.parse(detail);
+    if (activeCallDetail) {
+      activeCallDetail.summary = payload.summary || "";
+      if (payload.subject) activeCallDetail.subject = payload.subject;
+      if (payload.tika) activeCallDetail.tika = payload.tika;
+      renderCallDetail(activeCallDetail, activeCallDetailId);
+    }
+    if (callDetailRetranscribeStatus) {
+      const tika = payload.tika || {};
+      const linked = Array.isArray(tika.open_tickets) ? tika.open_tickets : [];
+      const tikaNote = tika.linked
+        ? ` · Tika קריאה #${linked[0]?.id ?? "?"}`
+        : tika.id != null
+          ? " · נשלח ל-Tika"
+          : "";
+      if (payload.skipped) {
+        callDetailRetranscribeStatus.textContent = `כבר יש סיכום לשיחה.${tikaNote}`;
+      } else if (payload.provider === "fallback") {
+        callDetailRetranscribeStatus.textContent =
+          "Gemini לא זמין — נשמר סיכום אוטומטי קצר. בדקו GEMINI_API_KEY ב-.env והפעילו מחדש את השרת.";
+      } else {
+        const model = payload.model ? ` · ${payload.model}` : "";
+        callDetailRetranscribeStatus.textContent = `סיכום Gemini נשמר (${payload.provider || "gemini"}${model}).${tikaNote}`;
+      }
+    }
+  } catch (err) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent =
+        err?.message?.slice?.(0, 180) || "סיכום נכשל — בדוק GEMINI_API_KEY.";
+    }
+  } finally {
+    summarizeCallBtn.disabled = false;
+  }
+});
+
 contextMarksBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
@@ -1842,6 +2182,263 @@ document.getElementById("extensionAliasResults")?.addEventListener("click", asyn
     const callsForm = document.getElementById("callsSearch");
     if (callsForm) searchCalls(callsForm);
   }
+});
+
+let storageMigrateTimer = null;
+
+function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
+  return `${(v / 1024 ** 3).toFixed(2)} GB`;
+}
+
+async function loadStorage() {
+  if (!isAdmin()) return;
+  const status = document.getElementById("storageStatus");
+  const targetsBox = document.getElementById("storageTargets");
+  const volumesBox = document.getElementById("storageVolumes");
+  const msg = document.getElementById("storageMsg");
+  const res = await apiFetch("/api/admin/storage");
+  if (!res.ok) {
+    if (msg) msg.textContent = "טעינת אחסון נכשלה.";
+    return;
+  }
+  const data = await res.json();
+  if (status) {
+    status.innerHTML = `
+      <div>Staging מקומי: <code dir="ltr">${escapeHtml(data.staging_path || "")}</code></div>
+      <div>תיקיות שיחה ב-staging: ${escapeHtml(String(data.staging_calls ?? 0))} · ${escapeHtml(formatBytes(data.staging_bytes))}</div>
+      <div>ברירת מחדל לארכיון: <code dir="ltr">${escapeHtml(data.default_root || "")}</code></div>
+    `;
+  }
+  const targets = data.targets || [];
+  if (targetsBox) {
+    targetsBox.innerHTML = targets.length
+      ? targets
+          .map((t) => {
+            const def = t.is_default ? " · ברירת מחדל" : "";
+            const ok = t.writable ? "כתוב" : t.exists ? "קריאה בלבד" : "לא זמין";
+            return `
+        <article class="card user-card" data-storage-id="${escapeHtml(t.id || "")}">
+          <div>
+            <strong dir="auto">${escapeHtml(t.name || "")}${def}</strong>
+            <div class="open-hint" dir="ltr">${escapeHtml(t.kind || "")} · ${escapeHtml(t.mount_path || "")}</div>
+            <div class="open-hint">${escapeHtml(ok)}${t.share_url ? ` · ${escapeHtml(t.share_url)}` : ""}</div>
+          </div>
+          <div class="user-actions">
+            ${
+              t.is_default
+                ? ""
+                : `<button type="button" class="ghost-btn" data-storage-default>הגדר כברירת מחדל</button>
+                   <button type="button" class="ghost-btn" data-storage-delete>הסר</button>`
+            }
+          </div>
+        </article>`;
+          })
+          .join("")
+      : `<p class="live-empty">אין יעדים רשומים.</p>`;
+  }
+  const volumes = data.volumes || [];
+  if (volumesBox) {
+    volumesBox.innerHTML = volumes.length
+      ? volumes
+          .map((v) => {
+            const registered = targets.some((t) => t.mount_path === v.path);
+            return `
+        <article class="card user-card" data-volume-path="${escapeHtml(v.path || "")}">
+          <div>
+            <strong dir="auto">${escapeHtml(v.name || "")}</strong>
+            <div class="open-hint" dir="ltr">${escapeHtml(v.path || "")}</div>
+            <div class="open-hint">${v.writable ? "כתוב" : "לא ניתן לכתיבה"}</div>
+          </div>
+          <div class="user-actions">
+            ${
+              registered
+                ? `<span class="open-hint">כבר רשום</span>`
+                : `<button type="button" class="ghost-btn admin-write" data-volume-add>הוסף כיעד</button>
+                   <button type="button" class="primary-btn admin-write" data-volume-default>ברירת מחדל</button>`
+            }
+          </div>
+        </article>`;
+          })
+          .join("")
+      : `<p class="live-empty">לא נמצאו Volumes.</p>`;
+  }
+  if (data.migrate?.running) startStorageMigratePolling();
+}
+
+async function setStorageDefault(targetId) {
+  const msg = document.getElementById("storageMsg");
+  const res = await apiFetch("/api/admin/storage/default", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target_id: targetId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (msg) msg.textContent = res.ok ? "ברירת המחדל עודכנה." : data.detail || "עדכון נכשל.";
+  if (res.ok) await loadStorage();
+}
+
+async function registerVolumePath(mountPath, makeDefault) {
+  const msg = document.getElementById("storageMsg");
+  const name = String(mountPath || "").split("/").filter(Boolean).pop() || mountPath;
+  const res = await apiFetch("/api/admin/storage/targets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      kind: "volume",
+      mount_path: mountPath,
+      make_default: !!makeDefault,
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (msg) {
+    msg.textContent = res.ok ? "היעד נרשם." : data.detail || "רישום נכשל.";
+  }
+  if (res.ok) await loadStorage();
+}
+
+function renderMigrateProgress(p) {
+  const el = document.getElementById("storageMigrateStatus");
+  if (!el) return;
+  if (!p) {
+    el.textContent = "";
+    return;
+  }
+  if (p.running) {
+    el.textContent = `מעביר… ${p.done || 0}/${p.total || 0}${p.current ? ` · ${p.current}` : ""}${
+      p.failed ? ` · כשלונות: ${p.failed}` : ""
+    }`;
+    return;
+  }
+  if ((p.done || 0) + (p.failed || 0) > 0) {
+    el.textContent = `הסתיים: הועברו ${p.done || 0}, נכשלו ${p.failed || 0}.`;
+  }
+}
+
+function startStorageMigratePolling() {
+  if (storageMigrateTimer) return;
+  storageMigrateTimer = setInterval(async () => {
+    const res = await apiFetch("/api/admin/storage/migrate/progress");
+    if (!res.ok) return;
+    const p = await res.json();
+    renderMigrateProgress(p);
+    if (!p.running) {
+      clearInterval(storageMigrateTimer);
+      storageMigrateTimer = null;
+      await loadStorage();
+    }
+  }, 1200);
+}
+
+document.getElementById("refreshStorageBtn")?.addEventListener("click", () => {
+  if (isAdmin()) loadStorage();
+});
+
+document.getElementById("storageTargets")?.addEventListener("click", async (ev) => {
+  if (!isAdmin()) return;
+  const card = ev.target.closest?.("[data-storage-id]");
+  if (!card) return;
+  const id = card.dataset.storageId;
+  if (ev.target.closest?.("[data-storage-default]")) {
+    await setStorageDefault(id);
+    return;
+  }
+  if (ev.target.closest?.("[data-storage-delete]")) {
+    const msg = document.getElementById("storageMsg");
+    const res = await apiFetch(`/api/admin/storage/targets/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    const data = await res.json().catch(() => ({}));
+    if (msg) msg.textContent = res.ok ? "היעד הוסר." : data.detail || "הסרה נכשלה.";
+    if (res.ok) await loadStorage();
+  }
+});
+
+document.getElementById("storageVolumes")?.addEventListener("click", async (ev) => {
+  if (!isAdmin()) return;
+  const card = ev.target.closest?.("[data-volume-path]");
+  if (!card) return;
+  const mountPath = card.dataset.volumePath;
+  if (ev.target.closest?.("[data-volume-default]")) {
+    await registerVolumePath(mountPath, true);
+    return;
+  }
+  if (ev.target.closest?.("[data-volume-add]")) {
+    await registerVolumePath(mountPath, false);
+  }
+});
+
+document.getElementById("storageSmbForm")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!isAdmin()) return;
+  const form = ev.target;
+  const fd = new FormData(form);
+  const msg = document.getElementById("storageMsg");
+  if (msg) msg.textContent = "מחבר SMB…";
+  const res = await apiFetch("/api/admin/storage/mount/smb", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      host: String(fd.get("host") || "").trim(),
+      share: String(fd.get("share") || "").trim(),
+      username: String(fd.get("username") || "").trim(),
+      password: String(fd.get("password") || ""),
+      mount_name: String(fd.get("mount_name") || "").trim(),
+      make_default: fd.get("make_default") === "on",
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (msg) msg.textContent = res.ok ? "SMB חובר ונרשם." : data.detail || "חיבור SMB נכשל.";
+  if (res.ok) {
+    form.reset();
+    await loadStorage();
+  }
+});
+
+document.getElementById("storageNfsForm")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!isAdmin()) return;
+  const form = ev.target;
+  const fd = new FormData(form);
+  const msg = document.getElementById("storageMsg");
+  if (msg) msg.textContent = "מחבר NFS…";
+  const res = await apiFetch("/api/admin/storage/mount/nfs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      server_path: String(fd.get("server_path") || "").trim(),
+      mount_name: String(fd.get("mount_name") || "").trim(),
+      make_default: fd.get("make_default") === "on",
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (msg) msg.textContent = res.ok ? "NFS חובר ונרשם." : data.detail || "חיבור NFS נכשל.";
+  if (res.ok) {
+    form.reset();
+    await loadStorage();
+  }
+});
+
+document.getElementById("storageMigrateBtn")?.addEventListener("click", async () => {
+  if (!isAdmin()) return;
+  const msg = document.getElementById("storageMsg");
+  const res = await apiFetch("/api/admin/storage/migrate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (msg) msg.textContent = data.detail || "התחלת העברה נכשלה.";
+    return;
+  }
+  if (msg) msg.textContent = "העברה התחילה…";
+  renderMigrateProgress(data.migrate);
+  startStorageMigratePolling();
 });
 
 async function loadUsers() {

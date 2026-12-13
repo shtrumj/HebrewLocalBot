@@ -467,6 +467,9 @@ class CallSummaryService:
         self._seen_files: set[str] = set()
         self._lock = asyncio.Lock()
         self._live_start_lock = asyncio.Lock()
+        # One hangup speaker-split at a time — Metal cannot run two file ASRs.
+        self._speaker_split_lock = asyncio.Lock()
+        self._speaker_split_pending: set[str] = set()
         self._live_by_channel: dict[str, Any] = {}
         self._live_by_uniqueid: dict[str, str] = {}
         self._live_by_linkedid: dict[str, str] = {}
@@ -493,6 +496,11 @@ class CallSummaryService:
             self._tasks.append(asyncio.create_task(self._run_ami(), name="ami"))
         self._tasks.append(
             asyncio.create_task(self._poll_recordings(), name="recordings-poll")
+        )
+        self._tasks.append(
+            asyncio.create_task(
+                self._poll_pending_speaker_splits(), name="speaker-split-recover"
+            )
         )
         logger.info(
             "call summary service started (ami=%s live=%s host=%s)",
@@ -921,7 +929,7 @@ class CallSummaryService:
         if ended:
             keep_recording = await self._persist_local_call_record(ended)
             if keep_recording:
-                asyncio.create_task(self._separate_speakers(call_id))
+                self._enqueue_speaker_split(call_id)
             # Temporary MixMonitor audio is only for live ASR — remove from PBX.
             # Permanent catalog stays under data/voice_catalog/ on this machine.
             if self.config.get("ssh_enabled"):
@@ -1024,31 +1032,162 @@ class CallSummaryService:
                 row.get("source_phone"),
                 len(text),
             )
+            try:
+                from server.storage import archive_call_after_ready
+
+                archived = await asyncio.to_thread(
+                    archive_call_after_ready, ended.call_id
+                )
+                if archived.get("moved"):
+                    logger.info(
+                        "archived call %s → %s",
+                        ended.call_id,
+                        archived.get("storage_path"),
+                    )
+            except Exception:
+                logger.exception("archive after persist failed for %s", ended.call_id)
             return True
         except Exception:
             logger.exception("failed saving local call record for %s", ended.call_id)
             return True
 
-    async def _separate_speakers(self, call_id: str) -> None:
-        """Transcribe the other bridge leg and store both speakers on this call."""
-        try:
-            from server.call_summary import retranscribe_call
-
-            result = await asyncio.to_thread(retranscribe_call, call_id)
-        except Exception:
-            logger.exception("speaker split failed for %s", call_id)
+    def _enqueue_speaker_split(self, call_id: str) -> None:
+        """Queue dual-leg retranscribe; survives brief GPU backlog."""
+        cid = (call_id or "").strip()
+        if not cid:
             return
-        await self._hub.apply_retranscript(
-            call_id,
-            text=result.get("text") or "",
-            segments=list(result.get("segments") or []),
-            audio=result.get("audio") or {},
+        self._speaker_split_pending.add(cid)
+        try:
+            from server.voice_catalog import load_manifest, save_manifest
+
+            man = load_manifest(cid) or {}
+            if not man.get("speaker_split_pending"):
+                save_manifest(cid, {**man, "speaker_split_pending": True})
+        except Exception:
+            logger.debug("mark speaker_split_pending failed for %s", cid, exc_info=True)
+        asyncio.create_task(
+            self._separate_speakers(cid), name=f"speaker-split-{cid[:24]}"
         )
-        logger.info(
-            "speaker split saved %s speakers=%s",
-            call_id,
-            result.get("speakers"),
+
+    async def _separate_speakers(self, call_id: str) -> None:
+        """Transcribe both MixMonitor legs and store speaker turns on this call."""
+        cid = (call_id or "").strip()
+        if not cid:
+            return
+        async with self._speaker_split_lock:
+            last_exc: Exception | None = None
+            result: dict[str, Any] | None = None
+            for attempt in range(1, 4):
+                try:
+                    from server.call_summary import retranscribe_call
+
+                    result = await asyncio.to_thread(retranscribe_call, cid)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "speaker split attempt %d/3 failed for %s: %s",
+                        attempt,
+                        cid,
+                        exc,
+                    )
+                    await asyncio.sleep(0.8 * attempt)
+            if last_exc is not None or result is None:
+                logger.error(
+                    "speaker split failed for %s after retries",
+                    cid,
+                    exc_info=last_exc,
+                )
+                return
+            speakers = {
+                str(s)
+                for s in (result.get("speakers") or [])
+                if str(s) in {"agent", "caller"}
+            }
+            await self._hub.apply_retranscript(
+                cid,
+                text=result.get("text") or "",
+                segments=list(result.get("segments") or []),
+                audio=result.get("audio") or {},
+            )
+            self._speaker_split_pending.discard(cid)
+            try:
+                from server.voice_catalog import load_manifest, save_manifest
+
+                man = load_manifest(cid) or {}
+                save_manifest(
+                    cid,
+                    {
+                        **man,
+                        "speaker_split_pending": False,
+                        "speakers": sorted(speakers) or list(result.get("speakers") or []),
+                    },
+                )
+            except Exception:
+                logger.debug("clear speaker_split_pending failed", exc_info=True)
+            logger.info(
+                "speaker split saved %s speakers=%s",
+                cid,
+                result.get("speakers"),
+            )
+
+    async def _poll_pending_speaker_splits(self) -> None:
+        """Recover hangup splits that never finished (GPU backlog / restart)."""
+        await asyncio.sleep(20)
+        while True:
+            try:
+                pending = await asyncio.to_thread(self._discover_pending_speaker_splits)
+                for cid in pending:
+                    if cid in self._speaker_split_pending:
+                        continue
+                    logger.info("recovering pending speaker split for %s", cid)
+                    self._enqueue_speaker_split(cid)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("speaker-split recovery poll failed")
+            await asyncio.sleep(45)
+
+    def _discover_pending_speaker_splits(self) -> list[str]:
+        from server.voice_catalog import (
+            CATALOG_ROOT,
+            audio_path,
+            load_manifest,
+            load_segments,
         )
+
+        if not CATALOG_ROOT.exists():
+            return []
+        found: list[str] = []
+        for folder in CATALOG_ROOT.iterdir():
+            if not folder.is_dir():
+                continue
+            cid = folder.name
+            man = load_manifest(cid) or {}
+            if man.get("retranscribed_at") and not man.get("speaker_split_pending"):
+                continue
+            caller = audio_path(cid, "caller")
+            agent = audio_path(cid, "agent")
+            if not (
+                caller is not None
+                and caller.exists()
+                and agent is not None
+                and agent.exists()
+            ):
+                continue
+            if man.get("speaker_split_pending"):
+                found.append(cid)
+                continue
+            segs = load_segments(cid)
+            speakers = {
+                str(s.get("speaker") or "")
+                for s in segs
+                if str(s.get("speaker") or "") in {"agent", "caller"}
+            }
+            if segs and len(speakers) <= 1 and not man.get("retranscribed_at"):
+                found.append(cid)
+        return found[:8]
 
     async def _fetch_on_hangup(self, event: dict[str, str]) -> None:
         # Only pull an explicit recording path from AMI. Guessing

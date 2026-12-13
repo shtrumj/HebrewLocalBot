@@ -651,13 +651,19 @@ def save_analyzed_call(
             share_uuid = str(existing["share_uuid"]).strip()
         else:
             share_uuid = ensure_call_share_uuid(cid, path=path) or new_share_uuid()
+        try:
+            from server.storage import resolve_call_dir
+
+            storage_path = str(resolve_call_dir(cid, create=False).resolve())
+        except Exception:
+            storage_path = ""
         conn.execute(
             """
             INSERT INTO calls(
               id, started_at, ended_at, extension, source_phone, channel, uniqueid,
               share_uuid, customer_id, subject, transcript, summary, vibe_score, vibe_label,
-              language, tags, created_at, speakers_json, audio_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              language, tags, created_at, speakers_json, audio_json, storage_path
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               ended_at=excluded.ended_at,
               subject=excluded.subject,
@@ -668,6 +674,11 @@ def save_analyzed_call(
               tags=excluded.tags,
               speakers_json=excluded.speakers_json,
               audio_json=excluded.audio_json,
+              storage_path=CASE
+                WHEN excluded.storage_path IS NOT NULL AND excluded.storage_path != ''
+                THEN excluded.storage_path
+                ELSE calls.storage_path
+              END,
               share_uuid=CASE
                 WHEN calls.share_uuid IS NULL OR calls.share_uuid = ''
                 THEN excluded.share_uuid
@@ -694,6 +705,7 @@ def save_analyzed_call(
                 _now(),
                 json.dumps(speakers_list, ensure_ascii=False),
                 json.dumps(audio_map, ensure_ascii=False),
+                storage_path,
             ),
         )
     # Keep catalog manifest aligned with the durable share token.
@@ -779,8 +791,10 @@ def get_call(call_id: str, path: Path | None = None) -> Optional[dict]:
     data["tags"] = _parse(data.get("tags"), [])
     data["speakers"] = _parse(data.get("speakers_json"), [])
     data["audio"] = _parse(data.get("audio_json"), {})
+    data["tika"] = _parse(data.get("tika_json"), {})
     data.pop("speakers_json", None)
     data.pop("audio_json", None)
+    data.pop("tika_json", None)
     data["call_id"] = data.get("id")
     try:
         from server.share_ids import ensure_call_share_uuid
@@ -828,6 +842,31 @@ def delete_call(call_id: str, path: Path | None = None) -> None:
         return
     with connect(path) as conn:
         conn.execute("DELETE FROM calls WHERE id = ?", (call_id,))
+
+
+def update_call_summary(
+    call_id: str,
+    *,
+    summary: str,
+    subject: str | None = None,
+    path: Path | None = None,
+) -> None:
+    """Persist Gemini/LLM summary (and optional subject) on a CRM call row."""
+    cid = (call_id or "").strip()
+    if not cid:
+        return
+    summary_s = (summary or "").strip()
+    with connect(path) as conn:
+        if subject is not None:
+            conn.execute(
+                "UPDATE calls SET summary = ?, subject = ? WHERE id = ?",
+                (summary_s, (subject or "").strip()[:180], cid),
+            )
+        else:
+            conn.execute(
+                "UPDATE calls SET summary = ? WHERE id = ?",
+                (summary_s, cid),
+            )
 
 
 _SPEAKER_LINE = re.compile(r"^(?:נציג|לקוח|משולב)\s*:\s*")
@@ -970,18 +1009,47 @@ def search_calls(
     clauses: list[str] = []
     params: list[Any] = []
     if q:
-        clauses.append(
-            "(calls.transcript LIKE ? OR calls.subject LIKE ? OR calls.summary LIKE ? OR calls.source_phone LIKE ? OR customers.name LIKE ?)"
-        )
-        like = f"%{q}%"
-        params.extend([like, like, like, like, like])
+        like = f"%{q.strip()}%"
+        q_parts = [
+            "calls.transcript LIKE ?",
+            "calls.subject LIKE ?",
+            "calls.summary LIKE ?",
+            "calls.source_phone LIKE ?",
+            "customers.name LIKE ?",
+            "customers.company LIKE ?",
+        ]
+        params.extend([like, like, like, like, like, like])
+        # Digit-normalized phone match so "050-123" / "+97250…" find 050123….
+        q_digits = normalize_phone(q)
+        if len(q_digits) >= 3:
+            q_parts.append("calls.source_phone LIKE ?")
+            params.append(f"%{q_digits}%")
+            q_parts.append(
+                "EXISTS ("
+                "SELECT 1 FROM contacts ct "
+                "WHERE ct.customer_id = calls.customer_id AND ct.phone LIKE ?"
+                ")"
+            )
+            params.append(f"%{q_digits}%")
+        clauses.append("(" + " OR ".join(q_parts) + ")")
     if customer:
         clauses.append("(customers.name LIKE ? OR customers.company LIKE ?)")
         like = f"%{customer}%"
         params.extend([like, like])
     if phone:
-        clauses.append("calls.source_phone LIKE ?")
-        params.append(f"%{normalize_phone(phone)}%")
+        phone_digits = normalize_phone(phone)
+        phone_like = f"%{phone_digits or phone.strip()}%"
+        phone_parts = ["calls.source_phone LIKE ?"]
+        params.append(phone_like)
+        if len(phone_digits) >= 3:
+            phone_parts.append(
+                "EXISTS ("
+                "SELECT 1 FROM contacts ct "
+                "WHERE ct.customer_id = calls.customer_id AND ct.phone LIKE ?"
+                ")"
+            )
+            params.append(f"%{phone_digits}%")
+        clauses.append("(" + " OR ".join(phone_parts) + ")")
     if subject:
         clauses.append("calls.subject LIKE ?")
         params.append(f"%{subject}%")
@@ -1025,6 +1093,11 @@ def search_calls(
             item["tags"] = json.loads(item.get("tags") or "[]")
         except json.JSONDecodeError:
             item["tags"] = []
+        try:
+            item["tika"] = json.loads(item.get("tika_json") or "{}")
+        except json.JSONDecodeError:
+            item["tika"] = {}
+        item.pop("tika_json", None)
         ext = str(item.get("extension") or "").strip()
         source = str(item.get("source_phone") or "").strip()
         item["extension_alias"] = alias_by_ext.get(ext) or ""

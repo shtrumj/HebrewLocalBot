@@ -16,6 +16,7 @@ from server.config import ROOT
 
 logger = logging.getLogger(__name__)
 
+# Local staging root for live PCM capture (may differ from archived storage).
 CATALOG_ROOT = ROOT / "data" / "voice_catalog"
 
 
@@ -54,10 +55,10 @@ def bridge_identity_tokens(man: dict[str, Any] | None) -> set[str]:
 
 
 def catalog_dir(call_id: str) -> Path:
-    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id)
-    path = CATALOG_ROOT / safe
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    """Resolved call folder (archived storage_path or local staging)."""
+    from server.storage import resolve_call_dir
+
+    return resolve_call_dir(call_id, create=True)
 
 
 def write_wav_pcm16(path: Path, pcm16: bytes, *, sample_rate: int = 16_000) -> Path:
@@ -97,7 +98,9 @@ def save_segments(call_id: str, segments: list[dict[str, Any]]) -> Path:
 
 
 def load_segments(call_id: str) -> list[dict[str, Any]]:
-    path = catalog_dir(call_id) / "segments.json"
+    from server.storage import resolve_call_dir
+
+    path = resolve_call_dir(call_id, create=False) / "segments.json"
     if not path.exists():
         return []
     try:
@@ -121,8 +124,15 @@ def save_manifest(call_id: str, manifest: dict[str, Any]) -> Path:
 
 def duplicate_keeper(call_id: str) -> str:
     """The call id this catalog was collapsed into, without creating a folder."""
-    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id)
-    path = CATALOG_ROOT / safe / "manifest.json"
+    from server.storage import resolve_call_dir
+
+    path = resolve_call_dir(call_id, create=False) / "manifest.json"
+    if not path.exists():
+        # Legacy staging lookup without creating a new archive folder.
+        legacy = CATALOG_ROOT / "".join(
+            ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id
+        )
+        path = legacy / "manifest.json"
     if not path.exists():
         return ""
     try:
@@ -133,7 +143,9 @@ def duplicate_keeper(call_id: str) -> str:
 
 
 def load_manifest(call_id: str) -> dict[str, Any]:
-    path = catalog_dir(call_id) / "manifest.json"
+    from server.storage import resolve_call_dir
+
+    path = resolve_call_dir(call_id, create=False) / "manifest.json"
     if not path.exists():
         return {}
     try:
@@ -216,22 +228,47 @@ def finalize_call_audio(call_id: str) -> dict[str, str]:
 
 
 def list_catalog_calls(limit: int = 100) -> list[dict[str, Any]]:
-    if not CATALOG_ROOT.exists():
-        return []
+    from server.storage import get_call_storage_path, resolve_call_dir
+
+    folders: dict[str, Path] = {}
+    if CATALOG_ROOT.exists():
+        for path in CATALOG_ROOT.iterdir():
+            if path.is_dir():
+                folders[path.name] = path
+    try:
+        from server.db import connect
+
+        with connect() as conn:
+            rows_db = conn.execute(
+                "SELECT id, storage_path FROM calls WHERE storage_path != ''"
+            ).fetchall()
+        for row in rows_db:
+            cid = str(row["id"])
+            stored = Path(str(row["storage_path"] or ""))
+            if stored.is_dir():
+                folders[cid] = stored
+    except Exception:
+        logger.debug("list_catalog_calls storage scan failed", exc_info=True)
+
+    ranked = sorted(
+        folders.items(),
+        key=lambda item: item[1].stat().st_mtime if item[1].exists() else 0,
+        reverse=True,
+    )
     rows: list[dict[str, Any]] = []
-    for path in sorted(CATALOG_ROOT.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-        if not path.is_dir():
-            continue
-        man = load_manifest(path.name)
+    for call_id, folder in ranked:
+        man = load_manifest(call_id)
         if man.get("duplicate_of"):
             continue
-        segs = load_segments(path.name)
+        segs = load_segments(call_id)
         rows.append(
             {
-                "call_id": path.name,
+                "call_id": call_id,
                 "manifest": man,
                 "segments_count": len(segs),
                 "has_audio": bool((man.get("audio") or {})),
+                "storage_path": get_call_storage_path(call_id)
+                or str(resolve_call_dir(call_id, create=False)),
             }
         )
         if len(rows) >= limit:
@@ -240,7 +277,9 @@ def list_catalog_calls(limit: int = 100) -> list[dict[str, Any]]:
 
 
 def audio_path(call_id: str, kind: str = "mixed") -> Optional[Path]:
-    path = catalog_dir(call_id) / f"{kind}.wav"
+    from server.storage import resolve_call_dir
+
+    path = resolve_call_dir(call_id, create=False) / f"{kind}.wav"
     return path if path.exists() else None
 
 
@@ -507,6 +546,45 @@ def partition_legs(
         if real:
             keepers = real
             echoes.extend(mixed)
+
+    # MixMonitor sometimes writes the full mix into caller or agent. That fake
+    # "mono" is nearly identical to mixed and breaks turn splitting. Demote it
+    # and keep mixed as the other speaker channel when one clean mono remains.
+    mixed_path = audio_path(call_id, "mixed")
+    if mixed_path is not None and mixed_path.exists() and keepers:
+        mixed_samples, mixed_rate = read_wav_f32(mixed_path)
+        clean: list[tuple[str, Path]] = []
+        demoted: list[tuple[str, Path]] = []
+        for kind, path in keepers:
+            if kind == "mixed":
+                clean.append((kind, path))
+                continue
+            samples, rate = read_wav_f32(path)
+            corr = best_lag_correlation(
+                samples, mixed_samples, sample_rate=rate or mixed_rate
+            )
+            if corr >= 0.92:
+                demoted.append((kind, path))
+            else:
+                clean.append((kind, path))
+        if demoted and clean and not any(k == "mixed" for k, _ in clean):
+            # One real mono + the mix (standing in for the missing other side).
+            other = "caller" if clean[0][0] == "agent" else "agent"
+            keepers = [*clean, (other, mixed_path)]
+            echoes.extend(demoted)
+            logger.info(
+                "partition_legs %s: demoted near-mix %s; dual=%s",
+                call_id,
+                ",".join(k for k, _ in demoted),
+                ",".join(k for k, _ in keepers),
+            )
+        elif demoted and not clean:
+            keepers = [("mixed", mixed_path)]
+            echoes.extend(demoted)
+            logger.info(
+                "partition_legs %s: only near-mix legs; using mixed alone",
+                call_id,
+            )
     return keepers, echoes
 
 

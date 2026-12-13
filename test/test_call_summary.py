@@ -93,6 +93,62 @@ def test_summarize_transcript_fallback_hebrew(monkeypatch):
     assert result["processing_ms"] >= 0
 
 
+def test_normalize_three_line_summary():
+    from server.call_summary import _normalize_three_line_summary
+
+    raw = "שורה אחת\nשורה שתיים\nשורה שלוש\nשורה ארבע"
+    assert _normalize_three_line_summary(raw) == "שורה אחת\nשורה שתיים\nשורה שלוש"
+    para = "נושא החיבור. הסכימו על AnyDesk. יחזרו מחר."
+    out = _normalize_three_line_summary(para)
+    assert out.count("\n") == 2
+
+
+def test_summarize_prefers_gemini_when_available(monkeypatch):
+    from server import call_summary
+
+    monkeypatch.setattr(
+        call_summary,
+        "resolve_llm_config",
+        lambda: {
+            "provider": "auto",
+            "anthropic_api_key": "",
+            "gemini_api_key": "fake-key",
+        },
+    )
+
+    def fake_gemini(*_a, **_k):
+        return "נושא: חיבור\nמה קרה: תיקנו\nהמשך: מעקב מחר"
+
+    monkeypatch.setattr(call_summary, "_gemini_summarize", fake_gemini)
+    result = call_summary.summarize_transcript("תמליל בדיקה", language="he")
+    assert result["provider"] == "gemini"
+    assert result["model"] == "gemini-3.5-flash-lite"
+    assert result["summary"].count("\n") == 2
+
+
+def test_summarize_crm_call_skips_empty_transcript(monkeypatch):
+    from server import call_summary
+
+    monkeypatch.setattr(
+        "server.crm.get_call",
+        lambda cid, path=None: {
+            "id": cid,
+            "transcript": "",
+            "summary": "",
+            "subject": "",
+            "segments": [],
+        },
+    )
+    monkeypatch.setattr(
+        call_summary,
+        "summarize_transcript",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not call LLM")),
+    )
+    result = call_summary.summarize_crm_call("empty.1")
+    assert result["skipped"] is True
+    assert result["provider"] == "empty"
+
+
 def test_uncovered_recovery_skips_crosstalk_gibberish(monkeypatch):
     """A sub-second bleed spike must not become a fake Hebrew word like חככה."""
     import numpy as np

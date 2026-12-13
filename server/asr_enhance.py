@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
+import wave
 from functools import lru_cache
-from typing import Callable, Iterable
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger(__name__)
+
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e]")
+_TOKEN_STRIP = ".,?!;:\"'()[]"
+_SHORT_ACK_RE = re.compile(
+    r"^(כן|לא|אוקיי|אוקי|בסדר|תודה|תודה הרבה|שלום|הלו|רגע|טוב|יופי|סבבה)[\.!]?$",
+    re.IGNORECASE,
+)
 
 BASE_HE_PROMPT = (
     "שיחת טלפון בעברית בחברת טרוט. פתיחה: טרוט שלום. "
@@ -85,6 +95,25 @@ HE_GARBLE_MAP: dict[str, str] = {
     "אינגיניריק": "אינג'ינירייק",
     "אינגינייריק": "אינג'ינירייק",
     "enginirike": "Enginirike",
+}
+
+# Latin brand (lower) → Hebrew/phonetic ASR mishears. Applied only when that
+# brand is in the active lexicon (custom dictionary / CRM), so adding
+# "AnyDesk" actually rewrites «בין הידך» etc. Fuzzy token match cannot:
+# Hebrew tokens share almost no edit distance with Latin "AnyDesk".
+# Values: (pattern, repl) where repl may use "{c}" for the lexicon spelling.
+LATIN_BRAND_HE_ALIASES: dict[str, list[tuple[re.Pattern[str], str]]] = {
+    "anydesk": [
+        (re.compile(r"בין\s+הידך", re.IGNORECASE), "{c}"),
+        (re.compile(r"בין\s+הידיים", re.IGNORECASE), "{c}"),
+        # Whisper often hears "be-AnyDesk" as the Hebrew phrase «בני דוד».
+        (re.compile(r"בני\s*[\-]?\s*דוד", re.IGNORECASE), "ב{c}"),
+        (re.compile(r"בנידוד", re.IGNORECASE), "ב{c}"),
+        (re.compile(r"אני\s*דסק\w*", re.IGNORECASE), "{c}"),
+        (re.compile(r"אנידסק\w*", re.IGNORECASE), "{c}"),
+        (re.compile(r"אניי?\s*[\-_]?\s*דסק\w*", re.IGNORECASE), "{c}"),
+        (re.compile(r"any[\s\-]?desk\w*", re.IGNORECASE), "{c}"),
+    ],
 }
 
 IVR_CONTEXT_REPAIRS: list[tuple[re.Pattern[str], str]] = [
@@ -227,6 +256,271 @@ def filter_whisper_segments(segments: list[dict]) -> list[dict]:
             started = True
         out.append(seg)
     return out or list(segments)
+
+
+def _tokenize_he(text: str) -> list[str]:
+    cleaned = _BIDI_RE.sub("", text or "")
+    return [
+        tok.strip(_TOKEN_STRIP)
+        for tok in cleaned.split()
+        if tok.strip(_TOKEN_STRIP)
+    ]
+
+
+def is_repetition_hallucination(text: str) -> bool:
+    """True for Whisper loop nonsense (e.g. repeating «חברה גולדן הכנסת…»)."""
+    tokens = _tokenize_he(text)
+    n = len(tokens)
+    if n < 6:
+        return False
+    unique_ratio = len(set(tokens)) / n
+    # Long low-diversity loops are almost never real dialogue.
+    if n >= 16 and unique_ratio < 0.25:
+        return True
+    if n >= 12 and unique_ratio < 0.2:
+        return True
+    # Multi-word phrase loops (including short bleeds of a longer loop).
+    for gram_n in (3, 4, 5):
+        if n < gram_n * 2:
+            continue
+        counts: dict[tuple[str, ...], int] = {}
+        for i in range(n - gram_n + 1):
+            gram = tuple(tokens[i : i + gram_n])
+            counts[gram] = counts.get(gram, 0) + 1
+        if not counts:
+            continue
+        top = max(counts.values())
+        if top >= 3:
+            return True
+        # Two full repeats that cover most of the segment (bleed of a TV loop).
+        if top >= 2 and top * gram_n >= n * 0.5 and unique_ratio <= 0.65:
+            return True
+    return False
+
+
+def segment_window_rms(
+    wav_path: Path | str | None = None,
+    t0: float = 0.0,
+    t1: float = 0.0,
+    *,
+    samples: Any = None,
+    sample_rate: int = 16000,
+) -> float:
+    """PCM16 mono RMS for [t0, t1). Prefers in-memory samples when provided."""
+    start = max(0.0, float(t0) or 0.0)
+    end = max(start, float(t1) or start)
+    if samples is not None:
+        try:
+            import numpy as np
+
+            arr = np.asarray(samples, dtype=np.float64).reshape(-1)
+            i0 = int(start * sample_rate)
+            i1 = int(end * sample_rate)
+            chunk = arr[i0:i1]
+            if chunk.size == 0:
+                return 0.0
+            return float(np.sqrt(np.mean(np.square(chunk))))
+        except Exception:
+            logger.debug("segment_window_rms samples failed", exc_info=True)
+            return 0.0
+    if not wav_path:
+        return 0.0
+    path = Path(wav_path)
+    if not path.is_file():
+        return 0.0
+    try:
+        with wave.open(str(path), "rb") as handle:
+            rate = handle.getframerate() or sample_rate
+            channels = handle.getnchannels()
+            width = handle.getsampwidth()
+            nframes = handle.getnframes()
+            i0 = min(nframes, max(0, int(start * rate)))
+            i1 = min(nframes, max(i0, int(end * rate)))
+            handle.setpos(i0)
+            raw = handle.readframes(i1 - i0)
+        if width != 2 or not raw:
+            return 0.0
+        import array
+
+        samples_arr = array.array("h")
+        samples_arr.frombytes(raw)
+        if channels > 1:
+            # Mix to mono.
+            vals = [
+                sum(samples_arr[i : i + channels]) / channels
+                for i in range(0, len(samples_arr), channels)
+            ]
+        else:
+            vals = samples_arr
+        if not vals:
+            return 0.0
+        return math.sqrt(sum(float(v) * float(v) for v in vals) / len(vals))
+    except Exception:
+        logger.debug("segment_window_rms wav failed for %s", wav_path, exc_info=True)
+        return 0.0
+
+
+def _speech_median_rms(
+    segments: list[dict],
+    *,
+    speaker: str,
+    audio_by_speaker: dict[str, Path | str] | None,
+    samples_by_speaker: dict[str, Any] | None,
+    sample_rate: int,
+) -> float:
+    """Median RMS of non-loop segments for this speaker (fallback: mixed)."""
+    values: list[float] = []
+    for seg in segments:
+        if (seg.get("speaker") or "") != speaker:
+            continue
+        text = (seg.get("text") or "").strip()
+        if not text or is_repetition_hallucination(text):
+            continue
+        rms = _resolve_seg_rms(
+            seg,
+            speaker=speaker,
+            audio_by_speaker=audio_by_speaker,
+            samples_by_speaker=samples_by_speaker,
+            sample_rate=sample_rate,
+        )
+        if rms >= 400.0:
+            values.append(rms)
+    if not values:
+        return 0.0
+    values.sort()
+    return values[len(values) // 2]
+
+
+def _resolve_seg_rms(
+    seg: dict,
+    *,
+    speaker: str,
+    audio_by_speaker: dict[str, Path | str] | None,
+    samples_by_speaker: dict[str, Any] | None,
+    sample_rate: int,
+) -> float:
+    t0 = float(seg.get("t0") or 0.0)
+    t1 = float(seg.get("t1") or t0)
+    samples = None
+    wav = None
+    if samples_by_speaker:
+        samples = samples_by_speaker.get(speaker)
+        if samples is None:
+            samples = samples_by_speaker.get("mixed")
+    if audio_by_speaker:
+        wav = audio_by_speaker.get(speaker) or audio_by_speaker.get("mixed")
+    return segment_window_rms(
+        wav, t0, t1, samples=samples, sample_rate=sample_rate
+    )
+
+
+def drop_noise_hallucinations(
+    segments: list[dict],
+    *,
+    audio_by_speaker: dict[str, Path | str] | None = None,
+    samples_by_speaker: dict[str, Any] | None = None,
+    sample_rate: int = 16000,
+) -> list[dict]:
+    """Remove mid-call Whisper loops and quiet-background false speech.
+
+    Drops a segment when either:
+    - text is a high-repetition hallucination loop, or
+    - window RMS is below max(400, 0.12 * median speech RMS) for that leg.
+    """
+    if not segments:
+        return []
+    has_audio = bool(audio_by_speaker) or bool(samples_by_speaker)
+    median_cache: dict[str, float] = {}
+    kept: list[dict] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        if is_repetition_hallucination(text):
+            logger.info(
+                "drop repetition hallucination speaker=%s t0=%.1f text=%s",
+                seg.get("speaker"),
+                float(seg.get("t0") or 0.0),
+                text[:80],
+            )
+            continue
+        if has_audio:
+            speaker = str(seg.get("speaker") or "mixed")
+            if speaker not in median_cache:
+                median_cache[speaker] = _speech_median_rms(
+                    segments,
+                    speaker=speaker,
+                    audio_by_speaker=audio_by_speaker,
+                    samples_by_speaker=samples_by_speaker,
+                    sample_rate=sample_rate,
+                )
+            median = median_cache[speaker]
+            if median <= 0 and "mixed" not in median_cache:
+                median_cache["mixed"] = _speech_median_rms(
+                    segments,
+                    speaker="mixed",
+                    audio_by_speaker=audio_by_speaker,
+                    samples_by_speaker=samples_by_speaker,
+                    sample_rate=sample_rate,
+                )
+                # Fall back to any speaker's median if this leg has none.
+                if median <= 0:
+                    for other, val in median_cache.items():
+                        if val > 0:
+                            median = val
+                            break
+            rms = _resolve_seg_rms(
+                seg,
+                speaker=speaker,
+                audio_by_speaker=audio_by_speaker,
+                samples_by_speaker=samples_by_speaker,
+                sample_rate=sample_rate,
+            )
+            dur = max(0.0, float(seg.get("t1") or 0.0) - float(seg.get("t0") or 0.0))
+            tokens = _tokenize_he(text)
+            unique_ratio = (len(set(tokens)) / len(tokens)) if tokens else 1.0
+            # Soft real speech (e.g. «תודה הרבה») must not be dropped on energy alone.
+            # Energy drops quiet windows that also look sparse / loop-like, or are long
+            # near-silence with a fabricated sentence.
+            hard_thr = max(250.0, 0.08 * median) if median > 0 else 250.0
+            soft_thr = max(400.0, 0.12 * median) if median > 0 else 400.0
+            energy_drop = False
+            bare = " ".join(tokens)
+            short_ack = bool(_SHORT_ACK_RE.match(bare))
+            # Zero-width / click-timed fragments left by word merge bugs.
+            if dur < 0.08 and len(tokens) <= 6 and not short_ack:
+                energy_drop = True
+            # Near-silent scraps (TV bleed fragments like «חברי הכנסת»).
+            elif (
+                rms < 150.0
+                and dur >= 0.05
+                and len(tokens) <= 6
+                and not short_ack
+                and not _DIALOGUE_START_RE.search(text)
+            ):
+                energy_drop = True
+            elif rms > 0 and dur >= 2.0 and rms < hard_thr and not short_ack:
+                energy_drop = True
+            elif (
+                rms > 0
+                and dur >= 1.0
+                and rms < soft_thr
+                and not short_ack
+                and (unique_ratio <= 0.45 or len(tokens) >= 12)
+            ):
+                energy_drop = True
+            if energy_drop:
+                logger.info(
+                    "drop low-energy hallucination speaker=%s t0=%.1f rms=%.1f hard=%.1f soft=%.1f",
+                    speaker,
+                    float(seg.get("t0") or 0.0),
+                    rms,
+                    hard_thr,
+                    soft_thr,
+                )
+                continue
+        kept.append(seg)
+    return kept
 
 
 def domain_lexicon() -> list[str]:
@@ -597,6 +891,30 @@ def _apply_garble_and_context(text: str) -> str:
     return out
 
 
+def _apply_latin_brand_aliases(text: str, terms: list[str]) -> str:
+    """Rewrite Hebrew phonetic mishears when the Latin brand is in the lexicon."""
+    if not text or not terms:
+        return text
+    preferred: dict[str, str] = {}
+    for term in terms:
+        t = (term or "").strip()
+        if not t:
+            continue
+        key = re.sub(r"[\s\-_]+", "", t).lower()
+        if key in LATIN_BRAND_HE_ALIASES and key not in preferred:
+            preferred[key] = t
+    if not preferred:
+        return text
+    out = text
+    for key, rules in LATIN_BRAND_HE_ALIASES.items():
+        canon = preferred.get(key)
+        if not canon:
+            continue
+        for pattern, repl in rules:
+            out = pattern.sub(repl.replace("{c}", canon), out)
+    return out
+
+
 def _preserves_heard_word(heard: str, replacement: str) -> bool:
     """A lexicon hit may fix a confusable letter, not a different consonant.
 
@@ -618,6 +936,7 @@ def lexicon_correct(text: str, lexicon: Iterable[str] | None = None) -> str:
     if not text:
         return text
     text = _apply_garble_and_context(text)
+    text = _apply_latin_brand_aliases(text, terms)
     if not terms:
         return text
     text = _phrase_correct(text, terms)
@@ -988,6 +1307,253 @@ def polish_segments_with_context(
         if new != (seg.get("text") or "").strip():
             seg = {**seg, "text": new}
         out.append(seg)
+    return out
+
+
+_NAME_COMPANY_RE = re.compile(
+    r"(?<![א-ת])([א-ת]{2,12})\s+מ([א-ת]{4,20})(?![א-ת])"
+)
+_NAME_REPEAT_COMPANY_RE = re.compile(
+    r"(?<![א-ת])([א-ת]{2,12})\s*[,.]?\s*(?:אולי\s*[,.]?\s*)?\1\s+מ([א-ת]{4,20})(?![א-ת])"
+)
+_LEADING_NAME_PARTICLES = frozenset({"מה", "היה", "האם", "מי", "זה"})
+_BRAND_GARBLE_RE = re.compile(
+    r"^(?:ה)?(?:מיקרוסופ[טס]?|מיקרוסופס|גוגל|וואטסאפ|פייסבוק|אינסטגרם)$",
+    re.IGNORECASE,
+)
+_NAME_STOP = frozenset(
+    {
+        "שלום",
+        "תודה",
+        "בוקר",
+        "ערב",
+        "נשמע",
+        "בסדר",
+        "רגע",
+        "כמו",
+        "עוד",
+        "אין",
+        "יש",
+        "אני",
+        "אתה",
+        "אתם",
+        "אנחנו",
+        "היום",
+        "ממש",
+        "כבר",
+        "רק",
+        "גם",
+        "אז",
+        "כי",
+        "אם",
+        "לא",
+        "כן",
+        "אוקיי",
+        "הלו",
+    }
+)
+
+
+def _strip_trail_punct(text: str) -> tuple[str, str]:
+    raw = (text or "").strip()
+    m = re.search(r"([?!.,;:…]+)$", raw)
+    if not m:
+        return raw, ""
+    return raw[: m.start()].rstrip(), m.group(1)
+
+
+def harvest_call_name_phrases(
+    segments: list[dict],
+    *,
+    extra_terms: Iterable[str] | None = None,
+) -> list[str]:
+    """Pull Name + מCompany phrases revealed later in the call (and lexicon)."""
+    texts = [(seg.get("text") or "").strip() for seg in segments if (seg.get("text") or "").strip()]
+    blob = " ".join(texts)
+    given_counts: dict[str, int] = {}
+    for text in texts:
+        for tok in _tokenize_he(text):
+            if 2 <= len(tok) <= 12 and tok not in _NAME_STOP and tok not in _LEADING_NAME_PARTICLES:
+                given_counts[tok] = given_counts.get(tok, 0) + 1
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(phrase: str) -> None:
+        cleaned = " ".join((phrase or "").split())
+        if not cleaned or cleaned in seen:
+            return
+        seen.add(cleaned)
+        found.append(cleaned)
+
+    def company_ok(company: str) -> bool:
+        # «קומפלוט» after the מ-preposition — reject verb-like / function tails.
+        if not company or company in _NAME_STOP or len(company) < 5:
+            return False
+        if company in {"שלכם", "שלהם", "שלנו", "אתכם", "אותם", "יותר", "מאוד", "ספיק", "ישהו"}:
+            return False
+        if company.endswith(("ת", "ים", "ות", "ין")):
+            # Block מתחברת/משתמשים-style stems; proper nouns rarely need this.
+            return False
+        return True
+
+    # Strong signal only: «מאיה, אולי, מאיה מקומפלוט» (repeated given + מCompany).
+    for match in _NAME_REPEAT_COMPANY_RE.finditer(blob):
+        given, company = match.group(1), match.group(2)
+        if given in _NAME_STOP or not company_ok(company):
+            continue
+        add(f"{given} מ{company}")
+
+    # Also accept «NAME מCompany» when the given name is clearly repeated (≥3)
+    # and the company tail looks like a proper noun (blocks משלכם/מתחברת).
+    for match in _NAME_COMPANY_RE.finditer(blob):
+        given, company = match.group(1), match.group(2)
+        if given in _NAME_STOP or not company_ok(company):
+            continue
+        if given_counts.get(given, 0) < 3:
+            continue
+        # Company should not look like a conjugated verb/adjective stem.
+        if re.search(r"(חבר|משיך|צליח|בצע|שתמש|טען)", company):
+            continue
+        add(f"{given} מ{company}")
+
+    def maybe_add_lexicon_phrase(term: str) -> None:
+        tokens = _tokenize_he(str(term))
+        if not tokens or tokens[0] in _NAME_STOP:
+            return
+        # Name + מCompany only (skip IVR like «טרוט שלום»).
+        if len(tokens) != 2 or not tokens[1].startswith("מ"):
+            return
+        company_tail = tokens[1][1:]
+        if not company_ok(company_tail):
+            return
+        add(" ".join(tokens))
+
+    for term in extra_terms or []:
+        maybe_add_lexicon_phrase(term)
+
+    try:
+        from server.lexicon_store import custom_lexicon_terms
+
+        for term in custom_lexicon_terms():
+            maybe_add_lexicon_phrase(term)
+    except Exception:
+        logger.debug("lexicon harvest skipped", exc_info=True)
+
+    return found
+
+
+def _company_token_match(heard: str, company: str) -> bool:
+    h = _normalize_token(heard)
+    c = _normalize_token(company)
+    if not h or not c:
+        return False
+    if _token_similarity(h, c) >= 0.55:
+        return True
+    if _token_similarity(_hebrew_to_latin_approx(h), _hebrew_to_latin_approx(c)) >= 0.55:
+        return True
+    # Optional י after מ: מיק… ≈ מק…
+    h2 = re.sub(r"^מי", "מ", h)
+    c2 = re.sub(r"^מי", "מ", c)
+    if len(h2) >= 3 and len(c2) >= 3 and (h2[:3] == c2[:3] or h2[:2] == c2[:2]):
+        return True
+    if _BRAND_GARBLE_RE.match(h):
+        return True
+    return False
+
+
+def _first_name_match(heard_tokens: list[str], given: str) -> bool:
+    if not heard_tokens or not given:
+        return False
+    g = _normalize_token(given)
+    # Direct first token.
+    if _token_similarity(_normalize_token(heard_tokens[0]), g) >= 0.55:
+        return True
+    # Collapse leading particles: מה היה → מההיה ≈ מאיה
+    leading: list[str] = []
+    rest = list(heard_tokens)
+    while rest and _normalize_token(rest[0]) in _LEADING_NAME_PARTICLES:
+        leading.append(_normalize_token(rest.pop(0)))
+        if len(leading) >= 3:
+            break
+    if leading:
+        collapsed = "".join(leading)
+        if _token_similarity(collapsed, g) >= 0.55:
+            return True
+        if _token_similarity(_hebrew_to_latin_approx(collapsed), _hebrew_to_latin_approx(g)) >= 0.55:
+            return True
+    return False
+
+
+def _phrase_matches_heard(heard: str, phrase: str) -> bool:
+    heard_core, _punct = _strip_trail_punct(heard)
+    heard_tokens = _tokenize_he(heard_core)
+    phrase_tokens = _tokenize_he(phrase)
+    if not heard_tokens or not phrase_tokens:
+        return False
+    if len(heard_tokens) > 5:
+        return False
+    if len(phrase_tokens) < 2:
+        # Single lexicon name: require strong whole-string similarity only.
+        return _token_similarity(
+            _normalize_token("".join(heard_tokens)), _normalize_token(phrase)
+        ) >= 0.72
+
+    given = phrase_tokens[0]
+    company = phrase_tokens[-1]
+    if not _first_name_match(heard_tokens, given):
+        return False
+    # Company = last heard token (after stripping particles from the front).
+    body = list(heard_tokens)
+    while body and _normalize_token(body[0]) in _LEADING_NAME_PARTICLES:
+        body.pop(0)
+    if not body:
+        return False
+    last = body[-1]
+    return _company_token_match(last, company)
+
+
+def retroactive_name_repair(
+    segments: list[dict],
+    *,
+    extra_terms: Iterable[str] | None = None,
+) -> list[dict]:
+    """Rewrite short early nonsense once a real Name+Company appears later."""
+    if not segments:
+        return segments
+    phrases = harvest_call_name_phrases(segments, extra_terms=extra_terms)
+    if not phrases:
+        return segments
+
+    out: list[dict] = []
+    for seg in segments:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            out.append(seg)
+            continue
+        core, punct = _strip_trail_punct(text)
+        tokens = _tokenize_he(core)
+        if not tokens or len(tokens) > 5:
+            out.append(seg)
+            continue
+        replaced = False
+        for phrase in phrases:
+            if phrase in core:
+                continue
+            if not _phrase_matches_heard(core, phrase):
+                continue
+            new_text = f"{phrase}{punct}"
+            logger.info(
+                "retroactive name repair t0=%.1f %r -> %r",
+                float(seg.get("t0") or 0.0),
+                text,
+                new_text,
+            )
+            out.append({**seg, "text": new_text})
+            replaced = True
+            break
+        if not replaced:
+            out.append(seg)
     return out
 
 
@@ -1692,6 +2258,8 @@ def enhance_transcript(
     context_before: str = "",
     context_after: str = "",
 ) -> str:
+    if is_repetition_hallucination(text or ""):
+        return ""
     repaired = lexicon_correct(text, lexicon=lexicon)
     try:
         from server.corrections import apply_correction_pairs
@@ -1701,6 +2269,8 @@ def enhance_transcript(
         repaired = collapse_stutter_text(repaired)
     except Exception:
         pass
+    if is_repetition_hallucination(repaired):
+        return ""
     if use_bert:
         repaired = contextual_neighbor_polish(
             repaired,

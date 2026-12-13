@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from server.crm import save_analyzed_call, search_calls
@@ -8,6 +9,8 @@ from server.tika_contacts import (
     enrich_calls_from_tika,
     external_phone,
     identity_from_matches,
+    push_call_summary,
+    push_summary_for_call,
 )
 
 
@@ -119,3 +122,105 @@ def test_enrich_names_the_call_from_the_other_party(tmp_path: Path, monkeypatch)
     found = search_calls(path=db)
     assert found[0]["customer_name"] == "משה פרץ"
     assert found[0]["customer_company"] == "אינג'ניריקה"
+
+
+def test_push_call_summary_posts_json_with_api_key_header(monkeypatch):
+    captured: dict = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "id": 9,
+                    "external_id": "pbx-1",
+                    "linked": True,
+                    "open_tickets": [{"id": 8839, "status": "open", "issue": "Outlook"}],
+                    "candidates": [{"id": 8839, "status": "open", "issue": "Outlook"}],
+                }
+            ).encode("utf-8")
+
+    def fake_urlopen(request, timeout=0):
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        captured["body"] = json.loads(request.data.decode("utf-8"))
+        return _Resp()
+
+    monkeypatch.setenv("TIKA_API_CONTACTS_QUERY", "test-key")
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    result = push_call_summary(
+        external_id="pbx-1",
+        phone="+972501234567",
+        summary="הלקוחה לא מצליחה לפתוח את Outlook.",
+        started_at="2026-12-13T09:30:00+02:00",
+        duration_seconds=180,
+        transcript="שלום",
+        call_uuid="c5cb937a5dc3560ae46d8d8a6efa24f1",
+        recording_url="http://15.19.16.191:8000/calls/c5cb937a5dc3560ae46d8d8a6efa24f1",
+    )
+    assert result["linked"] is True
+    assert result["open_tickets"][0]["id"] == 8839
+    assert captured["method"] == "POST"
+    assert "key=" not in captured["url"].lower()
+    assert captured["headers"].get("x-api-key") == "test-key"
+    assert captured["body"]["phone"] in {"0501234567", "972501234567", "+972501234567"}
+    assert "Outlook" in captured["body"]["summary"]
+    assert captured["body"]["call_uuid"] == "c5cb937a5dc3560ae46d8d8a6efa24f1"
+    assert captured["body"]["recording_url"].startswith("http://")
+    assert captured["body"]["recording_url"].endswith(
+        "/calls/c5cb937a5dc3560ae46d8d8a6efa24f1"
+    )
+
+
+def test_push_summary_for_call_stores_tika_json(tmp_path: Path, monkeypatch):
+    db = tmp_path / "tika-sum.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="sum-1",
+        started_at="2026-12-13T07:00:00+00:00",
+        ended_at="2026-12-13T07:03:00+00:00",
+        extension="201",
+        source_phone="0501234567",
+        channel="SIP/201-1",
+        uniqueid="sum-1",
+        transcript="לקוח: יש בעיה ב-Outlook\nנציג: נבדוק",
+        summary="בעיית Outlook\nנפתחה בדיקה\nיחזרו ללקוח",
+        path=db,
+    )
+
+    captured: dict = {}
+
+    def fake_push(**kwargs):
+        captured.update(kwargs)
+        return {
+            "id": 3,
+            "external_id": kwargs["external_id"],
+            "call_uuid": kwargs.get("call_uuid") or "",
+            "recording_url": kwargs.get("recording_url") or "",
+            "linked": False,
+            "open_tickets": [],
+            "candidates": [
+                {"id": 100, "status": "open", "issue": "Outlook לא נפתח"}
+            ],
+            "customer_name": "Example Ltd",
+        }
+
+    monkeypatch.setattr("server.tika_contacts.push_call_summary", fake_push)
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://15.19.16.191:8000")
+    stored = push_summary_for_call("sum-1", path=db, force=True)
+    assert stored["id"] == 3
+    assert stored["candidates"][0]["id"] == 100
+    assert captured.get("call_uuid")
+    assert captured.get("recording_url", "").startswith("http://15.19.16.191:8000/calls/")
+    from server.crm import get_call
+
+    row = get_call("sum-1", path=db)
+    assert row["tika"]["candidates"][0]["issue"].startswith("Outlook")
+    assert row["tika"]["recording_url"].startswith("http://")

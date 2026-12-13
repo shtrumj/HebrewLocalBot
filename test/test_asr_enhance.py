@@ -3,14 +3,19 @@ from __future__ import annotations
 from pathlib import Path
 
 from server.asr_enhance import (
+    _apply_latin_brand_aliases,
     build_initial_prompt,
     enhance_transcript,
     choose_contextual_neighbor,
     confusable_substitution,
+    drop_noise_hallucinations,
     filter_whisper_segments,
+    harvest_call_name_phrases,
+    is_repetition_hallucination,
     lexicon_correct,
     mark_loose_context,
     maybe_swap_leg_labels,
+    retroactive_name_repair,
     strip_leading_background,
 )
 from server.voice_catalog import (
@@ -309,3 +314,161 @@ def test_context_marks_word_and_call_with_alternatives():
     assert found["החור"]["level"] == "word"
     assert found["החור פתוח"]["alt"] == "הכל פתוח"
     assert found["החור פתוח"]["level"] == "call"
+
+
+def test_is_repetition_hallucination_golden_loop():
+    loop = (
+        "האחרונה, חברה גולדן, הכנסת הנדבר בוועדה, חברה הכנסת גולדן, "
+        "הנדבר בוועדה, חברה גולדן, הכנסת הנדבר בוועדה, חברה גולדן, הכנסת "
+        "הנדבר בוועדה, חברה גולדן, הכנסת הנדבר בוועדה, חברה גולדן, הכנסת "
+        "הנדבר בוועדה, חברה גולדן, הכנסת הנדבר בוועדה, חברה גולדי הכנסת"
+    )
+    assert is_repetition_hallucination(loop) is True
+    bleed = "בוועדה, גולדן, הכנסת הנדבר בוועדה, גולדן, הכנסת חברה"
+    assert is_repetition_hallucination(bleed) is True
+    normal = "שלום, אני מחוברת לAnyDesk אבל החיבור לא יציב, אפשר לעזור?"
+    assert is_repetition_hallucination(normal) is False
+    assert enhance_transcript(loop) == ""
+    assert "AnyDesk" in enhance_transcript(normal) or "יציב" in enhance_transcript(normal)
+    thanks = "תודה הרבה."
+    assert is_repetition_hallucination(thanks) is False
+
+
+def test_drop_noise_hallucinations_removes_loop_keeps_dialogue():
+    loop = (
+        "חברה גולדן, הכנסת הנדבר בוועדה, חברה גולדן, הכנסת הנדבר בוועדה, "
+        "חברה גולדן, הכנסת הנדבר בוועדה, חברה גולדן, הכנסת הנדבר בוועדה"
+    )
+    segments = [
+        {
+            "speaker": "agent",
+            "text": "שלום וברכה, במה אפשר לעזור?",
+            "t0": 0.2,
+            "t1": 1.5,
+        },
+        {
+            "speaker": "agent",
+            "text": loop,
+            "t0": 521.4,
+            "t1": 538.9,
+        },
+        {
+            "speaker": "caller",
+            "text": "כן, החיבור לא יציב כבר כמה ימים.",
+            "t0": 540.0,
+            "t1": 543.0,
+        },
+    ]
+    kept = drop_noise_hallucinations(segments)
+    assert len(kept) == 2
+    assert all("גולדן" not in (s.get("text") or "") for s in kept)
+    assert kept[0]["text"].startswith("שלום")
+    assert "יציב" in kept[1]["text"]
+
+
+def test_retroactive_name_repair_microsofts_to_complot():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "מה היה מיקרוסופס?",
+            "t0": 1.6,
+            "t1": 2.4,
+        },
+        {
+            "speaker": "agent",
+            "text": "מאיה, אולי, מאיה מקומפלוט. להגיע הזמן.",
+            "t0": 3.4,
+            "t1": 5.7,
+        },
+        {
+            "speaker": "caller",
+            "text": "שלום.",
+            "t0": 8.0,
+            "t1": 8.5,
+        },
+    ]
+    assert "מאיה מקומפלוט" in harvest_call_name_phrases(segments)
+    fixed = retroactive_name_repair(segments)
+    assert fixed[0]["text"] == "מאיה מקומפלוט?"
+    assert fixed[1]["text"] == segments[1]["text"]
+    assert fixed[2]["text"] == "שלום."
+
+
+def test_retroactive_name_repair_keeps_unrelated_price_question():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "מה היה המחיר?",
+            "t0": 1.0,
+            "t1": 2.0,
+        },
+        {
+            "speaker": "agent",
+            "text": "מאיה, אולי, מאיה מקומפלוט.",
+            "t0": 3.0,
+            "t1": 4.0,
+        },
+    ]
+    fixed = retroactive_name_repair(segments)
+    assert fixed[0]["text"] == "מה היה המחיר?"
+
+
+def test_drop_noise_hallucinations_low_energy(tmp_path: Path):
+    import array
+    import math
+    import wave
+
+    rate = 16000
+    # Loud speech-like noise for "real" turns, near-silence for hallucination window.
+    speech = array.array("h", [int(8000 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(rate * 3)])
+    quiet = array.array("h", [40] * (rate * 3))
+    wav = tmp_path / "agent.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(speech.tobytes() + quiet.tobytes())
+
+    segments = [
+        {
+            "speaker": "agent",
+            "text": "בוקר טוב מה נשמע אצלך היום בעבודה",
+            "t0": 0.0,
+            "t1": 2.5,
+        },
+        {
+            "speaker": "agent",
+            # Not a text loop — should still drop on low energy.
+            "text": "רק רגע אני בודקת משהו במערכת התמיכה עכשיו",
+            "t0": 3.2,
+            "t1": 5.5,
+        },
+    ]
+    kept = drop_noise_hallucinations(
+        segments, audio_by_speaker={"agent": wav}, sample_rate=rate
+    )
+    assert len(kept) == 1
+    assert kept[0]["t0"] == 0.0
+
+
+def test_anydesk_hebrew_alias_when_in_lexicon():
+    heard = (
+        "כן, העניין שהחיבור בין הידך קורס, אני יכולה להתחיל את ההורדות"
+    )
+    # Gate: aliases only fire when the Latin brand is among the terms.
+    assert "בין הידך" in _apply_latin_brand_aliases(heard, ["תמיכה"])
+    assert "AnyDesk" in _apply_latin_brand_aliases(heard, ["AnyDesk"])
+
+    fixed = lexicon_correct(heard, lexicon=["AnyDesk", "תמיכה"])
+    assert "AnyDesk" in fixed
+    assert "בין הידך" not in fixed
+    assert "קורס" in fixed  # keep the following word ("crashes")
+
+    assert "AnyDesk" in enhance_transcript(
+        "אנידסק לא עובד", lexicon=["AnyDesk"]
+    )
+
+    cousins = "פעם האחרונה חיברו אותי בני דוד, הבעיה שהחיבור לא יציב"
+    fixed_cousins = lexicon_correct(cousins, lexicon=["AnyDesk"])
+    assert "בAnyDesk" in fixed_cousins or "AnyDesk" in fixed_cousins
+    assert "בני דוד" not in fixed_cousins

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -120,17 +121,36 @@ def save_call_record(
 
 SUMMARY_PROMPTS = {
     "he": (
-        "אתה מנתח שיחות טלפון. סכם את השיחה בעברית בפסקה קצרה: "
-        "נושא, החלטות, פעולות להמשך. בלי נקודות תבליט ארוכות."
+        "אתה מנתח שיחות טלפון בעברית עבור מוקד תמיכה. "
+        "כתוב סיכום קצר בדיוק 3 שורות (כל שורה משפט אחד):\n"
+        "1) נושא השיחה\n"
+        "2) מה קרה / מה הוסכם\n"
+        "3) פעולת המשך אם יש\n"
+        "בלי כותרות, בלי נקודות תבליט, בלי הקדמות. רק 3 שורות."
     ),
     "en": (
-        "You summarize phone calls. Write a short paragraph covering topic, "
-        "decisions, and next actions. No long bullet lists."
+        "Summarize this support phone call in exactly 3 short lines:\n"
+        "1) topic\n2) what happened / agreed\n3) next action if any\n"
+        "No headings, no bullets, no preamble — only 3 lines."
     ),
     "ar": (
-        "أنت تلخص المكالمات الهاتفية. اكتب فقرة قصيرة عن الموضوع والقرارات "
-        "والخطوات التالية."
+        "لخّص المكالمة في 3 أسطر قصيرة فقط: الموضوع، ما تم، والخطوة التالية. "
+        "بدون عناوين أو نقاط."
     ),
+}
+
+DEFAULT_GEMINI_SUMMARY_MODEL = "gemini-3.5-flash-lite"
+
+_summarize_all_lock = threading.Lock()
+_summarize_all_state: dict[str, Any] = {
+    "running": False,
+    "total": 0,
+    "done": 0,
+    "failed": 0,
+    "skipped": 0,
+    "current": "",
+    "error": "",
+    "only_missing": True,
 }
 
 
@@ -190,13 +210,12 @@ def transcribe_file(
     mark_context: bool = False,
 ) -> dict[str, Any]:
     """Run local mlx-whisper on a finished call recording."""
-    import mlx_whisper
-
     from server.asr_enhance import (
         build_initial_prompt,
         enhance_transcript,
         filter_whisper_segments,
     )
+    from server.mlx_gpu import mlx_transcribe
 
     creds = load_credentials()
     model_id = model or creds.get("model", MODEL)
@@ -217,12 +236,17 @@ def transcribe_file(
     }
     if prompt:
         kwargs["initial_prompt"] = prompt[:224]
-    from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
+    # Offline file ASR must keep Whisper word timestamps so dual-leg
+    # retranscribe can split turns. The LoRA adapter path returns plain text
+    # only — using it here collapsed calls into two giant per-leg blocks.
+    from server.asr_train.inference import active_adapter_path
 
     if active_adapter_path():
-        result = transcribe_with_active_model(str(audio_path), **kwargs)
-    else:
-        result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+        logger.info(
+            "skip LoRA adapter for file ASR (need word timestamps): %s",
+            audio_path,
+        )
+    result = mlx_transcribe(str(audio_path), **kwargs)
     raw_segments = list(result.get("segments") or [])
     filtered = filter_whisper_segments(raw_segments)
     text = " ".join(
@@ -254,10 +278,7 @@ def transcribe_file(
     # A long IVR prompt can collapse a real call into "!" or the opening word.
     if prompt and duration >= 6 and len(text) < max(24, duration * 3):
         retry_kwargs = {key: value for key, value in kwargs.items() if key != "initial_prompt"}
-        if active_adapter_path():
-            retry = transcribe_with_active_model(str(audio_path), **retry_kwargs)
-        else:
-            retry = mlx_whisper.transcribe(str(audio_path), **retry_kwargs)
+        retry = mlx_transcribe(str(audio_path), **retry_kwargs)
         retry_filtered = filter_whisper_segments(list(retry.get("segments") or []))
         retry_text = " ".join(
             (seg.get("text") or "").strip()
@@ -333,9 +354,13 @@ def transcribe_file(
             }
         )
     if use_bert and segments_out:
-        from server.asr_enhance import polish_segments_with_context
+        from server.asr_enhance import (
+            polish_segments_with_context,
+            retroactive_name_repair,
+        )
 
         segments_out = polish_segments_with_context(segments_out, language=lang)
+        segments_out = retroactive_name_repair(segments_out, extra_terms=lexicon)
         joined = " ".join(
             (seg.get("text") or "").strip()
             for seg in segments_out
@@ -374,15 +399,16 @@ def _decode_clip(
     sample_rate: int = 16_000,
 ) -> list[dict[str, Any]]:
     """Word-level decode of one window, with no IVR prompt."""
-    import mlx_whisper
     import numpy as np
+
+    from server.mlx_gpu import mlx_transcribe
 
     i0 = max(0, int(t0 * sample_rate))
     i1 = min(int(samples.shape[0]), int(t1 * sample_rate))
     if i1 - i0 < sample_rate // 2:
         return []
     clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
-    result = mlx_whisper.transcribe(
+    result = mlx_transcribe(
         clip,
         path_or_hf_repo=model_id,
         language=language if language != "auto" else None,
@@ -986,7 +1012,11 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             turn["speaker"] = relabel.get(turn["speaker"], turn["speaker"])
 
     try:
-        from server.asr_enhance import enhance_transcript, polish_segments_with_context
+        from server.asr_enhance import (
+            enhance_transcript,
+            polish_segments_with_context,
+            retroactive_name_repair,
+        )
 
         for turn in turns:
             turn["text"] = enhance_transcript(
@@ -995,6 +1025,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
         if use_bert and turns:
             turns = polish_segments_with_context(turns, language=language)
+        turns = retroactive_name_repair(turns, extra_terms=lexicon)
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
 
@@ -1030,6 +1061,35 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
                 }
             )
     segments.sort(key=lambda s: (float(s.get("t0") or 0.0), s.get("speaker") or ""))
+    try:
+        from server.asr_enhance import drop_noise_hallucinations
+
+        samples_by: dict[str, Any] = {}
+        for source in sources:
+            spk = str(source.get("speaker") or "mixed")
+            if relabel:
+                spk = relabel.get(spk, spk)
+            samples_by[spk] = source["samples"]
+        if "mixed" not in samples_by and sources:
+            # Prefer an explicit mixed source; else keep first leg as fallback.
+            for source in sources:
+                if source.get("speaker") == "mixed":
+                    samples_by["mixed"] = source["samples"]
+                    break
+        before_n = len(segments)
+        segments = drop_noise_hallucinations(
+            segments,
+            samples_by_speaker=samples_by,
+            sample_rate=sample_rate,
+        )
+        if len(segments) < before_n:
+            logger.info(
+                "dropped %d noise/hallucination segments for %s",
+                before_n - len(segments),
+                call_id,
+            )
+    except Exception:
+        logger.debug("noise hallucination filter failed", exc_info=True)
     try:
         from server.asr_enhance import mark_loose_context
 
@@ -1143,6 +1203,17 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     except Exception:
         logger.debug("CRM update after retranscribe failed", exc_info=True)
 
+    try:
+        from server.storage import archive_call_after_ready
+
+        archived = archive_call_after_ready(call_id)
+        if archived.get("moved") and archived.get("storage_path"):
+            man["storage_path"] = archived["storage_path"]
+            if archived.get("audio"):
+                man["audio"] = archived["audio"]
+    except Exception:
+        logger.debug("archive after retranscribe failed", exc_info=True)
+
     set_retranscribe_progress(
         call_id, percent=100, message="תמלול מחדש הושלם", status="done"
     )
@@ -1164,12 +1235,41 @@ def mark_call_loose_context(
     call_id: str, *, language: str = DEFAULT_LANGUAGE
 ) -> dict[str, Any]:
     """Mark loose words on a saved transcript. The heard text stays put."""
-    from server.asr_enhance import crm_lexicon, domain_lexicon, mark_loose_context
+    from server.asr_enhance import (
+        crm_lexicon,
+        domain_lexicon,
+        drop_noise_hallucinations,
+        mark_loose_context,
+    )
+    from server.config import ROOT
     from server.voice_catalog import load_manifest, load_segments, save_segments
 
     segments = load_segments(call_id)
     if not segments:
         raise FileNotFoundError(f"no transcript for call {call_id}")
+    try:
+        man = load_manifest(call_id) or {}
+        audio_by: dict[str, Path] = {}
+        for kind, rel in (man.get("audio") or {}).items():
+            if not rel:
+                continue
+            path = Path(str(rel))
+            if not path.is_absolute():
+                path = ROOT / path
+            if path.is_file():
+                audio_by[str(kind)] = path
+        # Prefer absolute storage_path legs when archived.
+        storage = Path(str(man.get("storage_path") or ""))
+        if storage.is_dir():
+            for kind in ("mixed", "caller", "agent"):
+                wav = storage / f"{kind}.wav"
+                if wav.is_file():
+                    audio_by[kind] = wav
+        segments = drop_noise_hallucinations(
+            segments, audio_by_speaker=audio_by or None
+        )
+    except Exception:
+        logger.debug("noise filter before loose marks failed", exc_info=True)
     man = load_manifest(call_id) or {}
     phone = (man.get("caller") or man.get("source_phone") or "").strip()
     lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
@@ -1194,11 +1294,75 @@ def _fallback_summary(transcript: str, language: str) -> str:
     return f"Auto summary: {preview}"
 
 
+def _is_llm_summary(summary: str) -> bool:
+    """True when summary looks like a real Gemini/LLM write-up (not transcript fallback)."""
+    text = (summary or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if text.startswith("סיכום אוטומטי") or low.startswith("auto summary:"):
+        return False
+    return True
+
+
+def _normalize_three_line_summary(text: str) -> str:
+    lines = [ln.strip(" -•\t") for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        # Model sometimes returns one paragraph — split on sentence ends.
+        parts = re.split(r"(?<=[.!?؟。])\s+", (text or "").strip())
+        lines = [p.strip(" -•\t") for p in parts if p.strip()]
+    return "\n".join(lines[:3]).strip()
+
+
+def _gemini_summarize(
+    transcript: str,
+    *,
+    system: str,
+    api_key: str,
+    model: str,
+) -> str:
+    import httpx
+
+    model_id = (model or DEFAULT_GEMINI_SUMMARY_MODEL).strip() or DEFAULT_GEMINI_SUMMARY_MODEL
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_id}:generateContent"
+    )
+    payload = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": transcript[:100_000]}]}],
+        "generationConfig": {
+            "maxOutputTokens": 400,
+            "temperature": 0.2,
+        },
+    }
+    with httpx.Client(timeout=90.0) as client:
+        # Prefer header over ?key= so request logs do not leak the API key.
+        response = client.post(
+            url,
+            json=payload,
+            headers={
+                "content-type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+        )
+        response.raise_for_status()
+        data = response.json()
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = candidates[0].get("content", {}).get("parts") or []
+    return " ".join(part.get("text", "") for part in parts).strip()
+
+
 def summarize_transcript(
     transcript: str,
     language: str = DEFAULT_LANGUAGE,
+    *,
+    prefer_gemini: bool = True,
+    model: str | None = None,
 ) -> dict[str, Any]:
-    """Summarize a call transcript via configured LLM, with local fallback."""
+    """Summarize a call transcript via Gemini 3.5 Flash-Lite (3 lines), with fallbacks."""
     import httpx
 
     start = time.perf_counter()
@@ -1206,9 +1370,29 @@ def summarize_transcript(
     system = SUMMARY_PROMPTS.get(language, SUMMARY_PROMPTS["en"])
     provider = "fallback"
     summary = ""
+    gemini_model = (
+        model
+        or os.getenv("GEMINI_SUMMARY_MODEL")
+        or DEFAULT_GEMINI_SUMMARY_MODEL
+    )
 
     try:
-        if cfg["provider"] in {"auto", "anthropic"} and cfg["anthropic_api_key"]:
+        use_gemini = bool(cfg.get("gemini_api_key")) and (
+            prefer_gemini
+            or cfg["provider"] in {"auto", "gemini"}
+        )
+        if use_gemini:
+            summary = _gemini_summarize(
+                transcript,
+                system=system,
+                api_key=str(cfg["gemini_api_key"]),
+                model=gemini_model,
+            )
+            if summary:
+                provider = "gemini"
+                summary = _normalize_three_line_summary(summary)
+
+        if not summary and cfg["provider"] in {"auto", "anthropic"} and cfg["anthropic_api_key"]:
             headers = {
                 "x-api-key": cfg["anthropic_api_key"],
                 "anthropic-version": "2023-06-01",
@@ -1233,29 +1417,8 @@ def summarize_transcript(
                 for block in data.get("content", [])
                 if block.get("type") == "text"
             ]
-            summary = " ".join(parts).strip()
+            summary = _normalize_three_line_summary(" ".join(parts).strip())
             provider = "anthropic"
-        elif cfg["gemini_api_key"] and cfg["provider"] in {"auto", "gemini"}:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.0-flash:generateContent?key={cfg['gemini_api_key']}"
-            )
-            payload = {
-                "system_instruction": {"parts": [{"text": system}]},
-                "contents": [
-                    {"role": "user", "parts": [{"text": transcript}]}
-                ],
-                "generationConfig": {"maxOutputTokens": 500, "temperature": 0.3},
-            }
-            with httpx.Client(timeout=60.0) as client:
-                response = client.post(url, json=payload)
-                response.raise_for_status()
-                data = response.json()
-            candidates = data.get("candidates") or []
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts") or []
-                summary = " ".join(part.get("text", "") for part in parts).strip()
-                provider = "gemini"
     except Exception:
         logger.exception("call summary llm failed; using fallback")
         summary = ""
@@ -1268,9 +1431,178 @@ def summarize_transcript(
     return {
         "summary": summary,
         "provider": provider,
+        "model": gemini_model if provider == "gemini" else "",
         "processing_ms": elapsed_ms,
         "language": language,
     }
+
+
+def summarize_crm_call(
+    call_id: str,
+    *,
+    language: str = DEFAULT_LANGUAGE,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Summarize one CRM call transcript and persist summary (+ subject from line 1)."""
+    from server.crm import get_call, update_call_summary
+
+    cid = (call_id or "").strip()
+    if not cid:
+        raise ValueError("call_id required")
+    row = get_call(cid)
+    if not row:
+        raise FileNotFoundError(f"call not found: {cid}")
+    def _push_tika(summary_text: str) -> dict[str, Any] | None:
+        if not _is_llm_summary(summary_text):
+            return None
+        try:
+            from server.tika_contacts import push_summary_for_call
+
+            return push_summary_for_call(cid, force=force)
+        except Exception:
+            logger.exception("tika summary push failed for %s", cid)
+            return None
+
+    existing = str(row.get("summary") or "").strip()
+    if existing and _is_llm_summary(existing) and not force:
+        tika = _push_tika(existing)
+        return {
+            "call_id": cid,
+            "summary": existing,
+            "skipped": True,
+            "provider": "existing",
+            "tika": tika or row.get("tika") or {},
+        }
+    transcript = str(row.get("transcript") or "").strip()
+    if not transcript:
+        # Prefer joined speaker segments when CRM transcript is empty.
+        segs = row.get("segments") or []
+        labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
+        transcript = "\n".join(
+            f"{labels.get(str(s.get('speaker') or ''), s.get('speaker') or '')}: {s.get('text') or ''}".strip()
+            for s in segs
+            if (s.get("text") or "").strip()
+        ).strip()
+    if not transcript:
+        # Empty / untranscribed calls — skip quietly (common in batch summarize-all).
+        return {
+            "call_id": cid,
+            "summary": existing,
+            "subject": str(row.get("subject") or ""),
+            "skipped": True,
+            "provider": "empty",
+            "reason": "no transcript",
+        }
+    result = summarize_transcript(transcript, language=language, prefer_gemini=True)
+    summary = result["summary"]
+    subject = summary.splitlines()[0][:180] if summary else str(row.get("subject") or "")
+    update_call_summary(cid, summary=summary, subject=subject)
+    tika = _push_tika(summary)
+    return {
+        "call_id": cid,
+        "summary": summary,
+        "subject": subject,
+        "skipped": False,
+        "provider": result.get("provider"),
+        "model": result.get("model"),
+        "processing_ms": result.get("processing_ms"),
+        "tika": tika or {},
+    }
+
+
+def summarize_all_progress() -> dict[str, Any]:
+    with _summarize_all_lock:
+        return dict(_summarize_all_state)
+
+
+def summarize_all_crm_calls(
+    *,
+    only_missing: bool = True,
+    language: str = DEFAULT_LANGUAGE,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Summarize every CRM call that has a transcript (Gemini 3.5 Flash-Lite)."""
+    from server.db import connect, ensure_db
+
+    ensure_db(path)
+    with _summarize_all_lock:
+        if _summarize_all_state.get("running"):
+            raise RuntimeError("summarize-all already running")
+        _summarize_all_state.update(
+            {
+                "running": True,
+                "total": 0,
+                "done": 0,
+                "failed": 0,
+                "skipped": 0,
+                "current": "",
+                "error": "",
+                "only_missing": only_missing,
+            }
+        )
+
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, transcript, summary
+            FROM calls
+            ORDER BY started_at DESC
+            """
+        ).fetchall()
+
+    targets: list[str] = []
+    for row in rows:
+        cid = str(row["id"] or "").strip()
+        if not cid:
+            continue
+        summary = str(row["summary"] or "").strip()
+        if only_missing and _is_llm_summary(summary):
+            continue
+        targets.append(cid)
+
+    with _summarize_all_lock:
+        _summarize_all_state["total"] = len(targets)
+
+    done = failed = skipped = 0
+    for cid in targets:
+        with _summarize_all_lock:
+            _summarize_all_state["current"] = cid
+        try:
+            result = summarize_crm_call(
+                cid, language=language, force=not only_missing
+            )
+            if result.get("skipped"):
+                skipped += 1
+            else:
+                done += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning("summarize failed for %s: %s", cid, exc)
+        with _summarize_all_lock:
+            _summarize_all_state["done"] = done
+            _summarize_all_state["failed"] = failed
+            _summarize_all_state["skipped"] = skipped
+
+    with _summarize_all_lock:
+        _summarize_all_state["running"] = False
+        _summarize_all_state["current"] = ""
+        if failed and not done and not skipped:
+            _summarize_all_state["error"] = "all summaries failed"
+    return summarize_all_progress()
+
+
+def start_summarize_all_async(
+    *,
+    only_missing: bool = True,
+    language: str = DEFAULT_LANGUAGE,
+) -> None:
+    thread = threading.Thread(
+        target=summarize_all_crm_calls,
+        kwargs={"only_missing": only_missing, "language": language},
+        daemon=True,
+        name="hlb-summarize-all",
+    )
+    thread.start()
 
 
 def process_recording(

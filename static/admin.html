@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=18" />
+    <link rel="stylesheet" href="/static/admin.css?v=25" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -42,6 +42,7 @@
           <button class="tab" role="tab" aria-selected="false" data-tab="lexicon">מילון ASR</button>
           <button class="tab" role="tab" aria-selected="false" data-tab="corrections">תיקוני ASR</button>
           <button class="tab" role="tab" aria-selected="false" data-tab="insights">תובנות</button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="storage" data-admin-only hidden>ניהול מידע</button>
           <button class="tab" role="tab" aria-selected="false" data-tab="users" data-admin-only hidden>משתמשים</button>
         </nav>
       </div>
@@ -92,9 +93,19 @@
             <h2>כל השיחות</h2>
             <p>סינון לפי תאריך, לקוח, טון, נושא, טלפון ושלוחה. לחץ על שיחה לפתיחת הקלטה ותמליל.</p>
           </div>
+          <div class="panel-actions">
+            <label class="inline-check admin-write">
+              <input id="summarizeOnlyMissing" type="checkbox" checked />
+              רק בלי סיכום
+            </label>
+            <button id="summarizeAllBtn" class="primary-btn admin-write" type="button" title="Gemini 3.5 Flash-Lite · 3 שורות לכל שיחה">
+              סכם הכל (Gemini)
+            </button>
+          </div>
         </header>
+        <p id="summarizeAllStatus" class="call-dialog-meta" aria-live="polite"></p>
         <form id="callsSearch" class="search-bar calls-search" aria-label="חיפוש שיחות">
-          <input name="q" type="search" placeholder="חיפוש חופשי בתמליל / נושא / טלפון" />
+          <input name="q" type="search" placeholder="חיפוש חופשי · תמליל / נושא / טלפון חיצוני" />
           <input name="customer" type="search" placeholder="לקוח" />
           <label class="date-field">
             מתאריך
@@ -111,7 +122,7 @@
             <option value="שלילי">שלילי</option>
           </select>
           <input name="subject" type="search" placeholder="נושא" />
-          <input name="phone" type="search" placeholder="טלפון מקור" />
+          <input name="phone" type="search" placeholder="טלפון חיצוני" />
           <input name="extension" type="search" placeholder="שלוחה" />
           <button class="primary-btn" type="submit">חפש</button>
         </form>
@@ -205,6 +216,72 @@
         </aside>
       </section>
 
+      <section id="panel-storage" class="panel" role="tabpanel" hidden data-admin-only>
+        <header class="panel-head">
+          <div>
+            <h2>ניהול מידע</h2>
+            <p>שידור חי נשמר מקומית; אחרי תמלול השיחה מועברת לברירת המחדל (Volumes / SMB / NFS).</p>
+          </div>
+          <button id="refreshStorageBtn" class="ghost-btn" type="button">רענון</button>
+        </header>
+        <div id="storageStatus" class="status-card"></div>
+        <p id="storageMsg" class="form-msg" aria-live="polite"></p>
+
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>יעדי אחסון</h2>
+            <p>בחר Volume מחובר או הוסף נתיב, והגדר כברירת מחדל לארכיון שיחות.</p>
+          </div>
+        </header>
+        <div id="storageTargets" class="results"></div>
+
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>Volumes במערכת</h2>
+            <p>כוננים תחת /Volumes שכבר מחוברים ב-macOS.</p>
+          </div>
+        </header>
+        <div id="storageVolumes" class="results"></div>
+
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>חיבור SMB (NAS)</h2>
+            <p>מתחבר דרך macOS (או ל־data/mounts). אפשר גם לחבר ב-Finder ואז «הוסף כיעד». הסיסמה לא נשמרת בלוג.</p>
+          </div>
+        </header>
+        <form id="storageSmbForm" class="search-bar lexicon-form admin-write" aria-label="חיבור SMB">
+          <input name="host" type="text" placeholder="host / IP" required autocomplete="off" />
+          <input name="share" type="text" placeholder="share" required autocomplete="off" />
+          <input name="username" type="text" placeholder="משתמש" autocomplete="username" />
+          <input name="password" type="password" placeholder="סיסמה" autocomplete="current-password" />
+          <input name="mount_name" type="text" placeholder="שם יעד (אופציונלי)" />
+          <label class="inline-check"><input name="make_default" type="checkbox" /> ברירת מחדל</label>
+          <button class="primary-btn" type="submit">חבר SMB</button>
+        </form>
+
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>חיבור NFS</h2>
+            <p>למשל nas.local:/volume1/calls</p>
+          </div>
+        </header>
+        <form id="storageNfsForm" class="search-bar lexicon-form admin-write" aria-label="חיבור NFS">
+          <input name="server_path" type="text" placeholder="host:/export" required autocomplete="off" />
+          <input name="mount_name" type="text" placeholder="שם יעד (אופציונלי)" />
+          <label class="inline-check"><input name="make_default" type="checkbox" /> ברירת מחדל</label>
+          <button class="primary-btn" type="submit">חבר NFS</button>
+        </form>
+
+        <header class="panel-head" style="margin-top:1.25rem">
+          <div>
+            <h2>העברת נתונים קיימים</h2>
+            <p>מעביר תיקיות שיחות מהאחסון המקומי ליעד ברירת המחדל (או יעד שנבחר).</p>
+          </div>
+          <button id="storageMigrateBtn" class="primary-btn admin-write" type="button">העבר נתונים קיימים</button>
+        </header>
+        <p id="storageMigrateStatus" class="call-dialog-meta" aria-live="polite"></p>
+      </section>
+
       <section id="panel-users" class="panel" role="tabpanel" hidden data-admin-only>
         <header class="panel-head">
           <div>
@@ -238,12 +315,15 @@
             <button id="shareCallBtn" class="ghost-btn" type="button" title="העתק קישור שיתוף ציבורי">שתף</button>
             <button id="exportTranscriptBtn" class="ghost-btn" type="button" title="ייצוא תמליל עם הפרדת דוברים">ייצא תמליל</button>
             <button id="compareElevenBtn" class="ghost-btn admin-write" type="button">השווה ל-ElevenLabs</button>
+            <button id="summarizeCallBtn" class="ghost-btn admin-write" type="button" title="סיכום 3 שורות · Gemini 3.5 Flash-Lite">סכם (Gemini)</button>
             <button id="contextMarksBtn" class="ghost-btn admin-write" type="button">בדוק קונטקסט</button>
             <button id="retranscribeBtn" class="ghost-btn admin-write" type="button">תמלל מחדש</button>
             <button value="cancel" class="ghost-btn" type="submit">סגור</button>
           </div>
         </header>
         <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
+        <pre id="callDetailSummary" class="call-summary" dir="auto" hidden></pre>
+        <div id="callDetailTika" class="call-tika" hidden aria-label="Tika tickets"></div>
         <div id="shareLinkRow" class="share-link-row" hidden>
           <a id="shareLink" href="" target="_blank" rel="noopener"></a>
           <button id="copyShareBtn" class="ghost-btn share-copy" type="button" aria-label="העתק קישור">העתק</button>
@@ -258,6 +338,6 @@
       </form>
     </dialog>
 
-    <script src="/static/admin.js?v=33" type="module"></script>
+    <script src="/static/admin.js?v=42" type="module"></script>
   </body>
 </html>

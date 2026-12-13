@@ -165,10 +165,10 @@ def transcribe_with_active_model(
                 adapter,
             )
 
-    import mlx_whisper
+    from server.mlx_gpu import mlx_transcribe
 
     model_id = path_or_hf_repo or MODEL
-    return mlx_whisper.transcribe(
+    return mlx_transcribe(
         audio if not isinstance(audio, Path) else str(audio),
         path_or_hf_repo=model_id,
         language=language if language != "auto" else None,

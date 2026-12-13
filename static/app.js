@@ -1,4 +1,5 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
+import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import {
   goLogin,
@@ -1125,6 +1126,29 @@ const callDetailRetranscribeStatus = document.getElementById(
   "callDetailRetranscribeStatus"
 );
 let activeCallDetailId = "";
+let activeCallDetailTurns = [];
+let unbindKaraoke = null;
+
+function stopKaraokeSync() {
+  if (typeof unbindKaraoke === "function") {
+    try {
+      unbindKaraoke();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  unbindKaraoke = null;
+}
+
+function startKaraokeSync() {
+  stopKaraokeSync();
+  if (!callDetailAudio || !callDetailSpeakers) return;
+  unbindKaraoke = bindMixedAudioKaraoke({
+    audioRoot: callDetailAudio,
+    speakersRoot: callDetailSpeakers,
+    getTurns: () => activeCallDetailTurns,
+  });
+}
 
 function speakerLabel(speaker, names) {
   const given = names && names[speaker];
@@ -1226,10 +1250,11 @@ function renderCallDetail(call, callId) {
         turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
       }
     }
+    activeCallDetailTurns = turns;
     callDetailSpeakers.innerHTML = turns
       .map(
-        (t) => `
-        <article class="speaker-turn ${t.speaker}">
+        (t, index) => `
+        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""}</div>
           <p dir="auto">${highlightLoose(t.text, t.loose, (value) =>
             String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")
@@ -1238,17 +1263,25 @@ function renderCallDetail(call, callId) {
       )
       .join("");
   } else {
+    activeCallDetailTurns = [];
     const text = call.text || call.final_text || call.partial_text || "";
     callDetailSpeakers.innerHTML = text
       ? `<article class="speaker-turn mixed"><div class="who">משולב</div><p dir="auto">${String(text).replace(/</g, "&lt;")}</p></article>`
       : `<p class="live-empty">אין תמליל עדיין.</p>`;
   }
   callDetailRaw.textContent = call.text || call.final_text || call.partial_text || "";
+  startKaraokeSync();
 }
+
+callDetailDialog?.addEventListener("close", () => {
+  stopKaraokeSync();
+});
 
 async function openCallDetail(callId) {
   if (!callDetailDialog || !callId) return;
+  stopKaraokeSync();
   activeCallDetailId = callId;
+  activeCallDetailTurns = [];
   callDetailTitle.textContent = "טוען שיחה…";
   callDetailMeta.textContent = "";
   if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = "";

@@ -66,6 +66,12 @@ def test_save_call_learns_customer_and_search(tmp_path: Path):
     assert len(customers) == 1
     assert "0521234567" in (customers[0].get("phones") or "")
 
+    # Free-text and phone filter match digit-normalized external numbers.
+    by_phone_q = search_calls(q="052-123-4567", path=db)
+    assert len(by_phone_q) == 1
+    by_phone_field = search_calls(phone="052 1234567", path=db)
+    assert len(by_phone_field) == 1
+
 
 def test_settings_roundtrip(tmp_path: Path):
     db = tmp_path / "settings.db"

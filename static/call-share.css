@@ -25,6 +25,14 @@
 .share-shell .speaker-turn {
   cursor: default;
 }
+.share-shell .speaker-turn.is-karaoke {
+  border-color: rgba(250, 204, 21, 0.95);
+  box-shadow:
+    0 0 0 1px rgba(250, 204, 21, 0.45),
+    0 0 22px rgba(250, 204, 21, 0.28);
+  background: rgba(250, 204, 21, 0.14);
+  transition: box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
 .share-shell .who-row {
   margin-bottom: 0.25rem;
 }

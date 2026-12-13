@@ -6,6 +6,7 @@ header. A short extension is not a phone and is never sent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ from server.db import connect
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONTACTS_URL = "https://tika.trot.co.il/api/contacts/by-phone"
+DEFAULT_SUMMARIES_URL = "https://tika.trot.co.il/api/calls/summaries"
 _MIN_PHONE = 9
 
 
@@ -43,6 +45,11 @@ def contacts_api_key() -> str:
 def contacts_api_url() -> str:
     load_dotenv()
     return (os.getenv("TIKA_CONTACTS_URL") or DEFAULT_CONTACTS_URL).strip()
+
+
+def summaries_api_url() -> str:
+    load_dotenv()
+    return (os.getenv("TIKA_SUMMARIES_URL") or DEFAULT_SUMMARIES_URL).strip()
 
 
 def identity_from_matches(matches: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -237,6 +244,232 @@ def external_phone(source_phone: str = "", caller: str = "", connected_line: str
         if len(phone) >= _MIN_PHONE:
             return phone
     return ""
+
+
+def _duration_seconds(started_at: str, ended_at: str) -> int | None:
+    def _parse(raw: str) -> Optional[datetime]:
+        text = (raw or "").strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    start = _parse(started_at)
+    end = _parse(ended_at)
+    if not start or not end:
+        return None
+    secs = int((end - start).total_seconds())
+    return secs if secs >= 0 else None
+
+
+def push_call_summary(
+    *,
+    external_id: str,
+    phone: str,
+    summary: str,
+    started_at: str = "",
+    duration_seconds: int | None = None,
+    direction: str = "inbound",
+    transcript: str = "",
+    call_uuid: str = "",
+    recording_url: str = "",
+) -> Optional[dict[str, Any]]:
+    """POST a PBX call summary to Tika for open-ticket linking.
+
+    Returns the parsed JSON body, or None when the request was skipped/failed.
+    """
+    key = contacts_api_key()
+    if not key:
+        logger.info("tika summary push skipped; TIKA_API_CONTACTS_QUERY is empty")
+        return None
+    phone_n = normalize_phone(phone)
+    if len(phone_n) < _MIN_PHONE:
+        logger.info(
+            "tika summary push skipped; phone too short for %s",
+            (external_id or "")[:24],
+        )
+        return None
+    summary_s = (summary or "").strip()
+    if not summary_s:
+        return None
+    payload: dict[str, Any] = {
+        "external_id": (external_id or "").strip(),
+        "phone": phone_n,
+        "summary": summary_s,
+        "direction": (direction or "inbound").strip() or "inbound",
+    }
+    if started_at:
+        payload["started_at"] = started_at
+    if duration_seconds is not None and duration_seconds >= 0:
+        payload["duration_seconds"] = int(duration_seconds)
+    transcript_s = (transcript or "").strip()
+    if transcript_s:
+        payload["transcript"] = transcript_s[:200_000]
+    uuid_s = (call_uuid or "").strip()
+    if uuid_s:
+        payload["call_uuid"] = uuid_s
+    url_s = (recording_url or "").strip()
+    if url_s.startswith(("http://", "https://")):
+        payload["recording_url"] = url_s
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        summaries_api_url(),
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-Key": key,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        logger.warning(
+            "tika summary push HTTP %s for %s phone…%s %s",
+            exc.code,
+            (external_id or "")[:24],
+            phone_n[-4:],
+            detail,
+        )
+        return None
+    except Exception:
+        logger.warning(
+            "tika summary push failed for %s",
+            (external_id or "")[:24],
+            exc_info=True,
+        )
+        return None
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        logger.warning("tika summary push returned non-JSON for %s", external_id)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def store_call_tika(
+    call_id: str,
+    payload: dict[str, Any],
+    *,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Persist Tika link result on the CRM call row."""
+    from server.db import ensure_db
+
+    ensure_db(path)
+    cid = (call_id or "").strip()
+    stored = dict(payload or {})
+    stored["pushed_at"] = _now()
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE calls SET tika_json = ? WHERE id = ?",
+            (json.dumps(stored, ensure_ascii=False), cid),
+        )
+    return stored
+
+
+def push_summary_for_call(
+    call_id: str,
+    *,
+    path: Path | None = None,
+    force: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Push this call's Gemini summary to Tika and store open-ticket links."""
+    from server.crm import get_call
+    from server.extension_aliases import crm_phone_for_call
+
+    row = get_call(call_id, path=path)
+    if not row:
+        return None
+    summary = str(row.get("summary") or "").strip()
+    if not summary or summary.startswith("סיכום אוטומטי") or summary.lower().startswith(
+        "auto summary:"
+    ):
+        return None
+    existing = row.get("tika") if isinstance(row.get("tika"), dict) else {}
+    if not existing:
+        raw = row.get("tika_json")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                existing = json.loads(raw)
+            except json.JSONDecodeError:
+                existing = {}
+    from server.config import share_url
+    from server.share_ids import ensure_call_share_uuid
+
+    share = str(row.get("share_uuid") or "").strip()
+    if not share:
+        share = ensure_call_share_uuid(str(row.get("id") or call_id), path=path) or ""
+    recording = share_url(share) if share else ""
+    summary_hash = hashlib.sha1(summary.encode("utf-8")).hexdigest()[:16]
+    if (
+        not force
+        and isinstance(existing, dict)
+        and existing.get("id") is not None
+        and existing.get("summary_hash") == summary_hash
+        and (not recording or existing.get("recording_url") == recording)
+    ):
+        return existing
+
+    connected = ""
+    try:
+        from server.voice_catalog import CATALOG_ROOT
+
+        safe = "".join(
+            ch if ch.isalnum() or ch in "._-" else "-"
+            for ch in str(row.get("id") or call_id)
+        )
+        manifest_path = CATALOG_ROOT / safe / "manifest.json"
+        if manifest_path.exists():
+            man = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(man, dict):
+                connected = str(man.get("connected_line") or man.get("caller") or "")
+    except Exception:
+        connected = ""
+    phone = crm_phone_for_call(
+        source_phone=str(row.get("source_phone") or ""),
+        connected_line=connected,
+        extension=str(row.get("extension") or ""),
+    )
+    if len(normalize_phone(phone)) < _MIN_PHONE:
+        phone = external_phone(
+            str(row.get("source_phone") or ""),
+            connected,
+            str(row.get("extension") or ""),
+        )
+    duration = _duration_seconds(
+        str(row.get("started_at") or ""),
+        str(row.get("ended_at") or ""),
+    )
+    result = push_call_summary(
+        external_id=str(row.get("id") or call_id),
+        phone=phone,
+        summary=summary,
+        started_at=str(row.get("started_at") or ""),
+        duration_seconds=duration,
+        direction="inbound",
+        transcript=str(row.get("transcript") or ""),
+        call_uuid=share,
+        recording_url=recording,
+    )
+    if not result:
+        return None
+    result["summary_hash"] = summary_hash
+    if share and not result.get("call_uuid"):
+        result["call_uuid"] = share
+    if recording and not result.get("recording_url"):
+        result["recording_url"] = recording
+    return store_call_tika(str(row.get("id") or call_id), result, path=path)
 
 
 def enrich_calls_from_tika(path: Path | None = None) -> dict[str, int]:

@@ -118,6 +118,17 @@ CREATE TABLE IF NOT EXISTS extension_aliases (
   display_name TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS storage_targets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'local',
+  mount_path TEXT NOT NULL DEFAULT '',
+  share_url TEXT NOT NULL DEFAULT '',
+  is_default INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
 
 MIGRATIONS = (
@@ -125,6 +136,8 @@ MIGRATIONS = (
     "ALTER TABLE calls ADD COLUMN audio_json TEXT NOT NULL DEFAULT '{}'",
     "ALTER TABLE calls ADD COLUMN share_uuid TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE customers ADD COLUMN email TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE calls ADD COLUMN storage_path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE calls ADD COLUMN tika_json TEXT NOT NULL DEFAULT '{}'",
 )
 
 

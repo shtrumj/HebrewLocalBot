@@ -133,6 +133,10 @@ def _auth_needs_admin(path: str, method: str) -> bool:
         return True
     if path.startswith("/api/admin/asr") and m != "GET":
         return True
+    if path.startswith("/api/admin/storage") and m != "GET":
+        return True
+    if path.startswith("/api/admin/calls") and m != "GET":
+        return True
     if m == "POST" and path.startswith("/api/calls/"):
         # retranscribe / corrections / context / eleven / deltas / summarize
         return True
@@ -232,6 +236,14 @@ async def on_startup() -> None:
         )
     except Exception:
         logger.exception("share uuid backfill failed")
+    try:
+        from server.storage import backfill_storage_paths, ensure_storage_tables
+
+        ensure_storage_tables()
+        filled = backfill_storage_paths()
+        logger.info("storage path backfill updated=%s", filled)
+    except Exception:
+        logger.exception("storage path backfill failed")
     await call_summary_service.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
         logger.info("skipping model warmup")
@@ -372,6 +384,155 @@ async def admin_extensions_delete(extension: str) -> dict:
     if not ok:
         raise HTTPException(status_code=404, detail="extension not found")
     return {"ok": True}
+
+
+class StorageTargetRequest(BaseModel):
+    name: str = ""
+    kind: str = "volume"
+    mount_path: str = ""
+    share_url: str = ""
+    make_default: bool = False
+
+
+class StorageDefaultRequest(BaseModel):
+    target_id: str = ""
+
+
+class StorageMountSmbRequest(BaseModel):
+    host: str = ""
+    share: str = ""
+    username: str = ""
+    password: str = ""
+    mount_name: str = ""
+    make_default: bool = False
+
+
+class StorageMountNfsRequest(BaseModel):
+    server_path: str = ""
+    mount_name: str = ""
+    make_default: bool = False
+
+
+class StorageMigrateRequest(BaseModel):
+    target_id: str = ""
+
+
+class SummarizeAllRequest(BaseModel):
+    only_missing: bool = True
+
+
+@app.get("/api/admin/storage")
+async def admin_storage_overview() -> dict:
+    from server.storage import storage_overview
+
+    return storage_overview()
+
+
+@app.post("/api/admin/storage/targets")
+async def admin_storage_register(body: StorageTargetRequest) -> dict:
+    from server.storage import register_target
+
+    try:
+        row = register_target(
+            name=body.name,
+            kind=body.kind,
+            mount_path=body.mount_path,
+            share_url=body.share_url,
+            make_default=bool(body.make_default),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "item": row}
+
+
+@app.post("/api/admin/storage/default")
+async def admin_storage_set_default(body: StorageDefaultRequest) -> dict:
+    from server.storage import set_default_target
+
+    try:
+        row = set_default_target(body.target_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "item": row}
+
+
+@app.delete("/api/admin/storage/targets/{target_id}")
+async def admin_storage_delete(target_id: str, unmount: bool = False) -> dict:
+    from server.storage import delete_target
+
+    try:
+        ok = delete_target(target_id, unmount=unmount)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="target not found")
+    return {"ok": True}
+
+
+@app.post("/api/admin/storage/mount/smb")
+async def admin_storage_mount_smb(body: StorageMountSmbRequest) -> dict:
+    from server.storage import mount_smb, set_default_target
+
+    try:
+        row = mount_smb(
+            host=body.host,
+            share=body.share,
+            username=body.username,
+            password=body.password,
+            mount_name=body.mount_name,
+        )
+        if body.make_default and row.get("id"):
+            row = set_default_target(str(row["id"]))
+    except (ValueError, RuntimeError, OSError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "item": row}
+
+
+@app.post("/api/admin/storage/mount/nfs")
+async def admin_storage_mount_nfs(body: StorageMountNfsRequest) -> dict:
+    from server.storage import mount_nfs, set_default_target
+
+    try:
+        row = mount_nfs(server_path=body.server_path, mount_name=body.mount_name)
+        if body.make_default and row.get("id"):
+            row = set_default_target(str(row["id"]))
+    except (ValueError, RuntimeError, OSError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "item": row}
+
+
+@app.post("/api/admin/storage/migrate")
+async def admin_storage_migrate(body: StorageMigrateRequest) -> dict:
+    from server.storage import (
+        get_default_root,
+        list_targets,
+        migrate_progress,
+        start_migrate_all_async,
+    )
+
+    progress = migrate_progress()
+    if progress.get("running"):
+        raise HTTPException(status_code=409, detail="migration already running")
+    dest = ""
+    tid = (body.target_id or "").strip()
+    if tid:
+        match = next((t for t in list_targets() if t.get("id") == tid), None)
+        if not match:
+            raise HTTPException(status_code=404, detail="target not found")
+        dest = str(match.get("mount_path") or "")
+    else:
+        dest = str(get_default_root())
+    if not dest:
+        raise HTTPException(status_code=400, detail="no destination")
+    start_migrate_all_async(dest, target_id=tid)
+    return {"ok": True, "migrate": migrate_progress()}
+
+
+@app.get("/api/admin/storage/migrate/progress")
+async def admin_storage_migrate_progress() -> dict:
+    from server.storage import migrate_progress
+
+    return migrate_progress()
 
 
 @app.get("/api/admin/users")
@@ -986,6 +1147,48 @@ class CallSummarizeRequest(BaseModel):
     text: str = Field(default="", max_length=50_000)
     language: str = Field(default=DEFAULT_LANGUAGE, max_length=16)
     path: Optional[str] = Field(default=None, max_length=1024)
+
+
+@app.post("/api/admin/calls/summarize-all")
+async def admin_summarize_all_calls(body: SummarizeAllRequest) -> dict:
+    """Batch-summarize CRM calls with Gemini 3.5 Flash-Lite (3 lines each)."""
+    from server.call_summary import (
+        start_summarize_all_async,
+        summarize_all_progress,
+    )
+
+    progress = summarize_all_progress()
+    if progress.get("running"):
+        raise HTTPException(status_code=409, detail="summarize-all already running")
+    start_summarize_all_async(only_missing=bool(body.only_missing))
+    return {"ok": True, "summarize": summarize_all_progress()}
+
+
+@app.get("/api/admin/calls/summarize-all/progress")
+async def admin_summarize_all_progress() -> dict:
+    from server.call_summary import summarize_all_progress
+
+    return summarize_all_progress()
+
+
+@app.post("/api/calls/{call_id}/summarize")
+async def summarize_one_call(call_id: str, force: bool = False) -> dict:
+    """Summarize one CRM call (Gemini 3.5 Flash-Lite, 3 lines)."""
+    from server.call_summary import summarize_crm_call
+
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            reply_executor,
+            lambda: summarize_crm_call(call_id, force=force),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:300]) from exc
+    return {"ok": True, **result}
 
 
 @app.post("/api/calls/summarize")

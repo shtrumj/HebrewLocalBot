@@ -1,4 +1,5 @@
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
+import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -100,6 +101,28 @@ const copyLinkBtn = document.getElementById("copyLinkBtn");
 
 let activePayload = null;
 let activeTurns = [];
+let unbindKaraoke = null;
+
+function stopKaraokeSync() {
+  if (typeof unbindKaraoke === "function") {
+    try {
+      unbindKaraoke();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  unbindKaraoke = null;
+}
+
+function startKaraokeSync() {
+  stopKaraokeSync();
+  if (!shareAudio || !shareSpeakers) return;
+  unbindKaraoke = bindMixedAudioKaraoke({
+    audioRoot: shareAudio,
+    speakersRoot: shareSpeakers,
+    getTurns: () => activeTurns,
+  });
+}
 
 async function loadShare() {
   const uuid = shareUuidFromPath();
@@ -107,6 +130,7 @@ async function loadShare() {
     shareStatus.textContent = "קישור שיתוף לא תקין.";
     return;
   }
+  stopKaraokeSync();
   try {
     const res = await fetch(`/api/calls/share/${encodeURIComponent(uuid)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -145,8 +169,8 @@ async function loadShare() {
     if (activeTurns.length) {
       shareSpeakers.innerHTML = activeTurns
         .map(
-          (t) => `
-        <article class="speaker-turn ${t.speaker}">
+          (t, index) => `
+        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who-row">
             <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${
               t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""
@@ -166,6 +190,7 @@ async function loadShare() {
     exportBtn.disabled = !(activeTurns.length || (call.text || "").trim());
     shareStatus.textContent = "";
     document.title = `${shareTitle.textContent} · HebrewLocalBot`;
+    startKaraokeSync();
   } catch (err) {
     shareStatus.textContent = "לא ניתן לטעון את התמליל — ייתכן שהקישור אינו קיים.";
     shareSpeakers.innerHTML = "";
