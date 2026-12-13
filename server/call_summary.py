@@ -784,6 +784,7 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
 
 def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
     from server.asr_enhance import (
+        build_initial_prompt,
         crm_lexicon,
         domain_lexicon,
     )
@@ -822,6 +823,14 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
                 "אינג'ינירייק",
             ]
         )
+    )
+    from server.asr_enhance import is_desk_opener_call, repair_desk_greeting
+
+    # Desk channel answering (outside or internal) — ~95% open with "טרוט שלום".
+    desk_opener = is_desk_opener_call(
+        channel=str(man.get("channel") or ""),
+        caller=str(man.get("caller") or man.get("source_phone") or ""),
+        connected_line=str(man.get("connected_line") or ""),
     )
 
     set_retranscribe_progress(call_id, percent=8, message="מאתר ערוצי שיחה…")
@@ -924,7 +933,17 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             percent=15 + (index * 55 / leg_count),
             message=f"מתמלל ערוץ {index + 1}/{leg_count}…",
         )
-        result = transcribe_file(source["path"], language=language, lexicon=lexicon)
+        leg_prompt = build_initial_prompt(
+            language=language,
+            known_terms=lexicon,
+            desk_opener=desk_opener,
+        )
+        result = transcribe_file(
+            source["path"],
+            language=language,
+            lexicon=lexicon,
+            initial_prompt=leg_prompt,
+        )
         leg_results[source["speaker"]] = result
         dur = float(result.get("audio_seconds") or 0.0)
         if dur <= 0 and source["samples"].size:
@@ -1038,16 +1057,23 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             turn["text"] = enhance_transcript(
                 turn["text"], language=language, use_bert=False, lexicon=lexicon
             )
+            if desk_opener:
+                turn["text"] = repair_desk_greeting(turn["text"])
         use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
         if use_bert and turns:
             turns = polish_segments_with_context(turns, language=language)
         turns = retroactive_name_repair(turns, extra_terms=lexicon)
+        if desk_opener:
+            for turn in turns:
+                turn["text"] = repair_desk_greeting(turn.get("text") or "")
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
 
     segments: list[dict[str, Any]] = []
     for turn in turns:
         turn_text = collapse_laughter((turn.get("text") or "").strip())
+        if desk_opener:
+            turn_text = repair_desk_greeting(turn_text)
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
         segments.append(

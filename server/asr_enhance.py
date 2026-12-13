@@ -116,11 +116,32 @@ LATIN_BRAND_HE_ALIASES: dict[str, list[tuple[re.Pattern[str], str]]] = {
     ],
 }
 
-IVR_CONTEXT_REPAIRS: list[tuple[re.Pattern[str], str]] = [
+# Desk opener: Whisper often hears "טרוט שלום" as "תראו את שלום" / "תראו שלום".
+DESK_GREETING_REPAIRS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"(?:תודה|טורוט|trot|trott)\s+שלום", re.IGNORECASE),
         "טרוט שלום",
     ),
+    (
+        re.compile(r"תרא[הוי]?\s+את\s+שלום"),
+        "טרוט שלום",
+    ),
+    (
+        re.compile(r"תרא[הוי]?\s+שלום"),
+        "טרוט שלום",
+    ),
+    (
+        re.compile(r"תרו+ט\s+שלום"),
+        "טרוט שלום",
+    ),
+    (
+        re.compile(r"תראות\s+שלום"),
+        "טרוט שלום",
+    ),
+]
+
+IVR_CONTEXT_REPAIRS: list[tuple[re.Pattern[str], str]] = [
+    *DESK_GREETING_REPAIRS,
     (
         re.compile(r"קול\s+המועצה"),
         "כל המועצה",
@@ -540,16 +561,67 @@ def domain_lexicon() -> list[str]:
     return out
 
 
+def is_desk_opener_call(
+    *,
+    channel: str = "",
+    caller: str = "",
+    connected_line: str = "",
+) -> bool:
+    """True when the monitored leg is a desk extension (agent answers).
+
+    Not limited to ext↔ext: outside callers answered on SIP/209 still open
+    with "טרוט שלום" ~95% of the time.
+    """
+    try:
+        from server.extension_aliases import is_desk_extension, resolve_call_parties
+
+        parties = resolve_call_parties(
+            channel=channel,
+            caller=caller,
+            connected_line=connected_line,
+        )
+        if parties.get("local_extension"):
+            return True
+        if parties.get("is_internal"):
+            return True
+        return is_desk_extension(caller) and is_desk_extension(connected_line)
+    except Exception:
+        logger.debug("desk opener detect failed", exc_info=True)
+        return False
+
+
+def repair_desk_greeting(text: str) -> str:
+    """Force common Whisper garbles of the Trott desk opener to canonical form."""
+    if not text:
+        return text
+    out = text
+    for pattern, repl in DESK_GREETING_REPAIRS:
+        out = pattern.sub(repl, out)
+    # Collapse "טרוט שלום — טרוט שלום" / duplicated opener from dual decode.
+    out = re.sub(r"(טרוט\s+שלום)(?:\s*[—\-–,.]?\s*\1)+", r"\1", out)
+    return out
+
+
 def build_initial_prompt(
     *,
     language: str = "he",
     customer_name: str = "",
     known_terms: Iterable[str] | None = None,
     previous_text: str = "",
+    desk_opener: bool = False,
 ) -> str:
+    """Bias Whisper toward expected Hebrew / Trott phrases.
+
+    For desk-extension answers, pass desk_opener=True — ~95% of those
+    legs open with "טרוט שלום", so we put that phrase first in the prompt.
+    """
     parts: list[str] = []
     if language == "he":
-        parts.append(BASE_HE_PROMPT)
+        if desk_opener:
+            # Lead with the exact desk greeting Whisper most often garbles.
+            parts.append("טרוט שלום. " + BASE_HE_PROMPT)
+        else:
+            parts.append(BASE_HE_PROMPT)
     if customer_name:
         parts.append(f"שם הלקוח: {customer_name}.")
     terms = [t.strip() for t in (known_terms or []) if t and t.strip()]

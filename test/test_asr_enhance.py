@@ -47,6 +47,12 @@ def test_prompt_does_not_become_an_ivr_script():
     assert len(prompt) <= 180
 
 
+def test_desk_opener_prompt_leads_with_trott_greeting():
+    prompt = build_initial_prompt(language="he", desk_opener=True)
+    assert prompt.startswith("טרוט שלום")
+    assert len(prompt) <= 180
+
+
 def test_lexicon_correct_phone_and_name():
     fixed = lexicon_correct(
         "הלקוח בטלפון 052-1234567",
@@ -102,6 +108,14 @@ def test_trot_shalom_greeting_repair():
     fixed = enhance_transcript("תודה שלום. שלום, מה נשמע?", use_bert=False)
     assert "טרוט שלום" in fixed
     assert "תודה שלום" not in fixed
+
+
+def test_tiru_et_shalom_is_trott_greeting():
+    # Common Whisper garble on internal-extension desk openers.
+    fixed = enhance_transcript("תראו את שלום", use_bert=False)
+    assert fixed == "טרוט שלום"
+    fixed2 = enhance_transcript("תראה את שלום, מה נשמע?", use_bert=False)
+    assert fixed2.startswith("טרוט שלום")
 
 
 def test_ma_nishma_not_ma_shalom():
