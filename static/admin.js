@@ -586,7 +586,7 @@ function renderCallDetail(call, callId) {
     );
     summarizeCallBtn.disabled = !hasText;
     summarizeCallBtn.title = hasText
-      ? "סיכום 3 שורות · Gemini 3.5 Flash-Lite"
+      ? "סיכום 3 שורות · Qwen4 (OpenRouter) · נפילה ל-Gemini"
       : "אין תמליל לסיכום";
   }
 
@@ -1545,7 +1545,7 @@ function callListPreview(c) {
     const body = lines.slice(1).join(" · ");
     return {
       title,
-      badge: `<span class="badge neu">Gemini</span>${tikaBadge}`,
+      badge: `<span class="badge neu">סיכום</span>${tikaBadge}`,
       body: body
         ? `<p class="call-summary-preview call-preview-clamp">${escapeHtml(body)}</p>`
         : "",
@@ -1555,7 +1555,7 @@ function callListPreview(c) {
   return {
     title: c.subject || "ללא נושא",
     badge: tikaBadge,
-    body: `<p class="call-preview-clamp muted-preview">אין סיכום Gemini עדיין · לחץ לפרטים מלאים</p>`,
+    body: `<p class="call-preview-clamp muted-preview">אין סיכום עדיין · לחץ לפרטים מלאים</p>`,
   };
 }
 
@@ -1866,7 +1866,7 @@ function renderSummarizeAllProgress(data) {
   if (!el || !data) return;
   if (data.running) {
     const already = data.skipped_existing ? ` · דילוג קיימים ${data.skipped_existing}` : "";
-    el.textContent = `מסכם עם Gemini… ${data.done || 0}/${data.total || 0} · נכשלו ${data.failed || 0} · דולגו ${data.skipped || 0}${already}${data.current ? ` · ${data.current}` : ""}`;
+    el.textContent = `מסכם עם Qwen… ${data.done || 0}/${data.total || 0} · נכשלו ${data.failed || 0} · דולגו ${data.skipped || 0}${already}${data.current ? ` · ${data.current}` : ""}`;
     return;
   }
   if (data.total || data.skipped_existing) {
@@ -1900,7 +1900,7 @@ document.getElementById("summarizeAllBtn")?.addEventListener("click", async () =
   const detail = await res.text();
   if (!res.ok) {
     const el = document.getElementById("summarizeAllStatus");
-    if (el) el.textContent = detail.slice(0, 220) || "סיכום מרוכז נכשל — בדוק GEMINI_API_KEY.";
+    if (el) el.textContent = detail.slice(0, 220) || "סיכום מרוכז נכשל — בדוק OPENROUTER_API_KEY / GEMINI_API_KEY.";
     return;
   }
   const data = JSON.parse(detail);
@@ -1914,7 +1914,7 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
   if (!activeCallDetailId || !summarizeCallBtn) return;
   summarizeCallBtn.disabled = true;
   if (callDetailRetranscribeStatus) {
-    callDetailRetranscribeStatus.textContent = "מסכם עם Gemini 3.5 Flash-Lite…";
+    callDetailRetranscribeStatus.textContent = "מסכם עם Qwen4 (OpenRouter)…";
   }
   try {
     const res = await apiFetch(
@@ -1942,16 +1942,23 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
         callDetailRetranscribeStatus.textContent = `כבר יש סיכום לשיחה.${tikaNote}`;
       } else if (payload.provider === "fallback") {
         callDetailRetranscribeStatus.textContent =
-          "Gemini לא זמין — נשמר סיכום אוטומטי קצר. בדקו GEMINI_API_KEY ב-.env והפעילו מחדש את השרת.";
+          "לא התקבל סיכום מודל — נשמר סיכום אוטומטי קצר. בדקו OPENROUTER_API_KEY / GEMINI_API_KEY ב-.env והפעילו מחדש את השרת.";
       } else {
         const model = payload.model ? ` · ${payload.model}` : "";
-        callDetailRetranscribeStatus.textContent = `סיכום Gemini נשמר (${payload.provider || "gemini"}${model}).${tikaNote}`;
+        const label =
+          payload.provider === "openrouter"
+            ? "Qwen"
+            : payload.provider === "gemini"
+              ? "Gemini"
+              : payload.provider || "LLM";
+        callDetailRetranscribeStatus.textContent = `סיכום ${label} נשמר (${payload.provider || ""}${model}).${tikaNote}`;
       }
     }
   } catch (err) {
     if (callDetailRetranscribeStatus) {
       callDetailRetranscribeStatus.textContent =
-        err?.message?.slice?.(0, 180) || "סיכום נכשל — בדוק GEMINI_API_KEY.";
+        err?.message?.slice?.(0, 180) ||
+        "סיכום נכשל — בדוק OPENROUTER_API_KEY / GEMINI_API_KEY.";
     }
   } finally {
     summarizeCallBtn.disabled = false;

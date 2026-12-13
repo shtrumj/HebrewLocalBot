@@ -1513,17 +1513,285 @@ def _phrase_matches_heard(heard: str, phrase: str) -> bool:
     return _company_token_match(last, company)
 
 
+_PERSON_NAME_STOP = frozenset(
+    {
+        *_NAME_STOP,
+        *_LEADING_NAME_PARTICLES,
+        "השם",
+        "שם",
+        "משתמש",
+        "המשתמש",
+        "יוזר",
+        "היוזר",
+        "בעיה",
+        "לכם",
+        "להם",
+        "שלכם",
+        "שלהם",
+        "זאת",
+        "אומרת",
+        "אומר",
+        "וואי",
+        "איך",
+        "עכשיו",
+        "ועכשיו",
+        "סיסמה",
+        "בסיסמה",
+        "קבוצה",
+        "אחרי",
+        "לפני",
+        "במקום",
+        "גדולה",
+        "גדול",
+        "קטן",
+        "שניה",
+        "שנייה",
+        "רגע",
+        "בבקשה",
+        "אולי",
+        "פשוט",
+        "ממש",
+        "נכון",
+        "אוקיי",
+        "בסדר",
+        "כאילו",
+        "תוכלי",
+        "יכול",
+        "יכולה",
+        "צריך",
+        "צריכה",
+        "בעברית",
+        "לרשום",
+        "רשום",
+        "מקומית",
+        "הצבעה",
+        "המועצה",
+        "מועצה",
+        "מחשב",
+        "במחשב",
+        "עמדה",
+        "לעמדה",
+        "עובדים",
+        "אחד",
+        "מישהו",
+        "כלום",
+        "חלקית",
+        "הבנה",
+        "להבין",
+    }
+)
+
+
+def _looks_like_person_name_token(tok: str) -> bool:
+    t = _normalize_token(tok)
+    if not t or not re.fullmatch(r"[א-ת]{3,12}", t):
+        return False
+    if t in _PERSON_NAME_STOP or t in _FUNCTION_WORDS:
+        return False
+    # Definite-article common nouns (השם / המשתמש) are not surnames.
+    if t.startswith("ה") and (t[1:] in _PERSON_NAME_STOP or t[1:] in _FUNCTION_WORDS):
+        return False
+    return True
+
+
+def harvest_person_full_names(segments: list[dict]) -> list[str]:
+    """Confirmed First+Last pairs that appear as a clear bigram in the call.
+
+    Used to repair earlier near-miss forms (צביל רענן → צבי רענן) once the
+    speakers themselves settle on the real spelling later in the call.
+    """
+    texts = [
+        (seg.get("text") or "").strip()
+        for seg in segments
+        if (seg.get("text") or "").strip()
+    ]
+    blob = " ".join(texts)
+    counts: dict[str, int] = {}
+    for text in texts:
+        tokens = _tokenize_he(text)
+        for i in range(len(tokens) - 1):
+            a, b = tokens[i], tokens[i + 1]
+            if not _looks_like_person_name_token(a) or not _looks_like_person_name_token(b):
+                continue
+            if a == b:
+                continue
+            phrase = f"{a} {b}"
+            counts[phrase] = counts.get(phrase, 0) + 1
+
+    alone: dict[str, int] = {}
+    for text in texts:
+        for tok in _tokenize_he(text):
+            if _looks_like_person_name_token(tok):
+                alone[tok] = alone.get(tok, 0) + 1
+
+    def spelling_cue(token: str) -> bool:
+        # «או רק צבי» / «לרשום צבי» — speakers clarifying the real given name.
+        return bool(
+            re.search(
+                rf"(?:או\s+רק|לרשום|בעברית)\s+{re.escape(token)}(?![א-ת])",
+                blob,
+            )
+        )
+
+    ranked: list[tuple[int, str]] = []
+    for phrase, n in counts.items():
+        given, family = phrase.split(" ", 1)
+        # Reject ASR stutters / variants glued together («רענן רעננה»).
+        if _token_similarity(given, family) >= 0.72 or _levenshtein(given, family) <= 2:
+            continue
+        given_cue = spelling_cue(given)
+        family_cue = spelling_cue(family)
+        # Repeated full name is enough.
+        if n >= 2:
+            score = 10 + n + (2 if given_cue else 0) + (1 if family_cue else 0)
+        # Single mention only if speakers clarify BOTH parts (או רק צבי / או רק רענן)
+        # and reuse them elsewhere — avoids random bigrams that merely contain a name.
+        elif (
+            n == 1
+            and given_cue
+            and family_cue
+            and alone.get(given, 0) >= 2
+            and alone.get(family, 0) >= 2
+        ):
+            score = 8
+        else:
+            continue
+        ranked.append((score, phrase))
+    ranked.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+    out: list[str] = []
+    seen_tokens: set[str] = set()
+    for _score, phrase in ranked:
+        given, family = phrase.split(" ", 1)
+        # One canonical full name per family / given keeps false positives down.
+        if family in seen_tokens or given in seen_tokens:
+            continue
+        seen_tokens.add(family)
+        seen_tokens.add(given)
+        out.append(phrase)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _person_name_near_misses(text: str, canon_names: list[str]) -> list[tuple[str, str]]:
+    """Return (heard_bigram, canonical) pairs for First+Last near misses."""
+    if not text or not canon_names:
+        return []
+    tokens = _tokenize_he(text)
+    if len(tokens) < 2:
+        return []
+    hits: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for canon in canon_names:
+        parts = _tokenize_he(canon)
+        if len(parts) != 2:
+            continue
+        given, family = parts
+        g_norm, f_norm = _normalize_token(given), _normalize_token(family)
+        for i in range(len(tokens) - 1):
+            a, b = tokens[i], tokens[i + 1]
+            a_n, b_n = _normalize_token(a), _normalize_token(b)
+            if b_n != f_norm:
+                continue
+            if a_n == g_norm:
+                continue
+            # Near-miss given name only: צביל↔צבי (same stem), not בלי↔צבי.
+            dist = _levenshtein(a_n, g_norm)
+            if dist == 0 or dist > 2:
+                continue
+            if min(len(a_n), len(g_norm)) < 3:
+                continue
+            same_stem = a_n[0] == g_norm[0] and (
+                a_n.startswith(g_norm[:2]) or g_norm.startswith(a_n[:2])
+            )
+            if dist == 1 and same_stem:
+                pass
+            elif dist == 2 and same_stem and _token_similarity(a_n, g_norm) >= 0.72:
+                pass
+            else:
+                continue
+            heard = f"{a} {b}"
+            if heard in seen or heard == canon:
+                continue
+            seen.add(heard)
+            hits.append((heard, canon))
+    return hits
+
+
+def person_name_consistency_marks(segments: list[dict]) -> list[dict]:
+    """Suggest fixing early garble once a First+Last form is confirmed later."""
+    names = harvest_person_full_names(segments)
+    if not names:
+        return []
+    marks: list[dict] = []
+    seen: set[str] = set()
+    for seg in segments:
+        text = seg.get("text") or ""
+        for heard, canon in _person_name_near_misses(text, names):
+            if heard in seen:
+                continue
+            # Only mark when the canonical form also appears somewhere in the call.
+            if not any(canon in (s.get("text") or "") for s in segments):
+                continue
+            seen.add(heard)
+            marks.append({"text": heard, "alt": canon, "level": "call"})
+    return marks
+
+
+def repair_person_name_near_misses(
+    segments: list[dict],
+) -> list[dict]:
+    """Rewrite צביל רענן → צבי רענן when the call later confirms צבי רענן."""
+    names = harvest_person_full_names(segments)
+    if not names:
+        return segments
+    # Require the canonical phrase to appear at least once as-is.
+    names = [
+        name
+        for name in names
+        if any(name in (seg.get("text") or "") for seg in segments)
+    ]
+    if not names:
+        return segments
+    out: list[dict] = []
+    for seg in segments:
+        text = seg.get("text") or ""
+        if not text:
+            out.append(seg)
+            continue
+        new_text = text
+        for heard, canon in _person_name_near_misses(new_text, names):
+            if heard not in new_text:
+                continue
+            patched = new_text.replace(heard, canon)
+            if patched != new_text:
+                logger.info(
+                    "person name near-miss repair t0=%.1f %r -> %r",
+                    float(seg.get("t0") or 0.0),
+                    heard,
+                    canon,
+                )
+                new_text = patched
+        if new_text != text:
+            out.append({**seg, "text": new_text})
+        else:
+            out.append(seg)
+    return out
+
+
 def retroactive_name_repair(
     segments: list[dict],
     *,
     extra_terms: Iterable[str] | None = None,
 ) -> list[dict]:
-    """Rewrite short early nonsense once a real Name+Company appears later."""
+    """Rewrite short early nonsense once a real Name+Company appears later.
+
+    Also repairs First+Last near-misses (צביל רענן) once the call confirms the
+    canonical person name.
+    """
     if not segments:
         return segments
     phrases = harvest_call_name_phrases(segments, extra_terms=extra_terms)
-    if not phrases:
-        return segments
 
     out: list[dict] = []
     for seg in segments:
@@ -1533,7 +1801,7 @@ def retroactive_name_repair(
             continue
         core, punct = _strip_trail_punct(text)
         tokens = _tokenize_he(core)
-        if not tokens or len(tokens) > 5:
+        if not tokens or len(tokens) > 5 or not phrases:
             out.append(seg)
             continue
         replaced = False
@@ -1554,7 +1822,7 @@ def retroactive_name_repair(
             break
         if not replaced:
             out.append(seg)
-    return out
+    return repair_person_name_near_misses(out)
 
 
 # Glue and greetings. A loose mark is for a word that does not belong,
@@ -2174,9 +2442,50 @@ def mark_loose_context(
             use_model=score_fn is not None or quote_fn is None,
         )
     marked = apply_loose_quotes(segments, [*marks, *(call_marks or [])], lexicon=lexicon)
+    # Person First+Last near-misses are excluded from the generic loose pass
+    # (names are protected). Attach them explicitly with a canonical alt.
+    try:
+        name_marks = person_name_consistency_marks(segments)
+    except Exception:
+        logger.debug("person name consistency marks failed", exc_info=True)
+        name_marks = []
+    if name_marks:
+        marked = _attach_person_name_marks(marked, name_marks)
     for seg, text in zip(marked, originals):
         seg["text"] = text
     return marked
+
+
+def _attach_person_name_marks(
+    segments: list[dict],
+    marks: list[dict],
+) -> list[dict]:
+    """Attach name near-miss suggestions without the person-reference filter."""
+    if not marks:
+        return segments
+    kept = _merge_loose_marks(
+        mark for raw in marks if (mark := _as_loose_mark(raw)) is not None
+    )
+    out: list[dict] = []
+    for seg in segments:
+        text = seg.get("text") or ""
+        existing = list(seg.get("loose") or [])
+        seen = {str(item.get("text") or "") for item in existing}
+        for mark in kept:
+            match = _quote_in_text(mark["text"], text)
+            if match is None or mark["text"] in seen:
+                continue
+            seen.add(mark["text"])
+            stored = {"text": mark["text"], "level": mark.get("level") or "call"}
+            if mark.get("alt"):
+                stored["alt"] = mark["alt"]
+            existing.append(stored)
+        copied = {key: value for key, value in seg.items() if key != "loose"}
+        copied["text"] = text
+        if existing:
+            copied["loose"] = existing
+        out.append(copied)
+    return out
 
 
 def bert_contextual_polish(

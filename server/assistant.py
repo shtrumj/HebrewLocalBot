@@ -116,10 +116,12 @@ def resolve_llm_config(creds: Optional[dict] = None) -> dict:
     provider = (data.get("llm_provider") or os.getenv("WHISPER_LLM_PROVIDER") or "auto").lower()
     anthropic_key = data.get("anthropic_api_key") or os.getenv("ANTHROPIC_API_KEY")
     gemini_key = data.get("gemini_api_key") or os.getenv("GEMINI_API_KEY")
+    openrouter_key = data.get("openrouter_api_key") or os.getenv("OPENROUTER_API_KEY")
     return {
         "provider": provider,
         "anthropic_api_key": anthropic_key,
         "gemini_api_key": gemini_key,
+        "openrouter_api_key": openrouter_key,
     }
 
 

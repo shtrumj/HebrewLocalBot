@@ -559,7 +559,8 @@ class CallSummaryService:
         if self.config.get("live_stream"):
             if event_name == "dial" and event.get("SubEvent", "").lower() == "end":
                 # Ast 11: Dial/End + ANSWER is the clean "call accepted" signal.
-                if event.get("DialStatus", "").upper() == "ANSWER":
+                dial_status = (event.get("DialStatus") or "").upper()
+                if dial_status == "ANSWER":
                     dest = event.get("Destination") or ""
                     if dest:
                         await self._maybe_start_live(
@@ -567,6 +568,16 @@ class CallSummaryService:
                         )
                     else:
                         await self._maybe_start_live(event, channel_key="Channel")
+                else:
+                    # Outbound NOANSWER/BUSY/CANCEL — no MixMonitor, still audit to CRM/Tika.
+                    try:
+                        from server.call_audit import record_unanswered_outbound_from_ami
+
+                        await asyncio.to_thread(
+                            record_unanswered_outbound_from_ami, event
+                        )
+                    except Exception:
+                        logger.exception("unanswered outbound audit failed")
             elif event_name == "bridge" and event.get(
                 "Bridgestate", event.get("BridgeState", "Link")
             ).lower() in {"link", ""}:

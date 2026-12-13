@@ -140,6 +140,8 @@ SUMMARY_PROMPTS = {
 }
 
 DEFAULT_GEMINI_SUMMARY_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_OPENROUTER_SUMMARY_MODEL = "qwen/qwen4-35b-a3b"
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 _summarize_all_lock = threading.Lock()
 _summarize_all_state: dict[str, Any] = {
@@ -1347,13 +1349,80 @@ def _gemini_summarize(
                 "x-goog-api-key": api_key,
             },
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            detail = (response.text or "")[:240]
+            raise RuntimeError(f"gemini HTTP {response.status_code}: {detail}")
         data = response.json()
     candidates = data.get("candidates") or []
     if not candidates:
-        return ""
+        raise RuntimeError("gemini returned no candidates")
     parts = candidates[0].get("content", {}).get("parts") or []
-    return " ".join(part.get("text", "") for part in parts).strip()
+    text = " ".join(part.get("text", "") for part in parts).strip()
+    if not text:
+        raise RuntimeError("gemini returned empty text")
+    return text
+
+
+def _openrouter_summarize(
+    transcript: str,
+    *,
+    system: str,
+    api_key: str,
+    model: str,
+) -> str:
+    """Summarize via OpenRouter chat completions (Qwen by default). Non-streaming."""
+    import httpx
+
+    model_id = (
+        (model or DEFAULT_OPENROUTER_SUMMARY_MODEL).strip()
+        or DEFAULT_OPENROUTER_SUMMARY_MODEL
+    )
+    payload = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": transcript[:100_000]},
+        ],
+        "max_tokens": 400,
+        "temperature": 0.2,
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "HTTP-Referer": os.getenv("PUBLIC_BASE_URL") or "http://127.0.0.1:8000",
+        "X-Title": "HebrewLocalBot",
+    }
+    with httpx.Client(timeout=90.0) as client:
+        response = client.post(OPENROUTER_CHAT_URL, headers=headers, json=payload)
+        if response.status_code >= 400:
+            detail = (response.text or "")[:240]
+            raise RuntimeError(f"openrouter HTTP {response.status_code}: {detail}")
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise RuntimeError(f"openrouter invalid JSON: {exc}") from exc
+    if isinstance(data, dict) and data.get("error"):
+        err = data.get("error")
+        detail = err if isinstance(err, str) else (err or {}).get("message") or err
+        raise RuntimeError(f"openrouter error: {detail}")
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices:
+        raise RuntimeError("openrouter returned no choices")
+    message = (choices[0] or {}).get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        text = " ".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict)
+        ).strip()
+    else:
+        text = str(content or "").strip()
+    if not text:
+        raise RuntimeError("openrouter returned empty content")
+    return text
 
 
 def summarize_transcript(
@@ -1361,9 +1430,14 @@ def summarize_transcript(
     language: str = DEFAULT_LANGUAGE,
     *,
     prefer_gemini: bool = True,
+    prefer_openrouter: bool = True,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Summarize a call transcript via Gemini 3.5 Flash-Lite (3 lines), with fallbacks."""
+    """Summarize a call transcript (3 lines).
+
+    Default order: OpenRouter Qwen4 → Gemini → Anthropic → local fallback.
+    Each provider is isolated so one failure does not skip the rest.
+    """
     import httpx
 
     start = time.perf_counter()
@@ -1371,29 +1445,66 @@ def summarize_transcript(
     system = SUMMARY_PROMPTS.get(language, SUMMARY_PROMPTS["en"])
     provider = "fallback"
     summary = ""
-    gemini_model = (
+    used_model = ""
+    openrouter_key = (
+        str(cfg.get("openrouter_api_key") or os.getenv("OPENROUTER_API_KEY") or "")
+        .strip()
+    )
+    openrouter_model = (
         model
-        or os.getenv("GEMINI_SUMMARY_MODEL")
-        or DEFAULT_GEMINI_SUMMARY_MODEL
+        or os.getenv("OPENROUTER_SUMMARY_MODEL")
+        or DEFAULT_OPENROUTER_SUMMARY_MODEL
+    )
+    gemini_model = (
+        os.getenv("GEMINI_SUMMARY_MODEL") or DEFAULT_GEMINI_SUMMARY_MODEL
     )
 
-    try:
-        use_gemini = bool(cfg.get("gemini_api_key")) and (
-            prefer_gemini
-            or cfg["provider"] in {"auto", "gemini"}
-        )
-        if use_gemini:
-            summary = _gemini_summarize(
-                transcript,
-                system=system,
-                api_key=str(cfg["gemini_api_key"]),
-                model=gemini_model,
+    # 1) OpenRouter / Qwen (default for call summaries)
+    if prefer_openrouter and openrouter_key:
+        try:
+            summary = _normalize_three_line_summary(
+                _openrouter_summarize(
+                    transcript,
+                    system=system,
+                    api_key=openrouter_key,
+                    model=openrouter_model,
+                )
+            )
+            if summary:
+                provider = "openrouter"
+                used_model = openrouter_model
+        except Exception as exc:
+            logger.warning("openrouter summary failed; trying next provider: %s", exc)
+            summary = ""
+
+    # 2) Gemini fallback
+    use_gemini = bool(cfg.get("gemini_api_key")) and (
+        prefer_gemini or cfg["provider"] in {"auto", "gemini"}
+    )
+    if not summary and use_gemini:
+        try:
+            summary = _normalize_three_line_summary(
+                _gemini_summarize(
+                    transcript,
+                    system=system,
+                    api_key=str(cfg["gemini_api_key"]),
+                    model=gemini_model,
+                )
             )
             if summary:
                 provider = "gemini"
-                summary = _normalize_three_line_summary(summary)
+                used_model = gemini_model
+        except Exception as exc:
+            logger.warning("gemini summary failed; trying next provider: %s", exc)
+            summary = ""
 
-        if not summary and cfg["provider"] in {"auto", "anthropic"} and cfg["anthropic_api_key"]:
+    # 3) Anthropic fallback
+    if (
+        not summary
+        and cfg["provider"] in {"auto", "anthropic"}
+        and cfg.get("anthropic_api_key")
+    ):
+        try:
             headers = {
                 "x-api-key": cfg["anthropic_api_key"],
                 "anthropic-version": "2023-06-01",
@@ -1411,7 +1522,11 @@ def summarize_transcript(
                     headers=headers,
                     json=payload,
                 )
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    detail = (response.text or "")[:240]
+                    raise RuntimeError(
+                        f"anthropic HTTP {response.status_code}: {detail}"
+                    )
                 data = response.json()
             parts = [
                 block.get("text", "")
@@ -1419,20 +1534,23 @@ def summarize_transcript(
                 if block.get("type") == "text"
             ]
             summary = _normalize_three_line_summary(" ".join(parts).strip())
-            provider = "anthropic"
-    except Exception:
-        logger.exception("call summary llm failed; using fallback")
-        summary = ""
+            if summary:
+                provider = "anthropic"
+                used_model = str(payload["model"])
+        except Exception as exc:
+            logger.warning("anthropic summary failed; using fallback: %s", exc)
+            summary = ""
 
     if not summary:
         summary = _fallback_summary(transcript, language)
         provider = "fallback"
+        used_model = ""
 
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return {
         "summary": summary,
         "provider": provider,
-        "model": gemini_model if provider == "gemini" else "",
+        "model": used_model,
         "processing_ms": elapsed_ms,
         "language": language,
     }
@@ -1502,7 +1620,12 @@ def summarize_crm_call(
             "provider": "empty",
             "reason": "no transcript",
         }
-    result = summarize_transcript(transcript, language=language, prefer_gemini=True)
+    result = summarize_transcript(
+        transcript,
+        language=language,
+        prefer_openrouter=True,
+        prefer_gemini=True,
+    )
     summary = result["summary"]
     subject = summary.splitlines()[0][:180] if summary else str(row.get("subject") or "")
     update_call_summary(cid, summary=summary, subject=subject)

@@ -413,6 +413,54 @@ def test_retroactive_name_repair_keeps_unrelated_price_question():
     assert fixed[0]["text"] == "מה היה המחיר?"
 
 
+def test_person_name_near_miss_tzvil_to_tzvi():
+    from server.asr_enhance import (
+        harvest_person_full_names,
+        mark_loose_context,
+        person_name_consistency_marks,
+        retroactive_name_repair,
+    )
+
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "אמרו לי שיש לכם בעיה, צביל רענן לא זוכרת את השם.",
+            "t0": 0.0,
+            "t1": 8.0,
+        },
+        {
+            "speaker": "agent",
+            "text": "השם המשתמש זה צבי רענן או רענן צבי, או רק צבי, או רק רענן.",
+            "t0": 9.0,
+            "t1": 16.0,
+        },
+        {
+            "speaker": "agent",
+            "text": "צבי בעברית לרשום צבי. צבי רענן כאילו.",
+            "t0": 168.0,
+            "t1": 175.0,
+        },
+    ]
+    assert "צבי רענן" in harvest_person_full_names(segments)
+    marks = person_name_consistency_marks(segments)
+    assert any(m["text"] == "צביל רענן" and m["alt"] == "צבי רענן" for m in marks)
+    fixed = retroactive_name_repair(segments)
+    assert "צביל רענן" not in fixed[0]["text"]
+    assert "צבי רענן" in fixed[0]["text"]
+    marked = mark_loose_context(
+        segments,
+        language="he",
+        lexicon=[],
+        quote_fn=lambda _transcript: [],
+        score_fn=lambda _core, _ctx: {},
+    )
+    loose0 = marked[0].get("loose") or []
+    assert any(
+        item.get("text") == "צביל רענן" and item.get("alt") == "צבי רענן"
+        for item in loose0
+    )
+
+
 def test_drop_noise_hallucinations_low_energy(tmp_path: Path):
     import array
     import math

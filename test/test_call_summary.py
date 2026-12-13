@@ -86,6 +86,7 @@ def test_summarize_transcript_fallback_hebrew(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 
     result = summarize_transcript("לקוח ביקש עדכון על הזמנה", language="he")
     assert result["provider"] == "fallback"
@@ -103,27 +104,61 @@ def test_normalize_three_line_summary():
     assert out.count("\n") == 2
 
 
-def test_summarize_prefers_gemini_when_available(monkeypatch):
+def test_summarize_prefers_openrouter_qwen_when_available(monkeypatch):
     from server import call_summary
 
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-or-key")
     monkeypatch.setattr(
         call_summary,
         "resolve_llm_config",
         lambda: {
             "provider": "auto",
             "anthropic_api_key": "",
-            "gemini_api_key": "fake-key",
+            "gemini_api_key": "fake-gemini",
+            "openrouter_api_key": "fake-or-key",
         },
     )
+
+    def fake_openrouter(*_a, **_k):
+        return "נושא: חיבור\nמה קרה: תיקנו\nהמשך: מעקב מחר"
+
+    def boom(*_a, **_k):
+        raise AssertionError("gemini should not run when openrouter succeeds")
+
+    monkeypatch.setattr(call_summary, "_openrouter_summarize", fake_openrouter)
+    monkeypatch.setattr(call_summary, "_gemini_summarize", boom)
+    result = call_summary.summarize_transcript("תמליל בדיקה", language="he")
+    assert result["provider"] == "openrouter"
+    assert result["model"] == "qwen/qwen4-35b-a3b"
+    assert result["summary"].count("\n") == 2
+
+
+def test_summarize_falls_back_to_gemini_when_openrouter_fails(monkeypatch):
+    from server import call_summary
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-or-key")
+    monkeypatch.setattr(
+        call_summary,
+        "resolve_llm_config",
+        lambda: {
+            "provider": "auto",
+            "anthropic_api_key": "",
+            "gemini_api_key": "fake-gemini",
+            "openrouter_api_key": "fake-or-key",
+        },
+    )
+
+    def fail_or(*_a, **_k):
+        raise RuntimeError("openrouter HTTP 503: overloaded")
 
     def fake_gemini(*_a, **_k):
         return "נושא: חיבור\nמה קרה: תיקנו\nהמשך: מעקב מחר"
 
+    monkeypatch.setattr(call_summary, "_openrouter_summarize", fail_or)
     monkeypatch.setattr(call_summary, "_gemini_summarize", fake_gemini)
     result = call_summary.summarize_transcript("תמליל בדיקה", language="he")
     assert result["provider"] == "gemini"
     assert result["model"] == "gemini-3.5-flash-lite"
-    assert result["summary"].count("\n") == 2
 
 
 def test_summarize_crm_call_skips_empty_transcript(monkeypatch):
