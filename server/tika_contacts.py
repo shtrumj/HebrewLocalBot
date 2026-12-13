@@ -440,6 +440,9 @@ def push_summary_for_call(
         source_phone=str(row.get("source_phone") or ""),
         connected_line=connected,
         extension=str(row.get("extension") or ""),
+        started_at=str(row.get("started_at") or ""),
+        call_id=str(row.get("id") or call_id),
+        path=path,
     )
     if len(normalize_phone(phone)) < _MIN_PHONE:
         phone = external_phone(

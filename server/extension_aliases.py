@@ -118,10 +118,72 @@ def delete_alias(extension: str, path: Path | None = None) -> bool:
         return bool(cur.rowcount)
 
 
+def external_phone_from_secretary_transfer(
+    *,
+    remote_extension: str,
+    started_at: str = "",
+    call_id: str = "",
+    path: Path | None = None,
+    window_seconds: int = 180,
+) -> str:
+    """Recover the outside caller when a secretary transfers to another desk.
+
+    Pattern seen on AMI: customer → secretary (e.g. 209) stores source_phone as
+    050…; the attended/blind transfer to a technician (e.g. 201) only shows
+    ConnectedLineNum=209, so the second leg looks "internal". Look back at the
+    secretary's recent call for a real outside number.
+    """
+    from server.crm import normalize_phone
+
+    peer = normalize_extension(remote_extension)
+    if not is_desk_extension(peer) or not (started_at or "").strip():
+        return ""
+    ensure_db(path)
+    cid = (call_id or "").strip()
+    with connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, source_phone, started_at
+            FROM calls
+            WHERE extension = ?
+              AND (? = '' OR id != ?)
+              AND started_at IS NOT NULL
+              AND abs(
+                strftime('%s', started_at) - strftime('%s', ?)
+              ) BETWEEN 0 AND ?
+            ORDER BY
+              CASE
+                WHEN strftime('%s', started_at) <= strftime('%s', ?) THEN 0
+                ELSE 1
+              END,
+              abs(strftime('%s', started_at) - strftime('%s', ?)) ASC
+            LIMIT 8
+            """,
+            (
+                peer,
+                cid,
+                cid,
+                started_at,
+                int(window_seconds),
+                started_at,
+                started_at,
+            ),
+        ).fetchall()
+    for row in rows:
+        phone = normalize_phone(str(row["source_phone"] or ""))
+        if len(phone) >= 9:
+            return phone
+    return ""
+
+
 def crm_phone_for_call(
     source_phone: str = "",
     connected_line: str = "",
     extension: str = "",
+    *,
+    started_at: str = "",
+    call_id: str = "",
+    path: Path | None = None,
 ) -> str:
     """External party phone only — never treat a desk extension as a customer."""
     parties = resolve_call_parties(
@@ -129,7 +191,21 @@ def crm_phone_for_call(
         caller=source_phone,
         connected_line=connected_line,
     )
-    return parties.get("external_phone") or ""
+    external = parties.get("external_phone") or ""
+    if external:
+        return external
+    # Desk-to-desk after secretary transfer: inherit the original outside CLI.
+    remote = str(parties.get("remote") or source_phone or connected_line or "")
+    if is_desk_extension(remote):
+        inherited = external_phone_from_secretary_transfer(
+            remote_extension=remote,
+            started_at=started_at,
+            call_id=call_id,
+            path=path,
+        )
+        if inherited:
+            return inherited
+    return ""
 
 
 def resolve_call_parties(
@@ -252,6 +328,20 @@ def repair_extension_customer_links(path: Path | None = None) -> dict[str, int]:
             source = remote
         if is_extension(source) and not is_desk_extension(source) and local == source:
             source = ""
+        # Secretary transfer: recover outside CLI from the transferring desk's call.
+        if is_desk_extension(source) or not source:
+            inherited = external_phone_from_secretary_transfer(
+                remote_extension=source or remote,
+                started_at=str(row["started_at"] or ""),
+                call_id=cid,
+                path=path,
+            )
+            if inherited:
+                source = inherited
+                remote = inherited
+                parties["remote"] = inherited
+                parties["external_phone"] = inherited
+                parties["is_internal"] = False
         # Trunk MixMonitor leg: adopt the answering desk from the parallel SIP/2xx call.
         if not local and len(normalize_phone(source)) >= 9:
             with connect(path) as conn:

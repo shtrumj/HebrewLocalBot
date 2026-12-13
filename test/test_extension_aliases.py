@@ -6,6 +6,7 @@ from server.crm import save_analyzed_call, search_calls, upsert_customer_from_ca
 from server.db import ensure_db
 from server.extension_aliases import (
     crm_phone_for_call,
+    external_phone_from_secretary_transfer,
     get_alias,
     is_desk_extension,
     repair_extension_customer_links,
@@ -132,3 +133,57 @@ def test_alias_and_repair_relinks_external_party(tmp_path: Path, monkeypatch):
     assert rows
     assert rows[0]["extension_alias"] == "אליזבת"
     assert rows[0]["customer_name"] != "זהבה גלאון"
+
+
+def test_secretary_transfer_inherits_outside_phone(tmp_path: Path):
+    """Customer→secretary→technician: second leg must keep the outside CLI."""
+    db = tmp_path / "xfer.db"
+    ensure_db(db)
+    from server.db import connect
+
+    t0 = "2026-12-13T08:47:29+00:00"
+    t1 = "2026-12-13T08:48:16+00:00"
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO calls(id, started_at, ended_at, extension, source_phone, channel, uniqueid,
+              share_uuid, customer_id, subject, transcript, summary, vibe_score, vibe_label,
+              language, tags, created_at)
+            VALUES
+              ('sec-leg', ?, ?, '209', '0506707707', 'SIP/209-a', '1', '', NULL, '', '', '', 0, 'ניטרלי', 'he', '[]', ?),
+              ('tech-leg', ?, ?, '201', '209', 'SIP/201-b', '2', '', NULL, '', '', '', 0, 'ניטרלי', 'he', '[]', ?)
+            """,
+            (t0, t0, t0, t1, t1, t1),
+        )
+
+    assert (
+        external_phone_from_secretary_transfer(
+            remote_extension="209",
+            started_at=t1,
+            call_id="tech-leg",
+            path=db,
+        )
+        == "0506707707"
+    )
+    assert (
+        crm_phone_for_call(
+            "209",
+            "209",
+            "201",
+            started_at=t1,
+            call_id="tech-leg",
+            path=db,
+        )
+        == "0506707707"
+    )
+
+    stats = repair_extension_customer_links(path=db)
+    assert stats["rewritten"] >= 1
+    with connect(db) as conn:
+        row = dict(
+            conn.execute(
+                "SELECT source_phone, customer_id FROM calls WHERE id='tech-leg'"
+            ).fetchone()
+        )
+    assert row["source_phone"] == "0506707707"
+    assert row["customer_id"]

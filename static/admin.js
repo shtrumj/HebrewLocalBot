@@ -1440,6 +1440,64 @@ function renderCallTika(call) {
   `;
 }
 
+function callDayKey(value) {
+  if (value == null || value === "") return "";
+  const dt = new Date(String(value).trim());
+  if (Number.isNaN(dt.getTime())) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: currentTimezone(),
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(dt);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    return y && m && d ? `${y}-${m}-${d}` : "";
+  } catch (_) {
+    return dt.toISOString().slice(0, 10);
+  }
+}
+
+function todayDayKey() {
+  return callDayKey(new Date().toISOString());
+}
+
+function formatDayHeading(dayKey) {
+  if (!dayKey) return "ללא תאריך";
+  const today = todayDayKey();
+  if (dayKey === today) return "היום";
+  const yesterday = callDayKey(new Date(Date.now() - 86400000).toISOString());
+  if (dayKey === yesterday) return "אתמול";
+  const [y, m, d] = dayKey.split("-");
+  if (y && m && d) return `${d}.${m}.${y}`;
+  return dayKey;
+}
+
+function loadDayOpenState() {
+  try {
+    return JSON.parse(sessionStorage.getItem("hlb-call-days") || "{}") || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveDayOpenState(map) {
+  try {
+    sessionStorage.setItem("hlb-call-days", JSON.stringify(map));
+  } catch (_) {
+    /* ignore quota */
+  }
+}
+
+function isDayGroupOpen(dayKey, saved) {
+  if (Object.prototype.hasOwnProperty.call(saved, dayKey)) {
+    return Boolean(saved[dayKey]);
+  }
+  return dayKey === todayDayKey();
+}
+
 function callListPreview(c) {
   const summary = String(c.summary || "").trim();
   const isAuto =
@@ -1452,35 +1510,35 @@ function callListPreview(c) {
       .map((line) => line.trim())
       .filter(Boolean);
     const title = lines[0] || c.subject || "ללא נושא";
-    const body = lines.slice(1).join("\n");
+    const body = lines.slice(1).join(" · ");
     return {
       title,
       badge: `<span class="badge neu">Gemini</span>${tikaBadge}`,
       body: body
-        ? `<p class="call-summary-preview">${escapeHtml(body)}</p>`
+        ? `<p class="call-summary-preview call-preview-clamp">${escapeHtml(body)}</p>`
         : "",
     };
   }
-  const transcript = String(c.transcript || "");
+  // List view: subject/summary only — full transcript opens in the detail dialog.
   return {
     title: c.subject || "ללא נושא",
     badge: tikaBadge,
-    body: `<p>${escapeHtml(transcript.slice(0, 280))}${
-      transcript.length > 280 ? "…" : ""
-    }</p>`,
+    body: `<p class="call-preview-clamp muted-preview">אין סיכום Gemini עדיין · לחץ לפרטים מלאים</p>`,
   };
 }
 
-function renderCalls(items) {
-  callsResults.innerHTML =
-    items
-      .map((c) => {
-        const id = c.call_id || c.id || "";
-        const preview = callListPreview(c);
-        return `
+function renderCallCard(c) {
+  const id = c.call_id || c.id || "";
+  const preview = callListPreview(c);
+  const timeOnly = (() => {
+    const full = formatDateTime(c.started_at);
+    const parts = full.split(", ");
+    return parts.length > 1 ? parts[parts.length - 1] : full;
+  })();
+  return `
     <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
       <div class="card-meta">
-        <span>${escapeHtml(formatDateTime(c.started_at))}</span>
+        <span>${escapeHtml(timeOnly)}</span>
         <span>${escapeHtml(extensionLabel(c))}</span>
         <span>${escapeHtml(partyLabel(c))}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
@@ -1490,8 +1548,57 @@ function renderCalls(items) {
       ${preview.body}
       <p class="open-hint">לחץ לפתיחת הקלטה + תמליל מלא</p>
     </article>`;
-      })
-      .join("") || `<p class="card">לא נמצאו שיחות.</p>`;
+}
+
+function renderCalls(items) {
+  if (!callsResults) return;
+  if (!items?.length) {
+    callsResults.innerHTML = `<p class="card">לא נמצאו שיחות.</p>`;
+    return;
+  }
+  const groups = new Map();
+  for (const c of items) {
+    const key = callDayKey(c.started_at) || "unknown";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  const saved = loadDayOpenState();
+  const ordered = [...groups.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+  callsResults.innerHTML = ordered
+    .map(([dayKey, calls]) => {
+      const open = isDayGroupOpen(dayKey, saved);
+      const label = formatDayHeading(dayKey);
+      return `
+    <section class="calls-day-group${open ? "" : " is-collapsed"}" data-day-key="${escapeHtml(dayKey)}">
+      <button type="button" class="calls-day-toggle" data-day-toggle aria-expanded="${open ? "true" : "false"}">
+        <span class="day-label">
+          <span>${escapeHtml(label)}</span>
+          <span class="day-count">${calls.length} שיחות</span>
+        </span>
+        <span class="day-chevron" aria-hidden="true">${open ? "▾" : "▸"}</span>
+      </button>
+      <div class="calls-day-list" ${open ? "" : "hidden"}>
+        ${calls.map(renderCallCard).join("")}
+      </div>
+    </section>`;
+    })
+    .join("");
+}
+
+function toggleCallsDayGroup(btn) {
+  const group = btn.closest(".calls-day-group");
+  if (!group) return;
+  const dayKey = group.dataset.dayKey || "";
+  const willOpen = group.classList.contains("is-collapsed");
+  group.classList.toggle("is-collapsed", !willOpen);
+  btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  const chevron = btn.querySelector(".day-chevron");
+  if (chevron) chevron.textContent = willOpen ? "▾" : "▸";
+  const list = group.querySelector(".calls-day-list");
+  if (list) list.hidden = !willOpen;
+  const saved = loadDayOpenState();
+  saved[dayKey] = willOpen;
+  saveDayOpenState(saved);
 }
 
 function renderCustomers(items) {
@@ -1696,12 +1803,19 @@ document.getElementById("customersSearch").addEventListener("submit", (e) => {
 });
 
 callsResults?.addEventListener("click", (e) => {
+  const dayToggle = e.target.closest("[data-day-toggle]");
+  if (dayToggle) {
+    e.preventDefault();
+    toggleCallsDayGroup(dayToggle);
+    return;
+  }
   const card = e.target.closest("[data-call-id]");
   if (!card) return;
   openCallDetail(card.dataset.callId);
 });
 callsResults?.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " ") return;
+  if (e.target.closest("[data-day-toggle]")) return;
   const card = e.target.closest("[data-call-id]");
   if (!card) return;
   e.preventDefault();

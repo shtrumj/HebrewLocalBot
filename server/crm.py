@@ -606,13 +606,23 @@ def save_analyzed_call(
         return {"id": cid, "duplicate_of": keeper}
     subject = extract_subject(transcript, language=language)
     vibe = analyze_vibe(transcript)
-    from server.extension_aliases import crm_phone_for_call
+    from server.extension_aliases import crm_phone_for_call, is_desk_extension
 
     party_phone = crm_phone_for_call(
         source_phone=source_phone,
         connected_line=connected_line,
         extension=extension,
+        started_at=started_at,
+        call_id=cid,
+        path=path,
     )
+    # Persist the recovered outside number (not the transferring secretary desk).
+    if party_phone and (
+        not source_phone
+        or is_desk_extension(source_phone)
+        or len(normalize_phone(source_phone)) < 9
+    ):
+        source_phone = party_phone
     customer = upsert_customer_from_call(
         source_phone=party_phone, transcript=transcript, path=path
     )

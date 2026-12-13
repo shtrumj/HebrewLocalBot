@@ -997,6 +997,24 @@ class CallSummaryService:
             desk = parties.get("local_extension") or (
                 local_ext if is_desk_extension(local_ext) else ""
             )
+            # Attended transfer via secretary: AMI only shows the desk peer —
+            # recover the original outside number from the secretary's leg.
+            if is_desk_extension(remote) or not parties.get("external_phone"):
+                try:
+                    from server.extension_aliases import (
+                        external_phone_from_secretary_transfer,
+                    )
+
+                    inherited = await asyncio.to_thread(
+                        external_phone_from_secretary_transfer,
+                        remote_extension=remote,
+                        started_at=str(ended.started_at or ""),
+                        call_id=str(ended.call_id or ""),
+                    )
+                    if inherited:
+                        remote = inherited
+                except Exception:
+                    logger.debug("secretary transfer phone inherit failed", exc_info=True)
             row = await asyncio.to_thread(
                 save_call_record,
                 text=text,
