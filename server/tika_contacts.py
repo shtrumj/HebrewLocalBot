@@ -666,21 +666,63 @@ def push_summary_for_call(
     return store_call_tika(str(row.get("id") or call_id), result, path=path)
 
 
+def _call_manifest(call_id: str) -> dict[str, Any]:
+    from server.voice_catalog import CATALOG_ROOT
+
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id)
+    file = CATALOG_ROOT / safe / "manifest.json"
+    if not file.exists():
+        return {}
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def enrich_one_call_from_tika(
+    call_id: str, *, path: Path | None = None
+) -> Optional[dict[str, Any]]:
+    """Name + link one CRM call from Tika contacts (by outside phone)."""
+    from server.crm import get_call, refresh_call_counts, save_phone_identity
+
+    cid = (call_id or "").strip()
+    if not cid:
+        return None
+    row = get_call(cid, path=path)
+    if not row:
+        return None
+    manifest = _call_manifest(cid)
+    phone = external_phone(
+        str(row.get("source_phone") or ""),
+        str(manifest.get("caller") or ""),
+        str(manifest.get("connected_line") or ""),
+    )
+    if not phone:
+        return None
+    identity = lookup_identity(phone, path=path)
+    if not identity:
+        return None
+    customer = save_phone_identity(phone, identity, path=path)
+    if not customer:
+        return None
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE calls SET customer_id = ? WHERE id = ?",
+            (customer["id"], cid),
+        )
+    refresh_call_counts(path=path)
+    return {
+        "call_id": cid,
+        "phone": phone,
+        "customer_id": customer.get("id"),
+        "customer_name": customer.get("name"),
+    }
+
+
 def enrich_calls_from_tika(path: Path | None = None) -> dict[str, int]:
     """Name each call from Tika and point it at that customer."""
     from server.crm import refresh_call_counts, save_phone_identity
-    from server.voice_catalog import CATALOG_ROOT
-
-    def _manifest(call_id: str) -> dict[str, Any]:
-        safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in call_id)
-        file = CATALOG_ROOT / safe / "manifest.json"
-        if not file.exists():
-            return {}
-        try:
-            data = json.loads(file.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-        return data if isinstance(data, dict) else {}
 
     _ensure_cache(path)
     with connect(path) as conn:
@@ -694,7 +736,7 @@ def enrich_calls_from_tika(path: Path | None = None) -> dict[str, int]:
     failed = 0
     seen: set[str] = set()
     for row in calls:
-        manifest = _manifest(row["id"])
+        manifest = _call_manifest(row["id"])
         phone = external_phone(
             row["source_phone"] or "",
             str(manifest.get("caller") or ""),

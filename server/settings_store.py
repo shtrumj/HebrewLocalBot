@@ -242,7 +242,10 @@ def settings_meta() -> dict[str, Any]:
             "asterisk_ssh_port": {"label": "SSH port", "type": "number"},
             "asterisk_recordings_remote_dir": {"label": "Remote recordings dir", "type": "text"},
             "asterisk_summary_language": {"label": "Summary language", "type": "select", "options": ["he", "en", "ar"]},
-            "asterisk_auto_summarize": {"label": "Auto summarize offline files", "type": "bool"},
+            "asterisk_auto_summarize": {
+                "label": "Auto Gemini summary + Tika after each call",
+                "type": "bool",
+            },
             "host": {"label": "Bind host", "type": "text"},
             "port": {"label": "Bind port", "type": "number"},
             "voice_reply": {"label": "Voice reply default", "type": "bool"},

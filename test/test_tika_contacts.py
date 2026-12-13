@@ -127,6 +127,38 @@ def test_enrich_names_the_call_from_the_other_party(tmp_path: Path, monkeypatch)
     assert found[0]["customer_company"] == "אינג'ניריקה"
 
 
+def test_enrich_one_call_from_tika(tmp_path: Path, monkeypatch):
+    from server.tika_contacts import enrich_one_call_from_tika
+
+    db = tmp_path / "one.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="one-call",
+        started_at="2026-12-08T08:00:00+00:00",
+        ended_at="2026-12-08T08:05:00+00:00",
+        extension="209",
+        source_phone="0509080174",
+        channel="SIP/209-1",
+        uniqueid="one-call",
+        transcript="שלום.",
+        path=db,
+    )
+    monkeypatch.setattr(
+        "server.tika_contacts.lookup_identity",
+        lambda phone, *, path=None: {
+            "name": "משה פרץ",
+            "company": "אינג'ניריקה",
+            "email": "moshe@example.com",
+        }
+        if phone.endswith("0509080174")
+        else None,
+    )
+    out = enrich_one_call_from_tika("one-call", path=db)
+    assert out and out["customer_name"] == "משה פרץ"
+    found = search_calls(path=db)
+    assert found[0]["customer_name"] == "משה פרץ"
+
+
 def test_push_call_summary_posts_json_with_api_key_header(monkeypatch):
     captured: dict = {}
 

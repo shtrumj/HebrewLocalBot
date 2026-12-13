@@ -1117,6 +1117,8 @@ class CallSummaryService:
                     cid,
                     exc_info=last_exc,
                 )
+                # Still try Gemini + Tika on whatever transcript we already saved.
+                await self._auto_gemini_and_tika(cid)
                 return
             speakers = {
                 str(s)
@@ -1149,6 +1151,36 @@ class CallSummaryService:
                 cid,
                 result.get("speakers"),
             )
+            await self._auto_gemini_and_tika(cid)
+
+    async def _auto_gemini_and_tika(self, call_id: str) -> None:
+        """After a call is stored: Gemini 3-line summary → Tika open-ticket enrich."""
+        if not self.config.get("auto_summarize", True):
+            return
+        cid = (call_id or "").strip()
+        if not cid:
+            return
+        try:
+            from server.call_summary import summarize_crm_call
+
+            result = await asyncio.to_thread(
+                summarize_crm_call,
+                cid,
+                language=self.config.get("summary_language", "he"),
+                force=False,
+            )
+            tika = result.get("tika") if isinstance(result.get("tika"), dict) else {}
+            linked = tika.get("open_tickets") if isinstance(tika.get("open_tickets"), list) else []
+            logger.info(
+                "auto gemini+tika %s skipped=%s provider=%s tika_linked=%s tickets=%s",
+                cid,
+                result.get("skipped"),
+                result.get("provider"),
+                bool(tika.get("linked")),
+                len(linked),
+            )
+        except Exception:
+            logger.exception("auto gemini+tika failed for %s", cid)
 
     async def _poll_pending_speaker_splits(self) -> None:
         """Recover hangup splits that never finished (GPU backlog / restart)."""

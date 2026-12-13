@@ -148,6 +148,7 @@ _summarize_all_state: dict[str, Any] = {
     "done": 0,
     "failed": 0,
     "skipped": 0,
+    "skipped_existing": 0,
     "current": "",
     "error": "",
     "only_missing": True,
@@ -1456,9 +1457,17 @@ def summarize_crm_call(
         if not _is_llm_summary(summary_text):
             return None
         try:
-            from server.tika_contacts import push_summary_for_call
+            from server.tika_contacts import (
+                enrich_one_call_from_tika,
+                push_summary_for_call,
+            )
 
-            return push_summary_for_call(cid, force=force)
+            pushed = push_summary_for_call(cid, force=force)
+            try:
+                enrich_one_call_from_tika(cid)
+            except Exception:
+                logger.debug("tika contact enrich failed for %s", cid, exc_info=True)
+            return pushed
         except Exception:
             logger.exception("tika summary push failed for %s", cid)
             return None
@@ -1535,6 +1544,7 @@ def summarize_all_crm_calls(
                 "done": 0,
                 "failed": 0,
                 "skipped": 0,
+                "skipped_existing": 0,
                 "current": "",
                 "error": "",
                 "only_missing": only_missing,
@@ -1551,17 +1561,27 @@ def summarize_all_crm_calls(
         ).fetchall()
 
     targets: list[str] = []
+    skipped_existing = 0
     for row in rows:
         cid = str(row["id"] or "").strip()
         if not cid:
             continue
         summary = str(row["summary"] or "").strip()
         if only_missing and _is_llm_summary(summary):
+            skipped_existing += 1
             continue
         targets.append(cid)
 
     with _summarize_all_lock:
         _summarize_all_state["total"] = len(targets)
+        _summarize_all_state["skipped_existing"] = skipped_existing
+
+    logger.info(
+        "summarize-all start: targets=%s skipped_existing=%s only_missing=%s",
+        len(targets),
+        skipped_existing,
+        only_missing,
+    )
 
     done = failed = skipped = 0
     for cid in targets:

@@ -149,6 +149,46 @@ def test_summarize_crm_call_skips_empty_transcript(monkeypatch):
     assert result["provider"] == "empty"
 
 
+def test_summarize_all_only_missing_skips_existing_llm(monkeypatch, tmp_path: Path):
+    """סכם הכל with only_missing must not call Gemini for calls that already have a summary."""
+    from server import call_summary
+    from server.db import ensure_db, connect
+
+    db = tmp_path / "crm.db"
+    ensure_db(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO calls (id, started_at, ended_at, created_at, transcript, summary, subject)
+            VALUES
+              ('has-llm', '2026-12-13T10:00:00+00:00', '2026-12-13T10:01:00+00:00',
+               '2026-12-13T10:01:00+00:00', 'תמליל ישן',
+               'נושא קיים\nמה קרה\nהמשך', 'נושא קיים'),
+              ('needs', '2026-12-13T11:00:00+00:00', '2026-12-13T11:01:00+00:00',
+               '2026-12-13T11:01:00+00:00', 'תמליל חדש בלי סיכום',
+               '', ''),
+              ('fallback', '2026-12-13T12:00:00+00:00', '2026-12-13T12:01:00+00:00',
+               '2026-12-13T12:01:00+00:00', 'תמליל עם fallback',
+               'סיכום אוטומטי: קטע', '')
+            """
+        )
+        conn.commit()
+
+    called: list[str] = []
+
+    def fake_summarize(cid, language="he", force=False):
+        called.append(cid)
+        return {"call_id": cid, "skipped": False, "provider": "gemini"}
+
+    monkeypatch.setattr(call_summary, "summarize_crm_call", fake_summarize)
+    progress = call_summary.summarize_all_crm_calls(only_missing=True, path=db)
+    assert set(called) == {"needs", "fallback"}
+    assert "has-llm" not in called
+    assert progress["total"] == 2
+    assert progress["skipped_existing"] == 1
+    assert progress["only_missing"] is True
+
+
 def test_uncovered_recovery_skips_crosstalk_gibberish(monkeypatch):
     """A sub-second bleed spike must not become a fake Hebrew word like חככה."""
     import numpy as np

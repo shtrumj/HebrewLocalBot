@@ -1865,11 +1865,13 @@ function renderSummarizeAllProgress(data) {
   const el = document.getElementById("summarizeAllStatus");
   if (!el || !data) return;
   if (data.running) {
-    el.textContent = `מסכם עם Gemini… ${data.done || 0}/${data.total || 0} · נכשלו ${data.failed || 0} · דולגו ${data.skipped || 0}${data.current ? ` · ${data.current}` : ""}`;
+    const already = data.skipped_existing ? ` · דילוג קיימים ${data.skipped_existing}` : "";
+    el.textContent = `מסכם עם Gemini… ${data.done || 0}/${data.total || 0} · נכשלו ${data.failed || 0} · דולגו ${data.skipped || 0}${already}${data.current ? ` · ${data.current}` : ""}`;
     return;
   }
-  if (data.total) {
-    el.textContent = `הסתיים: ${data.done || 0} סוכמו, ${data.skipped || 0} דולגו, ${data.failed || 0} נכשלו${data.error ? ` · ${data.error}` : ""}`;
+  if (data.total || data.skipped_existing) {
+    const already = data.skipped_existing ? `, ${data.skipped_existing} כבר היה סיכום` : "";
+    el.textContent = `הסתיים: ${data.done || 0} סוכמו, ${data.skipped || 0} דולגו, ${data.failed || 0} נכשלו${already}${data.error ? ` · ${data.error}` : ""}`;
   }
 }
 
