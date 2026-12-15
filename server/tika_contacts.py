@@ -221,14 +221,21 @@ def fetch_matches(phone: str) -> Optional[list[dict[str, Any]]]:
     return [item for item in matches if isinstance(item, dict)]
 
 
-def lookup_matches(phone: str, *, path: Path | None = None) -> Optional[list[dict[str, Any]]]:
-    """Cached Tika matches. None on failure, [] when the number is unknown."""
+def lookup_matches(
+    phone: str, *, path: Path | None = None, refresh: bool = False
+) -> Optional[list[dict[str, Any]]]:
+    """Cached Tika matches. None on failure, [] when the number is unknown.
+
+    ``refresh`` skips the cache and stores whatever Tika returns now, so a
+    contact added after the last lookup is visible.
+    """
     normalized = normalize_phone(phone)
     if len(normalized) < _MIN_PHONE:
         return []
-    cached = _cached_matches(normalized, path=path)
-    if cached is not None:
-        return cached
+    if not refresh:
+        cached = _cached_matches(normalized, path=path)
+        if cached is not None:
+            return cached
     matches = fetch_matches(normalized)
     if matches is None:
         return None
@@ -236,8 +243,10 @@ def lookup_matches(phone: str, *, path: Path | None = None) -> Optional[list[dic
     return matches
 
 
-def lookup_identity(phone: str, *, path: Path | None = None) -> Optional[dict[str, Any]]:
-    matches = lookup_matches(phone, path=path)
+def lookup_identity(
+    phone: str, *, path: Path | None = None, refresh: bool = False
+) -> Optional[dict[str, Any]]:
+    matches = lookup_matches(phone, path=path, refresh=refresh)
     if not matches:
         return None
     return identity_from_matches(matches)
@@ -773,8 +782,49 @@ def _call_manifest(call_id: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def query_call_contact(call_id: str, *, path: Path | None = None) -> dict[str, Any]:
+    """Ask Tika again for this call's phone and link the contact."""
+    from server.crm import get_call, refresh_call_counts, save_phone_identity
+
+    cid = (call_id or "").strip()
+    row = get_call(cid, path=path) if cid else None
+    if not row:
+        return {"ok": False, "reason": "missing"}
+    manifest = _call_manifest(cid)
+    phone = external_phone(
+        str(row.get("source_phone") or ""),
+        str(manifest.get("caller") or ""),
+        str(manifest.get("connected_line") or ""),
+    )
+    if not phone:
+        return {"ok": False, "reason": "no_phone"}
+    matches = lookup_matches(phone, path=path, refresh=True)
+    if matches is None:
+        return {"ok": False, "reason": "tika_failed", "phone": phone}
+    identity = identity_from_matches(matches) if matches else None
+    if not identity:
+        return {"ok": False, "reason": "not_found", "phone": phone}
+    customer = save_phone_identity(phone, identity, path=path)
+    if not customer:
+        return {"ok": False, "reason": "not_found", "phone": phone}
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE calls SET customer_id = ? WHERE id = ?",
+            (customer["id"], cid),
+        )
+    refresh_call_counts(path=path)
+    return {
+        "ok": True,
+        "reason": "linked",
+        "phone": phone,
+        "customer_id": customer.get("id"),
+        "customer_name": customer.get("name") or "",
+        "customer_company": customer.get("company") or "",
+    }
+
+
 def enrich_one_call_from_tika(
-    call_id: str, *, path: Path | None = None
+    call_id: str, *, path: Path | None = None, refresh: bool = False
 ) -> Optional[dict[str, Any]]:
     """Name + link one CRM call from Tika contacts (by outside phone)."""
     from server.crm import get_call, refresh_call_counts, save_phone_identity
@@ -793,7 +843,7 @@ def enrich_one_call_from_tika(
     )
     if not phone:
         return None
-    identity = lookup_identity(phone, path=path)
+    identity = lookup_identity(phone, path=path, refresh=refresh)
     if not identity:
         return None
     customer = save_phone_identity(phone, identity, path=path)

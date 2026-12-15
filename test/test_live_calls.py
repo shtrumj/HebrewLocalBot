@@ -614,3 +614,58 @@ def test_reply_after_a_question_keeps_its_voice_color():
         "agent",
         "caller",
     ]
+
+
+def test_phrase_said_on_a_silent_leg_is_kept_only_on_the_loud_leg():
+    """A pause in one sentence must not keep the other person's line."""
+    from server.voice_catalog import split_quiet_echoes
+
+    rate = 16_000
+
+    def burst(seconds: float, amp: float) -> np.ndarray:
+        step = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (amp * np.sin(2 * np.pi * 180 * step)).astype(np.float32)
+
+    agent = np.concatenate(
+        [burst(2.0, 4000), np.zeros(int(2.0 * rate), dtype=np.float32), burst(2.0, 4000)]
+    )
+    caller = np.concatenate(
+        [np.zeros(int(2.0 * rate), dtype=np.float32), burst(2.0, 4000), np.zeros(int(2.0 * rate), dtype=np.float32)]
+    )
+    turns = split_quiet_echoes(
+        [
+            {
+                "speaker": "agent",
+                "t0": 0.2,
+                "t1": 5.8,
+                "text": "מחר, מיכאל, אתה מכירה כבר את מיכאל? כאילו מיכאל שבאקדמיה?. כן, מיכאל",
+            },
+            {
+                "speaker": "caller",
+                "t0": 2.1,
+                "t1": 3.8,
+                "text": "כאילו מיכאל שבאקדמיה,",
+            },
+        ],
+        {"agent": agent, "caller": caller},
+        sample_rate=rate,
+    )
+    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
+        ("agent", "מחר, מיכאל, אתה מכירה כבר את מיכאל?"),
+        ("caller", "כאילו מיכאל שבאקדמיה,"),
+        ("agent", "כן, מיכאל"),
+    ]
+
+    # Both people actually talking: the shared words stay on both lines.
+    both = split_quiet_echoes(
+        [
+            {"speaker": "agent", "t0": 0.0, "t1": 2.0, "text": "כן מיכאל שבאקדמיה"},
+            {"speaker": "caller", "t0": 0.4, "t1": 1.6, "text": "מיכאל שבאקדמיה"},
+        ],
+        {"agent": burst(2.0, 4000), "caller": burst(2.0, 4000)},
+        sample_rate=rate,
+    )
+    assert [turn["text"] for turn in both] == [
+        "כן מיכאל שבאקדמיה",
+        "מיכאל שבאקדמיה",
+    ]

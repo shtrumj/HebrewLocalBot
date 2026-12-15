@@ -124,7 +124,7 @@ def test_enrich_names_the_call_from_the_other_party(tmp_path: Path, monkeypatch)
         "server.voice_catalog.CATALOG_ROOT", tmp_path / "voice_catalog"
     )
 
-    def fake_matches(phone: str, *, path: Path | None = None):
+    def fake_matches(phone: str, *, path: Path | None = None, refresh: bool = False):
         if phone.endswith("0509080174"):
             return [
                 {
@@ -164,7 +164,7 @@ def test_enrich_one_call_from_tika(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr(
         "server.tika_contacts.lookup_identity",
-        lambda phone, *, path=None: {
+        lambda phone, *, path=None, refresh=False: {
             "name": "משה פרץ",
             "company": "אינג'ניריקה",
             "email": "moshe@example.com",
@@ -176,6 +176,44 @@ def test_enrich_one_call_from_tika(tmp_path: Path, monkeypatch):
     assert out and out["customer_name"] == "משה פרץ"
     found = search_calls(path=db)
     assert found[0]["customer_name"] == "משה פרץ"
+
+
+def test_query_call_contact_refreshes_a_cached_miss(tmp_path: Path, monkeypatch):
+    from server.tika_contacts import _store_matches, query_call_contact
+
+    db = tmp_path / "refresh.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="roza-call",
+        started_at="2026-12-15T13:50:00+00:00",
+        ended_at="2026-12-15T13:51:00+00:00",
+        extension="209",
+        source_phone="0504882345",
+        channel="SIP/209-1",
+        uniqueid="roza-call",
+        transcript="רוזה.",
+        path=db,
+    )
+    _store_matches("0504882345", [], path=db)
+    monkeypatch.setattr(
+        "server.tika_contacts.fetch_matches",
+        lambda phone: [
+            {
+                "customer_name": "טרוט",
+                "email": "roza@example.com",
+                "first_name": "רוזה",
+                "last_name": "כהן",
+            }
+        ]
+        if phone == "0504882345"
+        else [],
+    )
+    out = query_call_contact("roza-call", path=db)
+    assert out["ok"] is True
+    assert out["customer_name"] == "רוזה כהן"
+    assert out["customer_company"] == "טרוט"
+    found = search_calls(path=db)
+    assert found[0]["customer_name"] == "רוזה כהן"
 
 
 def test_push_call_summary_posts_json_with_api_key_header(monkeypatch):

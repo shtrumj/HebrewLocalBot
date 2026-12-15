@@ -802,6 +802,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         collapse_laughter,
         group_words_into_turns,
         share_voice_over_voice,
+        split_quiet_echoes,
         load_manifest,
         materialize_bridged_dual_legs,
         partition_legs,
@@ -1041,6 +1042,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     turns = group_words_into_turns(words)
     if distinct_legs:
         turns = share_voice_over_voice(turns, leg_audio, sample_rate=sample_rate)
+        turns = split_quiet_echoes(turns, leg_audio, sample_rate=sample_rate)
     speaker_text = {
         speaker: text
         for speaker, text in timeline_text.items()

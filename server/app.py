@@ -1156,6 +1156,22 @@ async def call_retranscribe_progress(call_id: str) -> dict:
     return get_retranscribe_progress(call_id)
 
 
+@app.post("/api/calls/{call_id}/tika-contact")
+async def query_tika_contact(call_id: str) -> dict:
+    """Re-query Tika for this call's phone and link the contact."""
+    from server.crm import get_call
+    from server.tika_contacts import query_call_contact
+
+    result = await asyncio.to_thread(query_call_contact, call_id)
+    reason = str(result.get("reason") or "")
+    if reason == "missing":
+        raise HTTPException(status_code=404, detail="call not found")
+    if reason == "tika_failed":
+        raise HTTPException(status_code=502, detail="שאילתת טיקה נכשלה")
+    call = get_call(call_id) or {}
+    return {**result, "call": call}
+
+
 @app.post("/api/calls/{call_id}/retranscribe")
 async def call_retranscribe(call_id: str) -> dict:
     """Re-run local Whisper+BERT/lexicon enhance on catalog audio."""

@@ -96,6 +96,7 @@ const callDetailSummary = document.getElementById("callDetailSummary");
 const callDetailTika = document.getElementById("callDetailTika");
 const contextMarksBtn = document.getElementById("contextMarksBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
+const tikaContactBtn = document.getElementById("tikaContactBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
 const shareCallBtn = document.getElementById("shareCallBtn");
 const shareLinkRow = document.getElementById("shareLinkRow");
@@ -614,6 +615,13 @@ function renderCallDetail(call, callId) {
     contextMarksBtn.title = hasTranscript
       ? "סמן מילים עם קשר רופף לשאר השיחה"
       : "אין תמליל לבדיקת קונטקסט";
+  }
+  if (tikaContactBtn) {
+    const phone = externalPhone(call);
+    tikaContactBtn.disabled = !phone;
+    tikaContactBtn.title = phone
+      ? `שאילתת איש קשר בטיקה לפי ${phone}`
+      : "אין מספר חיצוני לשאילתה";
   }
   if (exportTranscriptBtn) {
     exportTranscriptBtn.disabled = !hasTranscript;
@@ -2620,6 +2628,72 @@ document.getElementById("summarizeAllBtn")?.addEventListener("click", async () =
   const data = JSON.parse(detail);
   renderSummarizeAllProgress(data.summarize || data);
   startSummarizeAllPolling();
+});
+
+tikaContactBtn?.addEventListener("click", async (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (!activeCallDetailId || !tikaContactBtn) return;
+  tikaContactBtn.disabled = true;
+  if (callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "שואל את טיקה על איש הקשר…";
+  }
+  try {
+    const res = await apiFetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/tika-contact`,
+      { method: "POST" }
+    );
+    const detail = await res.text();
+    if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
+    const payload = JSON.parse(detail);
+    const stored = payload.call && typeof payload.call === "object" ? payload.call : null;
+    if (stored && activeCallDetail) {
+      const segments = Array.isArray(stored.segments) ? stored.segments : [];
+      renderCallDetail(
+        {
+          ...activeCallDetail,
+          ...stored,
+          segments: segments.length ? segments : activeCallDetail.segments || [],
+        },
+        activeCallDetailId
+      );
+      const card = callsResults?.querySelector(
+        `[data-call-id="${CSS.escape(activeCallDetailId)}"]`
+      );
+      if (card) card.outerHTML = renderCallCard(stored);
+    }
+    if (callDetailRetranscribeStatus) {
+      if (payload.ok) {
+        const who = [payload.customer_name, payload.customer_company]
+          .map((part) => String(part || "").trim())
+          .filter(Boolean)
+          .join(" · ");
+        callDetailRetranscribeStatus.textContent = who
+          ? `נמצא בטיקה: ${who}`
+          : "איש הקשר מטיקה נקשר לשיחה.";
+      } else if (payload.reason === "not_found") {
+        callDetailRetranscribeStatus.textContent = payload.phone
+          ? `לא נמצא איש קשר בטיקה למספר ${payload.phone}`
+          : "לא נמצא איש קשר בטיקה.";
+      } else if (payload.reason === "no_phone") {
+        callDetailRetranscribeStatus.textContent = "אין מספר חיצוני לשאילתה.";
+      } else {
+        callDetailRetranscribeStatus.textContent = "שאילתת טיקה נכשלה.";
+      }
+    }
+  } catch (err) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent =
+        err?.message?.slice?.(0, 180) || "שאילתת טיקה נכשלה.";
+    }
+  } finally {
+    if (tikaContactBtn && activeCallDetail) {
+      const phone = externalPhone(activeCallDetail);
+      tikaContactBtn.disabled = !phone;
+    } else if (tikaContactBtn) {
+      tikaContactBtn.disabled = false;
+    }
+  }
 });
 
 summarizeCallBtn?.addEventListener("click", async (ev) => {

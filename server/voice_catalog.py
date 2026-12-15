@@ -1442,6 +1442,110 @@ def collapse_stutter_text(text: str) -> str:
     return " ".join(collapsed).strip()
 
 
+_PHRASE_CHAR = re.compile(r"[^\u0590-\u05FF0-9A-Za-z]+")
+
+
+def _phrase_tokens(text: str) -> list[str]:
+    return [tok for tok in (_PHRASE_CHAR.sub("", part) for part in (text or "").split()) if tok]
+
+
+def _cut_phrase(text: str, phrase: str) -> Optional[tuple[str, str]]:
+    """Split `text` around one contiguous copy of `phrase`. None if it is not there."""
+    raw = (text or "").split()
+    bare = [_PHRASE_CHAR.sub("", tok) for tok in raw]
+    needle = _phrase_tokens(phrase)
+    if len(needle) < 2:
+        return None
+    for start in range(len(bare) - len(needle) + 1):
+        if bare[start : start + len(needle)] != needle:
+            continue
+        before = " ".join(raw[:start]).strip()
+        after = " ".join(raw[start + len(needle) :]).strip()
+        return before, after
+    return None
+
+
+def split_quiet_echoes(
+    turns: list[dict[str, Any]],
+    legs: dict[str, np.ndarray],
+    *,
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Take a phrase off a turn when the other person said it alone.
+
+    A long decode keeps writing through a pause and copies the other channel's
+    sentence into this one. If this channel is silent for that line and the
+    other channel is the one talking, the phrase already has its own row.
+    """
+    if len(turns) < 2 or len(legs) < 2:
+        return turns
+    originals = [dict(turn) for turn in turns]
+    produced: list[dict[str, Any]] = []
+    for index, turn in enumerate(originals):
+        speaker = str(turn.get("speaker") or "")
+        own = legs.get(speaker)
+        pieces = [dict(turn)]
+        if own is None or own.size == 0:
+            produced.extend(pieces)
+            continue
+        for other_index, other in enumerate(originals):
+            if other_index == index:
+                continue
+            if str(other.get("speaker") or "") == speaker:
+                continue
+            other_audio = legs.get(str(other.get("speaker") or ""))
+            if other_audio is None or other_audio.size == 0:
+                continue
+            nxt: list[dict[str, Any]] = []
+            for piece in pieces:
+                nxt.extend(
+                    _split_one_quiet_echo(
+                        piece, other, own, other_audio, sample_rate
+                    )
+                )
+            pieces = nxt
+        produced.extend(pieces)
+    produced = [piece for piece in produced if (piece.get("text") or "").strip()]
+    produced.sort(
+        key=lambda piece: (float(piece.get("t0") or 0.0), str(piece.get("speaker") or ""))
+    )
+    return produced
+
+
+def _split_one_quiet_echo(
+    piece: dict[str, Any],
+    other: dict[str, Any],
+    own: np.ndarray,
+    other_audio: np.ndarray,
+    sample_rate: int,
+) -> list[dict[str, Any]]:
+    t0 = float(piece.get("t0") or 0.0)
+    t1 = float(piece.get("t1") or t0)
+    o0 = float(other.get("t0") or 0.0)
+    o1 = float(other.get("t1") or o0)
+    other_dur = max(0.05, o1 - o0)
+    overlap = min(t1, o1) - max(t0, o0)
+    if overlap < 0.35 or overlap / other_dur < 0.7:
+        return [piece]
+    mine = _span_rms(own, o0, o1, sample_rate)
+    theirs = _span_rms(other_audio, o0, o1, sample_rate)
+    if not (mine < 180 and theirs >= 400 and theirs > mine * 4):
+        return [piece]
+    cut = _cut_phrase(str(piece.get("text") or ""), str(other.get("text") or ""))
+    if cut is None:
+        return [piece]
+    before, after = cut
+    out: list[dict[str, Any]] = []
+    if before:
+        out.append({**piece, "text": before, "t1": min(t1, o0)})
+    if after:
+        out.append({**piece, "text": after, "t0": max(t0, o1)})
+    for item in out:
+        if float(item.get("t1") or 0.0) <= float(item.get("t0") or 0.0):
+            item["t1"] = float(item.get("t0") or 0.0) + 0.2
+    return out or [piece]
+
+
 def share_voice_over_voice(
     turns: list[dict[str, Any]],
     legs: dict[str, np.ndarray],
