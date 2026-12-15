@@ -126,6 +126,8 @@ class StreamingSession:
         self.last_rms = 0.0
         self.busy = False
         self.initial_prompt = ""
+        self.party_name = ""
+        self.party_company = ""
         self.condition_on_previous_text = True
         self.use_bert_polish = False
         self.known_terms: list[str] = []
@@ -252,6 +254,13 @@ class StreamingSession:
                     use_bert=self.use_bert_polish,
                     lexicon=self.known_terms or None,
                     context_before=(self.committed_text or "")[-160:],
+                )
+                from server.asr_enhance import repair_known_intro
+
+                text = repair_known_intro(
+                    text,
+                    name=getattr(self, "party_name", ""),
+                    company=getattr(self, "party_company", ""),
                 )
             except Exception:
                 logger.debug("transcript enhance failed", exc_info=True)

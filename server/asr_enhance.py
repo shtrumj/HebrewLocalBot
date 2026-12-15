@@ -142,9 +142,9 @@ DESK_GREETING_REPAIRS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"תראות\s+שלום"),
         "טרוט שלום",
     ),
-    # ט/ת and ט/ד swaps: "תורד שלום", "תורט שלום", "טורד שלום".
+    # ט/ת and ט/ד swaps: "תורד שלום", "תורט שלום", "תורת שלום", "טורד שלום".
     (
-        re.compile(r"תור[דט]\s+שלום"),
+        re.compile(r"תור[דטת]\s+שלום"),
         "טרוט שלום",
     ),
     (
@@ -628,10 +628,98 @@ def repair_desk_greeting(text: str) -> str:
     return out
 
 
+# Short tokens that must not be rewritten into a company name.
+_INTRO_STOP = {
+    "מה",
+    "מי",
+    "עם",
+    "מחר",
+    "מאוד",
+    "ממש",
+    "משהו",
+    "מקום",
+    "מחשב",
+    "מספר",
+    "מתי",
+    "מזה",
+    "מאד",
+}
+
+
+def known_party(phone: str = "") -> tuple[str, str]:
+    """CRM contact name and company for a phone, or empty strings."""
+    try:
+        from server.crm import find_customer_by_phone, normalize_phone
+
+        number = normalize_phone(phone)
+        if len(number) < 9:
+            return "", ""
+        customer = find_customer_by_phone(number) or {}
+    except Exception:
+        logger.debug("known party lookup failed", exc_info=True)
+        return "", ""
+    if not (customer.get("company") or customer.get("email")):
+        return "", ""
+    name = (customer.get("name") or "").strip()
+    if _is_generic_customer_name(name) or _looks_like_asr_garbage_name(name):
+        name = ""
+    company = (customer.get("company") or "").strip()
+    if _looks_like_asr_garbage_name(company):
+        company = ""
+    return name, company
+
+
+def repair_known_intro(text: str, *, name: str = "", company: str = "") -> str:
+    """Use the known contact so the opener is "טרוט שלום" and the company.
+
+    A token glued to the person's name ("טלי לוי מצדד") becomes "מסגם"
+    when the company is סגם. A ש/ס twin of the company ("שמג") becomes סגם.
+    """
+    text = repair_desk_greeting(text or "")
+    company = (company or "").strip()
+    name = (name or "").strip()
+    if not text or not company:
+        return text
+    from_company = company if company.startswith("מ") else "מ" + company
+    labels = []
+    if name:
+        labels.append(name)
+        first = name.split()[0]
+        if first and first != name:
+            labels.append(first)
+    for label in labels:
+        pattern = re.compile(
+            rf"({re.escape(label)})\s+([א-ת]{{3,5}})(?=[\s,.:!?]|$)"
+        )
+
+        def _repl(match: re.Match[str]) -> str:
+            token = match.group(2)
+            if token in _INTRO_STOP or token in {company, from_company}:
+                return match.group(0)
+            if not token.startswith("מ"):
+                return match.group(0)
+            return f"{match.group(1)} {from_company}"
+
+        text = pattern.sub(_repl, text)
+    twin = company.translate(str.maketrans({"ס": "ש", "ש": "ס"}))
+    forms = {twin}
+    if twin:
+        last = twin[-1]
+        finals = {"מ": "ם", "ם": "מ", "נ": "ן", "ן": "נ", "כ": "ך", "ך": "כ", "פ": "ף", "ף": "פ", "צ": "ץ", "ץ": "צ"}
+        if last in finals:
+            forms.add(twin[:-1] + finals[last])
+    for form in forms:
+        if form == company:
+            continue
+        text = re.sub(rf"(?<![א-ת]){re.escape(form)}(?![א-ת])", company, text)
+    return text
+
+
 def build_initial_prompt(
     *,
     language: str = "he",
     customer_name: str = "",
+    company: str = "",
     known_terms: Iterable[str] | None = None,
     previous_text: str = "",
     desk_opener: bool = False,
@@ -639,16 +727,27 @@ def build_initial_prompt(
     """Bias Whisper toward expected Hebrew / Trott phrases.
 
     For desk-extension answers, pass desk_opener=True — ~95% of those
-    legs open with "טרוט שלום", so we put that phrase first in the prompt.
+    legs open with "טרוט שלום". When the contact is known, the company
+    and the name follow that greeting so the first words are not guessed.
     """
     parts: list[str] = []
+    company = (company or "").strip()
+    customer_name = (customer_name or "").strip()
+    lead: list[str] = []
+    if language == "he" and (desk_opener or company or customer_name):
+        if desk_opener or company:
+            lead.append("טרוט שלום.")
+        if company:
+            lead.append(company + ".")
+        if customer_name:
+            lead.append(customer_name + ".")
     if language == "he":
-        if desk_opener:
-            # Lead with the exact desk greeting Whisper most often garbles.
-            parts.append("טרוט שלום. " + BASE_HE_PROMPT)
-        else:
+        tail = "שיחת תמיכה בעברית." if lead else BASE_HE_PROMPT
+        if not desk_opener and not lead:
             parts.append(BASE_HE_PROMPT)
-    if customer_name:
+        else:
+            parts.append((" ".join(lead) + " " + tail).strip() if lead else "טרוט שלום. " + BASE_HE_PROMPT)
+    elif customer_name:
         parts.append(f"שם הלקוח: {customer_name}.")
     terms = [t.strip() for t in (known_terms or []) if t and t.strip()]
     if language == "he":

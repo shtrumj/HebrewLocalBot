@@ -886,14 +886,44 @@ async def call_correction(call_id: str, body: CorrectionRequest) -> dict:
 
 
 @app.get("/api/admin/corrections")
-async def admin_corrections(call_id: str = "", limit: int = 200) -> dict:
-    rows = list_corrections(call_id=call_id, limit=limit)
+async def admin_corrections(
+    call_id: str = "",
+    limit: int = 200,
+    include_approved: bool = False,
+) -> dict:
+    rows = list_corrections(
+        call_id=call_id, limit=limit, include_approved=include_approved
+    )
     stats = correction_stats()
     return {"count": len(rows), "items": rows, "stats": stats}
 
 
+class CorrectionEditRequest(BaseModel):
+    text: str = ""
+    approve: bool = False
+
+
+@app.patch("/api/admin/corrections/{correction_id}")
+async def admin_correction_edit(correction_id: str, body: CorrectionEditRequest) -> dict:
+    from server.corrections import update_correction_text
+
+    try:
+        item = await asyncio.to_thread(
+            update_correction_text,
+            correction_id,
+            body.text,
+            approve=body.approve,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="correction not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"correction": item, "stats": correction_stats()}
+
+
 @app.get("/api/admin/asr/train")
 async def admin_asr_train_status() -> dict:
+    from server.asr_score import load_score_report, score_busy
     from server.asr_train.inference import active_adapter_path
     from server.asr_train.train import training_busy
 
@@ -902,7 +932,19 @@ async def admin_asr_train_status() -> dict:
         "job": latest_train_job(),
         "busy": training_busy(),
         "active_adapter": active_adapter_path(),
+        "score": load_score_report(),
+        "score_busy": score_busy(),
     }
+
+
+@app.post("/api/admin/asr/score")
+async def admin_asr_score_start() -> dict:
+    from server.asr_score import start_score_job
+
+    try:
+        return start_score_job()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/admin/asr/train")

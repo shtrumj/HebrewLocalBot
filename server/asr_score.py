@@ -1,0 +1,229 @@
+"""Score the active ASR model against gold corrections that changed a lot."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from server.config import ROOT
+
+logger = logging.getLogger(__name__)
+
+SCORE_PATH = ROOT / "data" / "asr_model_score.json"
+PROBE_LIMIT = 6
+MAX_PROBE_SECONDS = 30.0
+_score_lock = threading.Lock()
+_score_thread: Optional[threading.Thread] = None
+
+
+def _letters(text: str) -> str:
+    cleaned = re.sub(r"[\u0591-\u05c7]", "", text or "")
+    return re.sub(r"[^\w\u0590-\u05FF]+", "", cleaned, flags=re.UNICODE)
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        cur = [i]
+        for j, cb in enumerate(b, start=1):
+            cur.append(min(cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def text_match_score(left: str, right: str) -> float:
+    """0–100. 100 means the two strings are the same after light cleanup."""
+    a = _letters(left)
+    b = _letters(right)
+    if not a and not b:
+        return 100.0
+    if not a or not b:
+        return 0.0
+    dist = _levenshtein(a, b)
+    cer = dist / max(len(a), len(b))
+    return round(max(0.0, 100.0 * (1.0 - cer)), 1)
+
+
+def is_significant_correction(before: str, after: str) -> bool:
+    a = _letters(before)
+    b = _letters(after)
+    if len(a) < 4 or len(b) < 4 or a == b:
+        return False
+    return text_match_score(before, after) < 88.0
+
+
+def _clip_seconds(row: dict[str, Any]) -> float:
+    return max(0.0, float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0))
+
+
+def select_probe_rows(limit: int = PROBE_LIMIT, path=None) -> list[dict[str, Any]]:
+    """Short clips whose gold text moved far from the original transcript."""
+    from server.corrections import _clip_full_path, list_corrections
+
+    ranked: list[tuple[float, int, dict[str, Any]]] = []
+    for row in list_corrections(limit=1000, path=path):
+        before = str(row.get("before_text") or "")
+        after = str(row.get("after_text") or "")
+        if not is_significant_correction(before, after):
+            continue
+        seconds = _clip_seconds(row)
+        if seconds < 0.4 or seconds > MAX_PROBE_SECONDS:
+            continue
+        clip = _clip_full_path(str(row.get("clip_path") or ""))
+        if clip is None or not clip.exists():
+            continue
+        # Approved gold first, then the largest rewrite.
+        approved_rank = 0 if str(row.get("status") or "") == "approved" else 1
+        ranked.append((approved_rank, text_match_score(before, after), row))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [row for _rank, _score, row in ranked[: max(1, limit)]]
+
+
+def load_score_report() -> dict[str, Any] | None:
+    if not SCORE_PATH.exists():
+        return None
+    try:
+        data = json.loads(SCORE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("could not read ASR score report", exc_info=True)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def score_busy() -> bool:
+    return _score_thread is not None and _score_thread.is_alive()
+
+
+def _save_report(report: dict[str, Any]) -> None:
+    SCORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCORE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(SCORE_PATH)
+
+
+def _snip(text: str, limit: int = 90) -> str:
+    compact = " ".join((text or "").split())
+    if len(compact) <= limit:
+        return compact
+    return compact[: limit - 1] + "…"
+
+
+def _mean(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), 1)
+
+
+def measure_active_model(path=None) -> dict[str, Any]:
+    from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
+    from server.corrections import _clip_full_path
+
+    probes = select_probe_rows(path=path)
+    samples: list[dict[str, Any]] = []
+    old_scores: list[float] = []
+    model_scores: list[float] = []
+    for row in probes:
+        clip = _clip_full_path(str(row.get("clip_path") or ""))
+        if clip is None:
+            continue
+        try:
+            decoded = transcribe_with_active_model(str(clip), language="he")
+        except Exception:
+            logger.exception("ASR score decode failed for %s", row.get("id"))
+            continue
+        hypothesis = str((decoded or {}).get("text") or "").strip()
+        before = str(row.get("before_text") or "")
+        after = str(row.get("after_text") or "")
+        old_score = text_match_score(before, after)
+        model_score = text_match_score(hypothesis, after)
+        old_scores.append(old_score)
+        model_scores.append(model_score)
+        samples.append(
+            {
+                "id": row.get("id") or "",
+                "call_id": row.get("call_id") or "",
+                "before": _snip(before),
+                "after": _snip(after),
+                "model_text": _snip(hypothesis),
+                "old_score": old_score,
+                "model_score": model_score,
+                "gain": round(model_score - old_score, 1),
+            }
+        )
+    old_mean = _mean(old_scores)
+    model_mean = _mean(model_scores)
+    gain = None
+    if old_mean is not None and model_mean is not None:
+        gain = round(model_mean - old_mean, 1)
+    improved = sum(1 for sample in samples if sample["gain"] >= 1)
+    report = {
+        "measured": len(samples),
+        "old_score": old_mean,
+        "model_score": model_mean,
+        "gain": gain,
+        "improved": improved,
+        "regressed": sum(1 for sample in samples if sample["gain"] <= -1),
+        "samples": samples,
+        "adapter": active_adapter_path(),
+        "measured_at": datetime.now(timezone.utc).isoformat(),
+        "message": ""
+        if samples
+        else "אין קטעים קצרים עם תיקון משמעותי למדידה.",
+    }
+    _save_report(report)
+    return report
+
+
+def start_score_job() -> dict[str, Any]:
+    if score_busy():
+        raise RuntimeError("מדידה כבר רצה")
+    try:
+        from server.asr_train.train import training_busy
+        from server.live_calls import live_hub
+
+        if training_busy():
+            raise RuntimeError("אימון רץ עכשיו — המדידה תחכה")
+        if any((call.get("status") or "") == "live" for call in live_hub.list_calls()):
+            raise RuntimeError("יש שיחה חיה — המדידה תחכה עד שהקו פנוי")
+    except RuntimeError:
+        raise
+    except Exception:
+        logger.debug("could not check live calls before ASR score", exc_info=True)
+
+    def runner() -> None:
+        try:
+            measure_active_model()
+        except Exception:
+            logger.exception("ASR score job failed")
+            _save_report(
+                {
+                    "measured": 0,
+                    "old_score": None,
+                    "model_score": None,
+                    "gain": None,
+                    "improved": 0,
+                    "regressed": 0,
+                    "samples": [],
+                    "adapter": "",
+                    "measured_at": datetime.now(timezone.utc).isoformat(),
+                    "message": "המדידה נכשלה.",
+                }
+            )
+
+    global _score_thread
+    with _score_lock:
+        if score_busy():
+            raise RuntimeError("מדידה כבר רצה")
+        _score_thread = threading.Thread(target=runner, name="asr-score", daemon=True)
+        _score_thread.start()
+    return {"busy": True, "report": load_score_report()}

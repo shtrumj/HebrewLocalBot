@@ -357,6 +357,8 @@ class LiveCallStreamer:
         if customer_name and customer_name not in lexicon:
             lexicon = [customer_name, *lexicon]
         self._session.known_terms = lexicon
+        self._session.party_name = customer_name
+        self._session.party_company = company
         # Desk channel (e.g. SIP/209) answering outside or internal — opens "טרוט שלום".
         desk_opener = is_desk_opener_call(
             channel=call.channel,
@@ -366,6 +368,7 @@ class LiveCallStreamer:
         self._session.initial_prompt = build_initial_prompt(
             language=language,
             customer_name=customer_name,
+            company=company,
             known_terms=lexicon[:40],
             desk_opener=desk_opener,
         )

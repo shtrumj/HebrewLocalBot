@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -163,8 +164,14 @@ def transcribe_with_active_model(
                 if kwargs.get(key) is not None:
                     prompt_kwargs[key] = kwargs[key]
             prompt = str(prompt_kwargs.get("initial_prompt") or "")
+            hotwords: list[str] = []
             if "טרוט" in prompt:
-                prompt_kwargs["hotwords"] = ["טרוט", "טרוט שלום"]
+                hotwords.extend(["טרוט", "טרוט שלום"])
+            for token in re.findall(r"[א-ת]{2,}", prompt.split("שיחת")[0]):
+                if token not in {"טרוט", "שלום"} and token not in hotwords:
+                    hotwords.append(token)
+            if hotwords:
+                prompt_kwargs["hotwords"] = hotwords[:8]
             text = model.transcribe(
                 samples,
                 language=language if language != "auto" else None,

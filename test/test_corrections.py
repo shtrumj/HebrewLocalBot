@@ -172,3 +172,105 @@ def test_approved_suggestion_drops_only_that_mark(tmp_path: Path, monkeypatch):
     loose = result["segments"][0].get("loose") or []
     assert [mark["text"] for mark in loose] == ["אצלכם"]
     assert result["segments"][0]["text"] == "עשית לי את היום. אצלכם."
+
+
+def test_update_correction_text_drops_words(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    call_id = "call-edit"
+    save_manifest(call_id, {"channel": "SIP/209"})
+    save_segments(
+        call_id,
+        [
+            {
+                "speaker": "caller",
+                "text": "יאללה. טלי מסגם, מי זו?",
+                "t0": 6.3,
+                "t1": 7.54,
+                "final": True,
+            }
+        ],
+    )
+    from server.corrections import ensure_corrections_table, update_correction_text
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES (?, ?, 'caller', 6.3, 7.54, ?, ?, '', 'applied', '', 'now')
+            """,
+            ("c1", call_id, "יאללה. טלי", "יאללה. טלי מסגם, מי זו?"),
+        )
+    item = update_correction_text("c1", "טלי מסגם, מי זו?", path=db)
+    assert item["after_text"] == "טלי מסגם, מי זו?"
+    assert item["status"] == "applied"
+    from server.voice_catalog import load_segments
+
+    assert load_segments(call_id)[0]["text"] == "טלי מסגם, מי זו?"
+
+
+def test_approve_correction_leaves_default_queue(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
+    db = tmp_path / "test.db"
+    from server.corrections import ensure_corrections_table, list_corrections, update_correction_text
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES
+              ('keep', 'call-a', 'caller', 0, 1, 'לפני', 'אחרי', '', 'applied', '', 'now'),
+              ('done', 'call-b', 'agent', 1, 2, 'לפני', 'טיוטה', '', 'applied', '', 'now')
+            """
+        )
+    item = update_correction_text("done", "טלי מסגם", path=db, approve=True)
+    assert item["status"] == "approved"
+    assert item["after_text"] == "טלי מסגם"
+    visible = list_corrections(path=db, include_approved=False)
+    assert [row["id"] for row in visible] == ["keep"]
+    stored = list_corrections(path=db)
+    assert {row["id"] for row in stored} == {"keep", "done"}
+
+
+def test_approving_one_fix_closes_the_whole_call(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
+    db = tmp_path / "test.db"
+    from server.corrections import (
+        correction_stats,
+        ensure_corrections_table,
+        list_corrections,
+        update_correction_text,
+    )
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES
+              ('a1', 'call-a', 'caller', 0, 1, 'לפני ארוך', 'אחרי ארוך', '', 'applied', '', '1'),
+              ('a2', 'call-a', 'agent', 1, 2, 'עוד לפני', 'עוד אחרי', '', 'applied', '', '2'),
+              ('b1', 'call-b', 'caller', 0, 1, 'אחר', 'נשאר', '', 'applied', '', '3')
+            """
+        )
+    assert correction_stats(path=db)["unverified_calls"] == 2
+    update_correction_text("a1", "אחרי מתוקן", path=db, approve=True)
+    stats = correction_stats(path=db)
+    assert stats["unverified_calls"] == 1
+    assert stats["unverified_corrections"] == 1
+    assert stats["approved_calls"] == 1
+    visible = list_corrections(path=db, include_approved=False)
+    assert [row["id"] for row in visible] == ["b1"]

@@ -20,8 +20,20 @@ from server.corrections import (
 logger = logging.getLogger(__name__)
 
 ADAPTERS_ROOT = ROOT / "data" / "asr_adapters"
+# Whisper's text decoder is 448 positions, and a few are used by the
+# start-of-transcript / language / task prefix. Audio context is 30 seconds.
+WHISPER_MAX_TEXT_TOKENS = 440
+WHISPER_MAX_AUDIO_SECONDS = 30.0
 _train_lock = threading.Lock()
 _train_thread: Optional[threading.Thread] = None
+
+
+def sample_fits_whisper(n_tokens: int, seconds: float) -> bool:
+    """Gold clips longer than Whisper's window crash the decoder embedding."""
+    return (
+        0 < int(n_tokens) <= WHISPER_MAX_TEXT_TOKENS
+        and 0.1 <= float(seconds) <= WHISPER_MAX_AUDIO_SECONDS
+    )
 
 
 def _now_stamp() -> str:
@@ -93,6 +105,20 @@ def start_train_job() -> dict[str, Any]:
     return {**job, "status": "running", "stats": stats}
 
 
+def _transcript_token_count(tokenizer: Any, text: str) -> int:
+    if tokenizer is None:
+        return len(text.split())
+    try:
+        ids = tokenizer.encode(text)
+    except TypeError:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    if hasattr(ids, "ids"):
+        ids = ids.ids
+    elif isinstance(ids, dict):
+        ids = ids.get("input_ids") or []
+    return len(list(ids))
+
+
 def _load_train_audio(path: str | Path, *, min_samples: int = 1600) -> Any:
     """Load a gold WAV as a 1-D float32 waveform for mlx_tune's collator.
 
@@ -150,14 +176,27 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
         finetune_decoder=True,
     )
 
+    tokenizer = getattr(processor, "tokenizer", None)
     train_data: list[dict[str, Any]] = []
     skipped = 0
+    too_long = 0
     for row in rows:
         try:
             waveform = _load_train_audio(row["audio"])
         except Exception:
             skipped += 1
             logger.warning("skip bad gold clip %s", row.get("audio"), exc_info=True)
+            continue
+        seconds = float(waveform.size) / 16_000.0
+        n_tokens = _transcript_token_count(tokenizer, str(row.get("sentence") or ""))
+        if not sample_fits_whisper(n_tokens, seconds):
+            too_long += 1
+            logger.info(
+                "skip gold clip outside Whisper window tokens=%s seconds=%.1f call=%s",
+                n_tokens,
+                seconds,
+                row.get("call_id") or "",
+            )
             continue
         train_data.append(
             {
@@ -167,11 +206,15 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
         )
     if len(train_data) < 5:
         raise RuntimeError(
-            f"אין מספיק קבצי אודיו תקינים לאימון ({len(train_data)} אחרי סינון"
-            f"{f', דולגו {skipped}' if skipped else ''})"
+            "אין מספיק קטעים קצרים לאימון. Whisper מקבל עד 30 שניות "
+            f"ו־{WHISPER_MAX_TEXT_TOKENS} טוקנים "
+            f"({len(train_data)} תקינים, דולגו {too_long} ארוכים"
+            f"{f' ו־{skipped} פגומים' if skipped else ''})."
         )
-    if skipped:
-        logger.info("ASR train skipped %s unreadable gold clips", skipped)
+    if skipped or too_long:
+        logger.info(
+            "ASR train skipped unreadable=%s too_long=%s", skipped, too_long
+        )
 
     collator = STTDataCollator(
         model=model,
@@ -182,7 +225,11 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
         text_column="sentence",
     )
     steps = max(20, min(200, len(train_data) * 2))
-    update_train_job(job_id, progress=f"מאמן LoRA · {steps} צעדים…")
+    skipped_note = f" · בלי {too_long} קטעים ארוכים" if too_long else ""
+    update_train_job(
+        job_id,
+        progress=f"מאמן LoRA · {len(train_data)} קטעים · {steps} צעדים{skipped_note}…",
+    )
     trainer = STTSFTTrainer(
         model=model,
         processor=processor,

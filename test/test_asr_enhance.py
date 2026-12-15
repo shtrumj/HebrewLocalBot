@@ -51,6 +51,42 @@ def test_desk_opener_prompt_leads_with_trott_greeting():
     prompt = build_initial_prompt(language="he", desk_opener=True)
     assert prompt.startswith("טרוט שלום")
     assert len(prompt) <= 180
+    known = build_initial_prompt(
+        language="he",
+        desk_opener=True,
+        customer_name="טלי לוי",
+        company="סגם",
+    )
+    assert known.startswith("טרוט שלום. סגם. טלי לוי.")
+    assert len(known) <= 180
+
+
+def test_known_company_repairs_opener():
+    from server.asr_enhance import repair_known_intro
+
+    fixed = repair_known_intro(
+        "תורת שלום.",
+        name="טלי לוי",
+        company="סגם",
+    )
+    assert fixed == "טרוט שלום."
+    fixed = repair_known_intro(
+        "טלי לוי מצדד, מה נשמע? יאללה. טלי מפגע, מי זו?",
+        name="טלי לוי",
+        company="סגם",
+    )
+    assert "טלי לוי מסגם" in fixed
+    assert "טלי מסגם" in fixed
+    assert "מצדד" not in fixed
+    assert "מפגע" not in fixed
+    assert "מה נשמע" in fixed
+    untouched = repair_known_intro(
+        "טלי לוי מה נשמע? המחשב ננעל.",
+        name="טלי לוי",
+        company="סגם",
+    )
+    assert "מה נשמע" in untouched
+    assert "מסגם" not in untouched
 
 
 def test_lexicon_correct_phone_and_name():

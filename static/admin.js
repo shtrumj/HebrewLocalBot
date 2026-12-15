@@ -1,7 +1,7 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
-import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=2";
+import { bindCallPlayers, callPlayerMarkup, savedPlaybackRate } from "./call-player.js?v=5";
 import {
   goLogin as goLoginShared,
   refreshSession,
@@ -2060,44 +2060,351 @@ function renderCorrections(items, stats, train) {
   if (asrTrainBtn) {
     asrTrainBtn.disabled = !stats?.train_ready || !!train?.busy;
   }
-  if (!correctionsResults) return;
+  if (!correctionsResults) {
+    renderCorrectionIndicators(stats, train);
+    return;
+  }
   if (!items.length) {
-    correctionsResults.innerHTML = `<p class="live-empty">אין תיקונים עדיין — לחץ על תור בשיחה ושמור טקסט מתוקן.</p>`;
+    const waiting = Number(stats?.unverified_calls || 0) > 0;
+    correctionsResults.innerHTML = waiting
+      ? `<p class="live-empty">אין תיקונים שממתינים לאישור.</p>`
+      : `<p class="live-empty">אין תיקונים עדיין — לחץ על תור בשיחה ושמור טקסט מתוקן.</p>`;
+    renderCorrectionIndicators(stats, train);
     return;
   }
   correctionsResults.innerHTML = items
     .map((row) => {
       const audio = row.clip_path
-        ? `<audio controls preload="metadata" src="/api/admin/corrections/${encodeURIComponent(row.id)}/audio"></audio>`
+        ? callPlayerMarkup(
+            speakerLabel(row.speaker),
+            `/api/admin/corrections/${encodeURIComponent(row.id)}/audio`,
+            { preload: "none", deck: "slim" }
+          )
         : "";
       const before = (row.before_text || "").trim();
       const after = (row.after_text || "").trim();
       // Only show the struck "before" when it actually differs — otherwise the
-      // card looks like the same line twice.
+      // card looks like the same line twice. Long lines stay clamped; the
+      // full text opens in the studio.
       const beforeLine =
         before && before !== after
           ? `<div class="correction-before" dir="auto"><span class="correction-tag">לפני</span> ${escapeHtml(before)}</div>`
           : "";
       return `
-      <article class="correction-row">
+      <article class="correction-row" data-call-id="${escapeHtml(row.call_id || "")}">
         <div class="correction-meta">${escapeHtml(row.call_id || "")} · ${speakerLabel(row.speaker)} · ${Number(row.t0 || 0).toFixed(1)}–${Number(row.t1 || 0).toFixed(1)}s · ${escapeHtml(row.status || "")}</div>
         ${beforeLine}
-        <div dir="auto"><span class="correction-tag">אחרי</span> <strong>${escapeHtml(after)}</strong></div>
+        <label class="correction-edit">
+          <span class="correction-tag">אחרי</span>
+          <textarea dir="auto" rows="2">${escapeHtml(after)}</textarea>
+        </label>
+        <div class="correction-actions">
+          <button type="button" class="primary-btn" data-role="save-correction" data-id="${escapeHtml(row.id || "")}">שמור</button>
+          <button type="button" class="ghost-btn" data-role="approve-correction" data-id="${escapeHtml(row.id || "")}">שמור והעלם</button>
+          <button type="button" class="ghost-btn" data-role="open-correction">מסך מלא</button>
+        </div>
         ${audio}
       </article>`;
     })
     .join("");
+  bindCallPlayers(correctionsResults);
+  renderCorrectionIndicators(stats, train);
+}
+
+function scoreClass(gain) {
+  const n = Number(gain);
+  if (!Number.isFinite(n) || Math.abs(n) < 1) return "";
+  return n > 0 ? "stat-up" : "stat-down";
+}
+
+function formatScore(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? String(Math.round(n)) : "—";
+}
+
+function formatGain(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  const rounded = Math.round(n);
+  return rounded > 0 ? `+${rounded}` : String(rounded);
+}
+
+function renderCorrectionIndicators(stats, train) {
+  const host = document.getElementById("correctionIndicators");
+  if (!host) return;
+  const score = train?.score || null;
+  const busy = !!train?.score_busy;
+  const samples = Array.isArray(score?.samples) ? score.samples : [];
+  const sampleHtml = samples
+    .slice(0, 4)
+    .map((sample) => {
+      const gainClass = Number(sample.gain) >= 1 ? "gain-up" : Number(sample.gain) <= -1 ? "gain-down" : "";
+      return `
+        <article class="score-sample">
+          <p class="who" dir="ltr">${escapeHtml(sample.call_id || "")} · ${formatGain(sample.gain)}</p>
+          <p dir="auto"><span class="correction-tag">זהב</span> ${escapeHtml(sample.after || "")}</p>
+          <p dir="auto"><span class="correction-tag">מודל</span> ${escapeHtml(sample.model_text || "")}</p>
+          <p class="${gainClass}">מקור ${formatScore(sample.old_score)} ← מודל ${formatScore(sample.model_score)}</p>
+        </article>`;
+    })
+    .join("");
+  const measuredNote = score?.measured
+    ? `נמדדו ${score.measured} קטעים עם תיקון משמעותי · ${score.improved || 0} השתפרו`
+    : score?.message || "עוד לא נמדד המודל מול תיקונים משמעותיים.";
+  host.innerHTML = `
+    <div class="stats">
+      <div class="stat">
+        <strong id="unverifiedCallCount">${stats?.unverified_calls ?? 0}</strong>
+        <span>שיחות לאישור</span>
+      </div>
+      <div class="stat">
+        <strong>${stats?.unverified_corrections ?? 0}</strong>
+        <span>תיקונים פתוחים</span>
+      </div>
+      <div class="stat">
+        <strong>${formatScore(score?.old_score)}</strong>
+        <span>התאמת המקור</span>
+      </div>
+      <div class="stat ${scoreClass(score?.gain)}">
+        <strong>${formatGain(score?.gain)}</strong>
+        <span>שיפור המודל · ${formatScore(score?.model_score)}</span>
+      </div>
+    </div>
+    <div class="score-actions">
+      <button type="button" class="ghost-btn" data-role="measure-model" ${busy ? "disabled" : ""}>${busy ? "מודד…" : "מדוד שיפור"}</button>
+      <p class="score-note">${escapeHtml(measuredNote)}${stats?.significant_corrections ? ` · ${stats.significant_corrections} תיקונים משמעותיים בארכיון` : ""}</p>
+    </div>
+    ${sampleHtml ? `<div class="score-samples">${sampleHtml}</div>` : ""}`;
+}
+
+function paintQueueStats(stats) {
+  const calls = document.getElementById("unverifiedCallCount");
+  if (calls && stats) calls.textContent = String(stats.unverified_calls ?? 0);
+  const open = document.querySelector("#correctionIndicators .stat:nth-child(2) strong");
+  if (open && stats) open.textContent = String(stats.unverified_corrections ?? 0);
+}
+
+function correctionsListUrl() {
+  const include = document.getElementById("showApprovedCorrections")?.checked;
+  return include ? "/api/admin/corrections?include_approved=true" : "/api/admin/corrections";
 }
 
 async function loadCorrections() {
   const [listRes, trainRes] = await Promise.all([
-    apiFetch("/api/admin/corrections"),
+    apiFetch(correctionsListUrl()),
     apiFetch("/api/admin/asr/train"),
   ]);
   const listData = listRes.ok ? await listRes.json() : { items: [], stats: {} };
   const trainData = trainRes.ok ? await trainRes.json() : {};
   renderCorrections(listData.items || [], listData.stats || trainData.stats || {}, trainData);
 }
+
+const correctionStudio = document.getElementById("correctionStudio");
+const correctionStudioAudio = document.getElementById("correctionStudioAudio");
+const correctionStudioText = document.getElementById("correctionStudioText");
+const correctionStudioMsg = document.getElementById("correctionStudioMsg");
+if (correctionStudioAudio) {
+  correctionStudioAudio.innerHTML = callPlayerMarkup("קליפ התיקון", "", {
+    preload: "none",
+    deck: "full",
+  });
+  bindCallPlayers(correctionStudioAudio);
+}
+
+function openCorrectionStudio(article) {
+  if (!article || !correctionStudio) return;
+  const id = article.querySelector("[data-role='save-correction']")?.dataset.id || "";
+  const field = article.querySelector("textarea");
+  const beforeEl = article.querySelector(".correction-before");
+  let before = "";
+  if (beforeEl) {
+    const clone = beforeEl.cloneNode(true);
+    clone.querySelector(".correction-tag")?.remove();
+    before = clone.textContent.trim();
+  }
+  const meta = article.querySelector(".correction-meta")?.textContent || "";
+  correctionStudio.dataset.id = id;
+  const metaEl = document.getElementById("correctionStudioMeta");
+  if (metaEl) metaEl.textContent = meta;
+  if (correctionStudioText) correctionStudioText.value = field?.value || "";
+  const beforePanel = document.getElementById("correctionStudioBefore");
+  const beforeBody = document.getElementById("correctionStudioBeforeText");
+  if (beforePanel && beforeBody) {
+    const after = (field?.value || "").trim();
+    const show = Boolean(before.trim()) && before.trim() !== after;
+    beforePanel.hidden = !show;
+    beforeBody.textContent = before;
+    const summary = beforePanel.querySelector("summary");
+    if (summary) summary.textContent = `לפני · ${before.length} תווים`;
+    beforePanel.open = show && before.length < 280;
+  }
+  if (correctionStudioMsg) correctionStudioMsg.textContent = "";
+  const audio = correctionStudio.querySelector("audio");
+  const src = article.querySelector("audio")?.getAttribute("src") || "";
+  if (audio) {
+    audio.preload = "auto";
+    if (!src) audio.removeAttribute("src");
+    else if (audio.getAttribute("src") !== src) audio.src = src;
+    audio.playbackRate = savedPlaybackRate();
+    audio.loop = false;
+    audio.dispatchEvent(new Event("ratechange"));
+  }
+  const player = correctionStudio.querySelector(".hlb-player");
+  if (player) player.hidden = !src;
+  for (const clip of correctionsResults?.querySelectorAll("audio") || []) clip.pause();
+  if (!correctionStudio.open) correctionStudio.showModal();
+  correctionStudio.querySelector(".hlb-play")?.focus();
+}
+
+async function saveCorrectionText(id, text, approve = false) {
+  const res = await apiFetch(`/api/admin/corrections/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, approve }),
+  });
+  if (!res.ok) return null;
+  try {
+    return await res.json();
+  } catch (_) {
+    return {};
+  }
+}
+
+function hideApprovedCall(callId, correctionId) {
+  const showing = document.getElementById("showApprovedCorrections")?.checked;
+  if (!showing && correctionStudio?.open) correctionStudio.close();
+  if (showing) return;
+  const rows = callId
+    ? correctionsResults?.querySelectorAll(
+        `.correction-row[data-call-id='${CSS.escape(callId)}']`
+      )
+    : correctionsResults?.querySelectorAll(
+        `[data-role='save-correction'][data-id='${CSS.escape(correctionId || "")}']`
+      );
+  rows?.forEach((node) => {
+    const card = node.classList.contains("correction-row") ? node : node.closest(".correction-row");
+    card?.remove();
+  });
+  if (correctionsResults && !correctionsResults.querySelector(".correction-row")) {
+    correctionsResults.innerHTML = `<p class="live-empty">אין שיחות שממתינות לאישור.</p>`;
+  }
+}
+
+correctionsResults?.addEventListener("click", async (event) => {
+  const openBtn = event.target.closest("[data-role='open-correction']");
+  if (openBtn) {
+    openCorrectionStudio(openBtn.closest(".correction-row"));
+    return;
+  }
+  const button = event.target.closest(
+    "[data-role='save-correction'], [data-role='approve-correction']"
+  );
+  if (!button || !correctionsResults) return;
+  const approve = button.dataset.role === "approve-correction";
+  const article = button.closest(".correction-row");
+  const field = article?.querySelector("textarea");
+  const text = (field?.value || "").trim();
+  if (!text) {
+    if (correctionsMsg) correctionsMsg.textContent = "כתוב את הטקסט המתוקן לפני השמירה.";
+    return;
+  }
+  button.disabled = true;
+  if (correctionsMsg) correctionsMsg.textContent = approve ? "שומר ומעלים…" : "שומר תיקון…";
+  const saved = await saveCorrectionText(button.dataset.id || "", text, approve);
+  button.disabled = false;
+  if (!saved) {
+    if (correctionsMsg) correctionsMsg.textContent = "שמירת התיקון נכשלה.";
+    return;
+  }
+  if (saved.stats) paintQueueStats(saved.stats);
+  if (approve) {
+    hideApprovedCall(saved.correction?.call_id || article.dataset.callId || "", button.dataset.id || "");
+    if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
+    return;
+  }
+  if (correctionsMsg) correctionsMsg.textContent = "התיקון נשמר, גם בשיחה.";
+});
+
+document.getElementById("showApprovedCorrections")?.addEventListener("change", () => {
+  loadCorrections();
+});
+
+document.getElementById("correctionIndicators")?.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-role='measure-model']");
+  if (!button) return;
+  button.disabled = true;
+  if (correctionsMsg) correctionsMsg.textContent = "מודד את המודל על תיקונים משמעותיים…";
+  const res = await apiFetch("/api/admin/asr/score", { method: "POST" });
+  if (!res.ok) {
+    button.disabled = false;
+    const detail = await res.text();
+    if (correctionsMsg) correctionsMsg.textContent = detail || "המדידה לא התחילה.";
+    return;
+  }
+  const poll = setInterval(async () => {
+    const statusRes = await apiFetch("/api/admin/asr/train");
+    if (!statusRes.ok) return;
+    const status = await statusRes.json();
+    renderCorrectionIndicators(status.stats || {}, status);
+    if (!status.score_busy) {
+      clearInterval(poll);
+      if (correctionsMsg) {
+        const gain = status.score?.gain;
+        correctionsMsg.textContent = Number.isFinite(Number(gain))
+          ? `המדידה הסתיימה. שיפור המודל: ${formatGain(gain)}.`
+          : status.score?.message || "המדידה הסתיימה.";
+      }
+    }
+  }, 2000);
+});
+
+correctionStudio?.addEventListener("close", () => {
+  correctionStudio.querySelector("audio")?.pause();
+});
+correctionStudio?.querySelector("[data-role='close-studio']")?.addEventListener("click", () => {
+  correctionStudio.close();
+});
+async function saveStudioCorrection(approve) {
+  const button = correctionStudio?.querySelector(
+    approve ? "[data-role='approve-studio']" : "[data-role='save-studio']"
+  );
+  const id = correctionStudio?.dataset.id || "";
+  const text = (correctionStudioText?.value || "").trim();
+  if (!text) {
+    if (correctionStudioMsg) correctionStudioMsg.textContent = "כתוב את הטקסט המתוקן לפני השמירה.";
+    return;
+  }
+  if (button) button.disabled = true;
+  if (correctionStudioMsg) {
+    correctionStudioMsg.textContent = approve ? "שומר ומעלים…" : "שומר תיקון…";
+  }
+  const saved = await saveCorrectionText(id, text, approve);
+  if (button) button.disabled = false;
+  if (!saved) {
+    if (correctionStudioMsg) correctionStudioMsg.textContent = "שמירת התיקון נכשלה.";
+    return;
+  }
+  if (saved.stats) paintQueueStats(saved.stats);
+  const card = correctionsResults?.querySelector(
+    `[data-role='save-correction'][data-id='${CSS.escape(id)}']`
+  );
+  const field = card?.closest(".correction-row")?.querySelector("textarea");
+  if (field) field.value = text;
+  if (approve) {
+    hideApprovedCall(saved.correction?.call_id || card?.closest(".correction-row")?.dataset.callId || "", id);
+    if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
+    return;
+  }
+  if (correctionStudioMsg) correctionStudioMsg.textContent = "התיקון נשמר, גם בשיחה.";
+  if (correctionsMsg) correctionsMsg.textContent = "התיקון נשמר, גם בשיחה.";
+}
+
+correctionStudio?.querySelector("[data-role='save-studio']")?.addEventListener("click", () => {
+  saveStudioCorrection(false);
+});
+correctionStudio?.querySelector("[data-role='approve-studio']")?.addEventListener("click", () => {
+  saveStudioCorrection(true);
+});
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {

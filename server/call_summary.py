@@ -826,7 +826,13 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             ]
         )
     )
-    from server.asr_enhance import is_desk_opener_call, repair_desk_greeting
+    from server.asr_enhance import is_desk_opener_call, known_party, repair_known_intro
+
+    party_name, party_company = known_party(phone)
+    if party_company and party_company not in lexicon:
+        lexicon.insert(0, party_company)
+    if party_name and party_name not in lexicon:
+        lexicon.insert(0, party_name)
 
     # Desk channel answering (outside or internal) — ~95% open with "טרוט שלום".
     desk_opener = is_desk_opener_call(
@@ -937,6 +943,8 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
         leg_prompt = build_initial_prompt(
             language=language,
+            customer_name=party_name,
+            company=party_company,
             known_terms=lexicon,
             desk_opener=desk_opener,
         )
@@ -1056,24 +1064,32 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
 
         for turn in turns:
-            turn["text"] = repair_desk_greeting(
+            turn["text"] = repair_known_intro(
                 enhance_transcript(
                     turn["text"], language=language, use_bert=False, lexicon=lexicon
-                )
+                ),
+                name=party_name,
+                company=party_company,
             )
         use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
         if use_bert and turns:
             turns = polish_segments_with_context(turns, language=language)
         turns = retroactive_name_repair(turns, extra_terms=lexicon)
         for turn in turns:
-            turn["text"] = repair_desk_greeting(turn.get("text") or "")
+            turn["text"] = repair_known_intro(
+                turn.get("text") or "",
+                name=party_name,
+                company=party_company,
+            )
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
 
     segments: list[dict[str, Any]] = []
     for turn in turns:
-        turn_text = repair_desk_greeting(
-            collapse_laughter((turn.get("text") or "").strip())
+        turn_text = repair_known_intro(
+            collapse_laughter((turn.get("text") or "").strip()),
+            name=party_name,
+            company=party_company,
         )
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
@@ -1090,7 +1106,11 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     if not segments:
         # No word times: keep one block per leg so the call is not blank.
         for speaker, result in leg_results.items():
-            text = repair_desk_greeting((result.get("text") or "").strip())
+            text = repair_known_intro(
+                (result.get("text") or "").strip(),
+                name=party_name,
+                company=party_company,
+            )
             if not text:
                 continue
             segments.append(

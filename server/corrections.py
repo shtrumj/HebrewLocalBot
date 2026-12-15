@@ -465,30 +465,112 @@ def list_corrections(
     *,
     call_id: str = "",
     limit: int = 200,
+    include_approved: bool = True,
     path: Path | None = None,
 ) -> list[dict]:
     ensure_corrections_table(path)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if call_id:
+        clauses.append("call_id = ?")
+        params.append(call_id)
+    if not include_approved:
+        clauses.append("status != 'approved'")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(limit, 1000)))
     with connect(path) as conn:
-        if call_id:
-            rows = conn.execute(
-                """
-                SELECT * FROM asr_corrections
-                WHERE call_id = ?
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (call_id, max(1, min(limit, 1000))),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM asr_corrections
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (max(1, min(limit, 1000)),),
-            ).fetchall()
+        rows = conn.execute(
+            f"""
+            SELECT * FROM asr_corrections
+            {where}
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
     return [row_to_dict(r) or {} for r in rows]
+
+
+def update_correction_text(
+    correction_id: str,
+    text: str,
+    *,
+    approve: bool = False,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Edit the saved gold text and the matching turn in the call."""
+    ensure_corrections_table(path)
+    after = _norm_text(text)
+    if not after:
+        raise ValueError("text is required")
+    cid = (correction_id or "").strip()
+    with connect(path) as conn:
+        row = conn.execute(
+            "SELECT * FROM asr_corrections WHERE id = ?", (cid,)
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError("correction not found")
+    item = row_to_dict(row) or {}
+    previous = _norm_text(item.get("after_text"))
+    call_id = str(item.get("call_id") or "")
+    speaker = str(item.get("speaker") or "mixed")
+    with connect(path) as conn:
+        if approve:
+            conn.execute(
+                """
+                UPDATE asr_corrections
+                SET after_text = ?, status = 'approved'
+                WHERE id = ?
+                """,
+                (after, cid),
+            )
+            if call_id:
+                conn.execute(
+                    """
+                    UPDATE asr_corrections
+                    SET status = 'approved'
+                    WHERE call_id = ?
+                    """,
+                    (call_id,),
+                )
+            item["status"] = "approved"
+        else:
+            conn.execute(
+                "UPDATE asr_corrections SET after_text = ? WHERE id = ?",
+                (after, cid),
+            )
+    item["after_text"] = after
+    if not call_id or previous == after:
+        return item
+    segments = load_segments(call_id)
+    replaced = False
+    for seg in segments:
+        if str(seg.get("speaker") or "") != speaker:
+            continue
+        if _norm_text(seg.get("text")) != previous:
+            continue
+        seg["text"] = after
+        seg["source"] = "correction"
+        seg.pop("loose", None)
+        replaced = True
+        break
+    if not replaced:
+        return item
+    save_segments(call_id, segments)
+    text_out = _rebuild_text(segments)
+    man = load_manifest(call_id)
+    save_manifest(call_id, {**man, "text": text_out, "corrected_at": _now()})
+    try:
+        from server.db import connect as db_connect
+
+        with db_connect() as conn:
+            conn.execute(
+                "UPDATE calls SET transcript = ? WHERE id = ?",
+                (text_out, call_id),
+            )
+    except Exception:
+        logger.debug("transcript update after correction edit failed", exc_info=True)
+    return item
 
 
 def correction_stats(path: Path | None = None) -> dict[str, Any]:
@@ -498,12 +580,33 @@ def correction_stats(path: Path | None = None) -> dict[str, Any]:
     for row in rows:
         audio_s += max(0.0, float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0))
     ready = len(rows) >= MIN_TRAIN_CORRECTIONS or audio_s >= MIN_TRAIN_AUDIO_S
+    from server.asr_score import is_significant_correction
+
+    open_calls: set[str] = set()
+    approved_calls: set[str] = set()
+    unverified_corrections = 0
+    significant = 0
+    for row in rows:
+        call_id = str(row.get("call_id") or "").strip()
+        approved = str(row.get("status") or "") == "approved"
+        if call_id and approved:
+            approved_calls.add(call_id)
+        elif call_id:
+            open_calls.add(call_id)
+        if not approved:
+            unverified_corrections += 1
+        if is_significant_correction(row.get("before_text"), row.get("after_text")):
+            significant += 1
     return {
         "count": len(rows),
         "audio_seconds": round(audio_s, 1),
         "min_corrections": MIN_TRAIN_CORRECTIONS,
         "min_audio_seconds": MIN_TRAIN_AUDIO_S,
         "train_ready": ready,
+        "unverified_calls": len(open_calls),
+        "unverified_corrections": unverified_corrections,
+        "approved_calls": len(approved_calls - open_calls),
+        "significant_corrections": significant,
     }
 
 
