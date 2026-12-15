@@ -1195,10 +1195,31 @@ class CallSummaryService:
             self._speaker_split_by_call[call_id] = lock
         return lock
 
+    def _gpu_held_for_training(self) -> bool:
+        """LoRA train and the score probe need the GPU alone."""
+        try:
+            from server.asr_score import score_busy
+            from server.asr_train.train import training_busy
+
+            return training_busy() or score_busy()
+        except Exception:
+            return False
+
     def _enqueue_speaker_split(self, call_id: str) -> None:
         """Queue dual-leg retranscribe; survives brief GPU backlog."""
         cid = (call_id or "").strip()
         if not cid:
+            return
+        if self._gpu_held_for_training():
+            try:
+                from server.voice_catalog import load_manifest, save_manifest
+
+                man = load_manifest(cid) or {}
+                if not man.get("speaker_split_pending"):
+                    save_manifest(cid, {**man, "speaker_split_pending": True})
+            except Exception:
+                logger.debug("defer speaker split failed for %s", cid, exc_info=True)
+            logger.info("speaker split deferred while training %s", cid)
             return
         if cid in self._speaker_split_inflight:
             logger.info("speaker split already in flight for %s", cid)
@@ -1327,6 +1348,9 @@ class CallSummaryService:
         await asyncio.sleep(20)
         while True:
             try:
+                if self._gpu_held_for_training():
+                    await asyncio.sleep(45)
+                    continue
                 pending = await asyncio.to_thread(self._discover_pending_speaker_splits)
                 for cid in pending:
                     if cid in self._speaker_split_pending:

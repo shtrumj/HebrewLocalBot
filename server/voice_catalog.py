@@ -398,6 +398,11 @@ def best_lag_correlation(
             best_energy = energy
             best_start = start
     piece = aa[best_start : best_start + win]
+    # A near-silent track has no voice to match. Its loudest window is noise,
+    # and that noise can score as a false echo of the real recording.
+    window_rms = float(np.sqrt(float(np.dot(piece, piece)) / piece.size))
+    if window_rms < 120.0:
+        return 0.0
     piece = piece - float(piece.mean())
     denom_left = float(np.linalg.norm(piece)) + 1e-9
     lag_step = max(1, int(0.01 * rate))
@@ -414,6 +419,28 @@ def best_lag_correlation(
     return best
 
 
+def _signal_rms(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+    values = np.asarray(samples, dtype=np.float64)
+    return float(np.sqrt(float(np.dot(values, values)) / values.size))
+
+
+def leg_carries_conversation(leg: np.ndarray, mixed: np.ndarray) -> bool:
+    """True when this mono file holds audible speech from the call.
+
+    A MixMonitor side that stayed near silence is not a speaker track. The
+    mixed file is the recording to transcribe in that case.
+    """
+    mix_level = _signal_rms(mixed)
+    leg_level = _signal_rms(leg)
+    if mix_level < 80.0:
+        return leg_level >= 80.0
+    if leg_level >= _LEG_USEFUL_RMS_RATIO * mix_level:
+        return True
+    return mix_residual_ratio(leg, mixed) < _MIX_COPY_RESIDUAL
+
+
 def signals_match(
     left: np.ndarray,
     right: np.ndarray,
@@ -425,6 +452,61 @@ def signals_match(
     if left.size < sample_rate // 4 or right.size < sample_rate // 4:
         return False
     return best_lag_correlation(left, right, sample_rate=sample_rate) >= threshold
+
+
+# A file is the mix itself when subtracting it leaves little of the mix.
+# A real MixMonitor side is only one voice inside the mix, so the residual
+# stays high even though that voice's loudest moment matches the mix.
+_MIX_COPY_RESIDUAL = 0.45
+# A mono file quieter than this fraction of the mix is not the conversation.
+_LEG_USEFUL_RMS_RATIO = 0.12
+
+
+def mix_residual_ratio(
+    leg: np.ndarray,
+    mixed: np.ndarray,
+    *,
+    sample_rate: int = 16_000,
+    max_lag_s: float = 0.05,
+) -> float:
+    """Energy left in the mix after subtracting this file, 0–1.
+
+    Near 0: this file is the mix (a copy). Near 1: it is a different signal,
+    or only one of the voices the mix contains.
+    """
+    n = min(int(leg.size), int(mixed.size))
+    if n < sample_rate // 4:
+        return 1.0
+    step = max(1, int(sample_rate) // 2000)
+    left = np.asarray(leg[:n:step], dtype=np.float64)
+    right = np.asarray(mixed[:n:step], dtype=np.float64)
+    rate = sample_rate / step
+    max_lag = max(1, int(max_lag_s * rate))
+    best = 1.0
+    for lag in range(-max_lag, max_lag + 1):
+        if lag > 0:
+            piece = left[lag:]
+            other = right[: right.size - lag]
+        elif lag < 0:
+            piece = left[: left.size + lag]
+            other = right[-lag:]
+        else:
+            piece = left
+            other = right
+        count = min(piece.size, other.size)
+        if count < 50:
+            continue
+        x = piece[:count]
+        y = other[:count]
+        energy = float(np.dot(y, y))
+        if energy < 1e-6:
+            continue
+        scale = float(np.dot(x, y) / (float(np.dot(x, x)) + 1e-9))
+        resid = y - scale * x
+        ratio = float(np.sqrt(float(np.dot(resid, resid)) / energy))
+        if ratio < best:
+            best = ratio
+    return best
 
 
 def _parse_started(value: Any) -> Optional[datetime]:
@@ -584,13 +666,32 @@ def partition_legs(
         keepers.append((kind, path))
         kept_audio.append(samples)
         kept_kinds.append(kind)
-    # Prefer real caller/agent over mixed when both somehow survived.
+    # Prefer a mono leg over mixed only when that leg actually has the call.
+    # A near-silent receive/transmit file must not replace the recording.
     if len(keepers) > 1 and any(k == "mixed" for k, _ in keepers):
         real = [(k, p) for k, p in keepers if k != "mixed"]
-        mixed = [(k, p) for k, p in keepers if k == "mixed"]
-        if real:
-            keepers = real
-            echoes.extend(mixed)
+        mixed_keepers = [(k, p) for k, p in keepers if k == "mixed"]
+        if real and mixed_keepers:
+            mixed_audio, _mixed_rate = read_wav_f32(mixed_keepers[0][1])
+            useful: list[tuple[str, Path]] = []
+            quiet: list[tuple[str, Path]] = []
+            for kind, path in real:
+                samples, _rate = read_wav_f32(path)
+                if leg_carries_conversation(samples, mixed_audio):
+                    useful.append((kind, path))
+                else:
+                    quiet.append((kind, path))
+            if useful:
+                keepers = useful
+                echoes.extend(mixed_keepers)
+                echoes.extend(quiet)
+            else:
+                keepers = mixed_keepers
+                echoes.extend(real)
+                logger.info(
+                    "partition_legs %s: mono legs are silent; using mixed",
+                    call_id,
+                )
 
     # MixMonitor sometimes writes the full mix into caller or agent. That fake
     # "mono" is nearly identical to mixed and breaks turn splitting. Demote it
@@ -604,11 +705,14 @@ def partition_legs(
             if kind == "mixed":
                 clean.append((kind, path))
                 continue
-            samples, rate = read_wav_f32(path)
-            corr = best_lag_correlation(
-                samples, mixed_samples, sample_rate=rate or mixed_rate
+            samples, _rate = read_wav_f32(path)
+            # A loud window of a real side correlates ~1 with the mix, because
+            # the mix contains that voice. That is not a copy. Demote only when
+            # subtracting the file leaves the mix almost silent.
+            residual = mix_residual_ratio(
+                samples, mixed_samples, sample_rate=mixed_rate
             )
-            if corr >= 0.92:
+            if residual < _MIX_COPY_RESIDUAL:
                 demoted.append((kind, path))
             else:
                 clean.append((kind, path))
