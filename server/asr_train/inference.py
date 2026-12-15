@@ -149,8 +149,26 @@ def transcribe_with_active_model(
         try:
             model = _load_adapter(adapter)
             samples = _as_float_audio(audio)
+            # Live streaming builds initial_prompt (טרוט שלום). The adapter
+            # generate() accepts it; dropping it left desk openers unbiased.
+            prompt_kwargs: dict[str, Any] = {}
+            for key in (
+                "initial_prompt",
+                "temperature",
+                "condition_on_previous_text",
+                "no_speech_threshold",
+                "compression_ratio_threshold",
+                "logprob_threshold",
+            ):
+                if kwargs.get(key) is not None:
+                    prompt_kwargs[key] = kwargs[key]
+            prompt = str(prompt_kwargs.get("initial_prompt") or "")
+            if "טרוט" in prompt:
+                prompt_kwargs["hotwords"] = ["טרוט", "טרוט שלום"]
             text = model.transcribe(
-                samples, language=language if language != "auto" else None
+                samples,
+                language=language if language != "auto" else None,
+                **prompt_kwargs,
             )
             return {
                 "text": (text or "").strip(),

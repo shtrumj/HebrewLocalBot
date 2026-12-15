@@ -552,7 +552,9 @@ def store_call_tika(
 
     ensure_db(path)
     cid = (call_id or "").strip()
-    stored = normalize_tika_tickets(dict(payload or {}))
+    incoming = dict(payload or {})
+    incoming_keys = set(incoming)
+    stored = normalize_tika_tickets(incoming)
     if merge:
         with connect(path) as conn:
             row = conn.execute(
@@ -570,11 +572,16 @@ def store_call_tika(
         # Nested reminder object replaces rather than deep-merging lists.
         if "reminder" in stored:
             merged["reminder"] = stored["reminder"]
-        # Keep previously known closed tickets when a fresh push returns none.
+        # A reminder-only update must not wipe tickets the summary already linked.
+        # Keep a list when this payload did not mention it. An explicit empty
+        # list still replaces. Closed tickets also survive a fresh push that
+        # returns none.
         for key in ("closed_tickets", "tickets", "candidates", "open_tickets"):
             old = existing.get(key) if isinstance(existing.get(key), list) else []
             new = merged.get(key) if isinstance(merged.get(key), list) else []
-            if old and not new and key == "closed_tickets":
+            if key not in incoming_keys and old:
+                merged[key] = old
+            elif old and not new and key == "closed_tickets":
                 merged[key] = old
         stored = normalize_tika_tickets(merged)
     stored["pushed_at"] = _now()

@@ -93,6 +93,8 @@ def _auth_is_public(path: str) -> bool:
         return True
     if path.startswith("/api/calls/share/"):
         return True
+    if path == "/api/tika/bot":
+        return True
     return False
 
 
@@ -245,6 +247,9 @@ async def on_startup() -> None:
     except Exception:
         logger.exception("storage path backfill failed")
     await call_summary_service.start()
+    from server.tika_bot import bot_bridge
+
+    bot_bridge.start()
     if os.getenv("WHISPER_SKIP_WARMUP") == "1":
         logger.info("skipping model warmup")
         return
@@ -264,7 +269,34 @@ async def on_startup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
+    from server.tika_bot import bot_bridge
+
+    await bot_bridge.stop()
     await call_summary_service.stop()
+
+
+@app.post("/api/tika/bot")
+async def tika_bot_inbound(request: Request) -> dict:
+    """Tika → bot commands (ticket.opened) when the WebSocket is not mounted.
+
+    Tika sends this only if HEBREW_PBX_BOT_WEBHOOK_URL points here.
+    The contacts key must arrive in X-API-Key.
+    """
+    from server.tika_bot import bot_bridge
+    from server.tika_contacts import contacts_api_key
+
+    expected = contacts_api_key()
+    sent = (request.headers.get("x-api-key") or "").strip()
+    if not expected or sent != expected:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        message = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Expected JSON") from exc
+    if not isinstance(message, dict):
+        raise HTTPException(status_code=400, detail="Expected an object")
+    bot_bridge.handle_message(message)
+    return {"ok": True, "type": str(message.get("type") or "")}
 
 
 @app.get("/")

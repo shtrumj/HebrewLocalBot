@@ -198,6 +198,11 @@ class LiveCallHub:
                 "call": self._public(call),
             }
         )
+        from server.tika_bot import notify_transcript
+
+        asyncio.get_running_loop().create_task(
+            asyncio.to_thread(notify_transcript, call_id, text, final=is_final)
+        )
 
     async def end_call(self, call_id: str, *, error: str = "") -> Optional[LiveCallState]:
         call = self.calls.get(call_id)

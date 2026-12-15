@@ -1,5 +1,6 @@
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
+import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=2";
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -157,14 +158,14 @@ async function loadShare() {
     shareAudio.innerHTML =
       kinds
         .filter(([k]) => audio[k])
-        .map(
-          ([k, label]) => `
-        <label class="field">
-          ${label}
-          <audio controls preload="metadata" src="/api/calls/share/${encodeURIComponent(uuid)}/audio/${k}"></audio>
-        </label>`
+        .map(([k, label]) =>
+          callPlayerMarkup(
+            label,
+            `/api/calls/share/${encodeURIComponent(uuid)}/audio/${k}`
+          )
         )
         .join("") || `<p class="live-empty">אין הקלטה זמינה לשיתוף זה.</p>`;
+    bindCallPlayers(shareAudio);
 
     if (activeTurns.length) {
       shareSpeakers.innerHTML = activeTurns

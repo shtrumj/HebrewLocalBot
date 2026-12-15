@@ -46,6 +46,10 @@ HE_DOMAIN_PHRASES: list[str] = [
     "תחזרו עליי",
     "פותחת לך קריאה",
     "פותח לך קריאה",
+    # IT / fault phrases — keep 3+ words so fuzzy phrase repair
+    # does not rewrite short fillers (רגע ↛ נתקע via "המחשב נתקע").
+    "ננעל לי המחשב",
+    "נתקע לי המחשב",
 ]
 
 HE_DOMAIN_TOKENS: list[str] = [
@@ -138,10 +142,32 @@ DESK_GREETING_REPAIRS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"תראות\s+שלום"),
         "טרוט שלום",
     ),
+    # ט/ת and ט/ד swaps: "תורד שלום", "תורט שלום", "טורד שלום".
+    (
+        re.compile(r"תור[דט]\s+שלום"),
+        "טרוט שלום",
+    ),
+    (
+        re.compile(r"טור[דט]\s+שלום"),
+        "טרוט שלום",
+    ),
+]
+
+# Whisper often hears "ננעל לי המחשב" as "נענה לי המחשב".
+IT_FAULT_REPAIRS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"נענה\s+לי\s+המחשב"),
+        "ננעל לי המחשב",
+    ),
+    (
+        re.compile(r"נענ[הע]\s+לי\s+המחשב"),
+        "ננעל לי המחשב",
+    ),
 ]
 
 IVR_CONTEXT_REPAIRS: list[tuple[re.Pattern[str], str]] = [
     *DESK_GREETING_REPAIRS,
+    *IT_FAULT_REPAIRS,
     (
         re.compile(r"קול\s+המועצה"),
         "כל המועצה",
@@ -1965,6 +1991,8 @@ _LOOSE_PROMPT = (
     "text הוא ציטוט קצר, מילה אחת עד ארבע, שמופיע כלשונו בתמליל "
     "ויש לו התאמה חלשה לשאר השיחה: לא ממשיך את הנושא, או נשמע כטעות זיהוי. "
     "alt הוא ניסוח קצר שמתאים יותר להקשר, או מחרוזת ריקה אם אין הצעה בטוחה. "
+    "בשיחות תמיכה במחשבים העדף ביטויי תקלה נפוצים כשמתאימים להקשר: "
+    "ננעל לי המחשב, נתקע לי המחשב, לא נדלק, אין אינטרנט, לא עולה. "
     "אל תכלול שמות, מספרים, מונחי דומיין, או (צחוק). "
     "אם הכל מתחבר, החזר []. בלי הסבר ובלי לשנות את שאר התמליל."
 )

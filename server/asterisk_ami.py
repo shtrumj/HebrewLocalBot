@@ -662,6 +662,9 @@ class CallSummaryService:
                 call.caller,
                 call.connected_line,
             )
+            from server.tika_bot import notify_call_arrived
+
+            await asyncio.to_thread(notify_call_arrived, call)
 
     async def _maybe_start_live(
         self, event: dict[str, str], *, channel_key: str = "Channel"
@@ -839,6 +842,9 @@ class CallSummaryService:
         await self._hub.upsert_call(call)
         streamer.start()
         logger.info("live ASR started for %s → %s", channel, remote_file)
+        from server.tika_bot import notify_call_arrived
+
+        await asyncio.to_thread(notify_call_arrived, call)
 
     async def _replace_weak_internal_leg(self, ext: str, peer: str) -> str:
         """Abort a blank-peer live leg when the identified peer of the same bridge arrives.
@@ -939,6 +945,14 @@ class CallSummaryService:
             self._live_ext_started.pop(ended_ext, None)
         ended = await self._hub.end_call(call_id)
         logger.info("live ASR ended for %s", channel)
+        if ended is not None:
+            from server.tika_bot import notify_call_ended
+
+            await asyncio.to_thread(
+                notify_call_ended,
+                call_id,
+                ended.final_text or ended.partial_text or "",
+            )
 
         if ended:
             keep_recording = await self._persist_local_call_record(ended)
@@ -1065,6 +1079,27 @@ class CallSummaryService:
                 len(text),
             )
             try:
+                from server.tika_bot import bot_bridge
+                from server.tika_contacts import store_call_tika
+                from server.voice_catalog import load_manifest
+
+                share = str((load_manifest(ended.call_id) or {}).get("share_uuid") or "")
+                ticket = bot_bridge.ticket_for(share)
+                if ticket.get("ticket_id"):
+                    await asyncio.to_thread(
+                        store_call_tika,
+                        ended.call_id,
+                        {
+                            "ticket_id": ticket.get("ticket_id"),
+                            "ticket_url": ticket.get("ticket_url") or "",
+                            "call_uuid": share,
+                            "linked": True,
+                        },
+                        merge=True,
+                    )
+            except Exception:
+                logger.debug("tika ticket link after persist failed", exc_info=True)
+            try:
                 from server.storage import archive_call_after_ready
 
                 archived = await asyncio.to_thread(
@@ -1078,6 +1113,26 @@ class CallSummaryService:
                     )
             except Exception:
                 logger.exception("archive after persist failed for %s", ended.call_id)
+            # Tell admin / live UIs to refresh CRM lists without a manual reload.
+            try:
+                await self._hub.broadcast(
+                    {
+                        "type": "call_saved",
+                        "call_id": ended.call_id,
+                        "call": {
+                            "call_id": ended.call_id,
+                            "id": row.get("id") or ended.call_id,
+                            "caller": ended.caller,
+                            "connected_line": ended.connected_line,
+                            "started_at": ended.started_at,
+                            "status": "ended",
+                            "extension": row.get("extension") or desk,
+                            "source_phone": row.get("source_phone") or remote,
+                        },
+                    }
+                )
+            except Exception:
+                logger.debug("call_saved broadcast failed", exc_info=True)
             return True
         except Exception:
             logger.exception("failed saving local call record for %s", ended.call_id)

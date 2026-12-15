@@ -110,6 +110,17 @@ def test_trot_shalom_greeting_repair():
     assert "תודה שלום" not in fixed
 
 
+def test_neena_li_hamachshev_is_locked_computer():
+    fixed = enhance_transcript(
+        "היי שמעון. נענה לי המחשב. רגע. וזה נענה לי המחשב.",
+        use_bert=False,
+    )
+    assert "ננעל לי המחשב" in fixed
+    assert "נענה לי המחשב" not in fixed
+    assert "רגע" in fixed
+    assert "נתקע" not in fixed
+
+
 def test_tiru_et_shalom_is_trott_greeting():
     # Common Whisper garble on desk-extension openers.
     from server.asr_enhance import is_desk_opener_call, repair_desk_greeting
@@ -119,6 +130,10 @@ def test_tiru_et_shalom_is_trott_greeting():
     fixed2 = enhance_transcript("תראה את שלום, מה נשמע?", use_bert=False)
     assert fixed2.startswith("טרוט שלום")
     assert repair_desk_greeting("תראו את שלום — תראו שלום") == "טרוט שלום"
+    assert repair_desk_greeting("תורד שלום") == "טרוט שלום"
+    assert enhance_transcript("תורד שלום, מה נשמע?", use_bert=False).startswith(
+        "טרוט שלום"
+    )
     # Outside caller answered on desk SIP/209 still counts as desk opener.
     assert is_desk_opener_call(
         channel="SIP/209-00003904",

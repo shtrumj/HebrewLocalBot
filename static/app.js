@@ -1,6 +1,7 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
+import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=2";
 import {
   goLogin,
   refreshSession,
@@ -1196,7 +1197,7 @@ function renderCallDetail(call, callId) {
 
   const audio = call.audio || {};
   const kinds = [
-    ["mixed", "הקלטה מלאה (מקומית)"],
+    ["mixed", "הקלטה מלאה"],
     ["caller", "ערוץ לקוח"],
     ["agent", "ערוץ נציג"],
   ];
@@ -1209,15 +1210,12 @@ function renderCallDetail(call, callId) {
   }
   callDetailAudio.innerHTML = kinds
     .filter(([k]) => audio[k])
-    .map(
-      ([k, label]) => `
-        <label class="field">
-          ${label}
-          <audio controls preload="metadata" src="/api/calls/${encodeURIComponent(id)}/audio/${k}"></audio>
-        </label>`
+    .map(([k, label]) =>
+      callPlayerMarkup(label, `/api/calls/${encodeURIComponent(id)}/audio/${k}`)
     )
     .join("") ||
     `<p class="live-empty">ההקלטה המקומית תישמר בסיום השיחה לשיפור תמלול לאורך זמן.</p>`;
+  bindCallPlayers(callDetailAudio);
 
   const segments = Array.isArray(call.segments) ? call.segments : [];
   if (segments.length) {

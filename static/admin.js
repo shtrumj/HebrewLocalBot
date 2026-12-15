@@ -1,8 +1,10 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
+import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=2";
 import {
   goLogin as goLoginShared,
+  refreshSession,
   startSessionKeepAlive,
   stopSessionKeepAlive,
 } from "./session-keep.js?v=1";
@@ -592,7 +594,7 @@ function renderCallDetail(call, callId) {
 
   const audio = call.audio || {};
   const kinds = [
-    ["mixed", "הקלטה מלאה (מקומית)"],
+    ["mixed", "הקלטה מלאה"],
     ["caller", call.speaker_names?.caller || "ערוץ לקוח"],
     ["agent", call.speaker_names?.agent || "ערוץ נציג"],
   ];
@@ -623,15 +625,15 @@ function renderCallDetail(call, callId) {
   callDetailAudio.innerHTML =
     kinds
       .filter(([k]) => audio[k])
-      .map(
-        ([k, label]) => `
-        <label class="field">
-          ${label}
-          <audio controls preload="metadata" src="/api/calls/${encodeURIComponent(id)}/audio/${k}"></audio>
-        </label>`
+      .map(([k, label]) =>
+        callPlayerMarkup(
+          label,
+          `/api/calls/${encodeURIComponent(id)}/audio/${k}`
+        )
       )
       .join("") ||
     `<p class="live-empty">אין הקלטה מקומית לשיחה זו.</p>`;
+  bindCallPlayers(callDetailAudio);
 
   const segments = Array.isArray(call.segments) ? call.segments : [];
   if (segments.length) {
@@ -1325,8 +1327,19 @@ function customerLabel(call) {
   return name;
 }
 
+function extensionFromChannel(channel) {
+  const raw = String(channel || "");
+  const m = raw.match(/^(?:SIP|PJSIP|IAX2|Local)\/(\d{2,5})(?:-|;|@|$)/i);
+  return m ? m[1] : "";
+}
+
 function extensionLabel(call) {
-  const ext = String((call && call.extension) || "").trim();
+  const ext = String(
+    (call && call.extension) ||
+      (call && call.local_extension) ||
+      extensionFromChannel(call && call.channel) ||
+      ""
+  ).trim();
   const alias = String((call && call.extension_alias) || "").trim();
   if (!ext) return alias;
   return alias ? `שלוחה ${ext} · ${alias}` : `שלוחה ${ext}`;
@@ -1355,6 +1368,12 @@ function partyLabel(call) {
   if (phone) return phone;
   const remote = remotePartyLabel(call);
   if (remote) return remote;
+  // Live WebSocket payloads use caller / connected_line before CRM save.
+  for (const key of ["connected_line", "caller"]) {
+    const raw = String((call && call[key]) || "").trim();
+    if (raw && !/^\d{2,5}$/.test(raw)) return raw;
+    if (/^\d{2,5}$/.test(raw)) return `שלוחה ${raw}`;
+  }
   const alias = String((call && call.extension_alias) || "").trim();
   return alias || "לקוח לא מזוהה";
 }
@@ -1752,10 +1771,260 @@ function renderLexicon(items) {
 }
 
 async function searchCalls(form) {
-  const params = new URLSearchParams(new FormData(form));
+  const params = new URLSearchParams(new FormData(form || document.getElementById("callsSearch")));
   const res = await apiFetch(`/api/admin/calls?${params.toString()}`);
   const data = await res.json();
   renderCalls(data.items || []);
+  // Keep any still-live PBX calls visible above the CRM list.
+  for (const call of Object.values(liveCallsById)) {
+    if (call?.status === "live" || call?.status === "starting") {
+      upsertLiveCallCard(call);
+    }
+  }
+}
+
+let adminLiveWs = null;
+let adminLiveRetryMs = 1500;
+let adminLiveReconnectTimer = null;
+let adminLiveAuthFailed = false;
+let adminCallsRefreshTimer = null;
+const liveCallsById = {};
+
+function setAdminLiveStatus(text, kind = "live") {
+  if (!authUserLabel || !state.user) return;
+  const roleHe = isAdmin() ? "ניהול" : "צפייה";
+  const liveBit =
+    kind === "busy"
+      ? ` · ${text}`
+      : kind === "offline"
+        ? ` · ${text}`
+        : text
+          ? ` · ${text}`
+          : "";
+  authUserLabel.hidden = false;
+  authUserLabel.textContent = `${state.user.username} · ${roleHe}${liveBit}`;
+  authUserLabel.dataset.liveKind = kind;
+}
+
+function scheduleCallsListRefresh(delayMs = 400) {
+  if (adminCallsRefreshTimer) clearTimeout(adminCallsRefreshTimer);
+  adminCallsRefreshTimer = setTimeout(async () => {
+    adminCallsRefreshTimer = null;
+    const form = document.getElementById("callsSearch");
+    if (!form) return;
+    try {
+      await searchCalls(form);
+      await loadDashboard();
+    } catch (_) {
+      /* ignore transient refresh errors */
+    }
+  }, delayMs);
+}
+
+function liveCallCardHtml(call) {
+  const id = call.call_id || call.id || "";
+  const timeOnly = (() => {
+    const full = formatDateTime(call.started_at);
+    const parts = full.split(", ");
+    return parts.length > 1 ? parts[parts.length - 1] : full;
+  })();
+  const preview = String(call.preview || call.partial_text || call.text || "").trim();
+  const status = call.status || "live";
+  const badge =
+    status === "ended"
+      ? `<span class="badge neu">הסתיימה</span>`
+      : `<span class="badge pos">חיה</span>`;
+  return `
+    <article class="card call-card call-card-live" data-call-id="${escapeHtml(id)}" data-live="1" tabindex="0" role="button">
+      <div class="card-meta">
+        <span>${escapeHtml(timeOnly)}</span>
+        <span>${escapeHtml(extensionLabel(call))}</span>
+        <span>${escapeHtml(partyLabel(call))}</span>
+        ${badge}
+      </div>
+      <h3>${status === "ended" ? "שיחה שהסתיימה — נשמרת…" : "שיחה חיה עכשיו"}</h3>
+      <p class="call-preview-clamp">${escapeHtml(preview || "ממתין לתמליל…")}</p>
+      <p class="open-hint">לחץ לפתיחת תמליל חי</p>
+    </article>`;
+}
+
+function ensureTodayCallsList() {
+  if (!callsResults) return null;
+  const today = todayDayKey();
+  let group = callsResults.querySelector(`.calls-day-group[data-day-key="${today}"]`);
+  if (group) {
+    const list = group.querySelector(".calls-day-list");
+    if (list) list.hidden = false;
+    group.classList.remove("is-collapsed");
+    return list;
+  }
+  // Empty / filtered list — create today's open group at the top.
+  const section = document.createElement("section");
+  section.className = "calls-day-group";
+  section.dataset.dayKey = today;
+  section.innerHTML = `
+    <button type="button" class="calls-day-toggle" data-day-toggle aria-expanded="true">
+      <span class="day-label">
+        <span>${escapeHtml(formatDayHeading(today))}</span>
+        <span class="day-count">שיחות חיות</span>
+      </span>
+      <span class="day-chevron" aria-hidden="true">▾</span>
+    </button>
+    <div class="calls-day-list"></div>`;
+  const empty = callsResults.querySelector("p.card");
+  if (empty) empty.remove();
+  callsResults.prepend(section);
+  return section.querySelector(".calls-day-list");
+}
+
+function upsertLiveCallCard(call) {
+  if (!callsResults || !call) return;
+  const id = call.call_id || call.id || "";
+  if (!id) return;
+  liveCallsById[id] = call;
+  const list = ensureTodayCallsList();
+  if (!list) return;
+  const html = liveCallCardHtml(call);
+  const existing = list.querySelector(`[data-call-id="${CSS.escape(id)}"]`);
+  if (existing) {
+    existing.outerHTML = html;
+  } else {
+    list.insertAdjacentHTML("afterbegin", html);
+  }
+}
+
+function removeLiveCallCard(callId) {
+  if (!callId || !callsResults) return;
+  delete liveCallsById[callId];
+  const card = callsResults.querySelector(
+    `[data-call-id="${CSS.escape(callId)}"][data-live="1"]`
+  );
+  card?.remove();
+}
+
+function handleAdminLiveMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "snapshot") {
+    const live = (msg.calls || []).filter(
+      (c) => c.status === "live" || c.status === "starting"
+    );
+    for (const call of live) upsertLiveCallCard(call);
+    setAdminLiveStatus(
+      live.length ? `${live.length} שיחות חיות` : "ממתין לשיחות",
+      "live"
+    );
+    return;
+  }
+  if (msg.type === "call_started" || msg.type === "call_live") {
+    upsertLiveCallCard(msg.call || {});
+    setAdminLiveStatus("שיחה חיה", "live");
+    return;
+  }
+  if (msg.type === "partial" || msg.type === "final") {
+    const call = msg.call || liveCallsById[msg.call_id] || { call_id: msg.call_id };
+    if (msg.text) {
+      call.preview = msg.text;
+      call.partial_text = msg.text;
+      call.text = msg.text;
+    }
+    call.status = "live";
+    upsertLiveCallCard(call);
+    setAdminLiveStatus("מתמלל בזמן אמת", "live");
+    return;
+  }
+  if (msg.type === "call_ended") {
+    const call = { ...(msg.call || {}), status: "ended" };
+    upsertLiveCallCard(call);
+    setAdminLiveStatus("שיחה הסתיימה — שומר…", "busy");
+    // Persist happens right after end; wait briefly then full CRM refresh.
+    scheduleCallsListRefresh(1200);
+    return;
+  }
+  if (msg.type === "call_saved") {
+    const id = msg.call_id || msg.call?.call_id || msg.call?.id || "";
+    if (id) removeLiveCallCard(id);
+    setAdminLiveStatus("ממתין לשיחות", "live");
+    scheduleCallsListRefresh(200);
+  }
+}
+
+function scheduleAdminLiveReconnect(delayMs) {
+  if (adminLiveReconnectTimer || adminLiveAuthFailed) return;
+  adminLiveReconnectTimer = setTimeout(() => {
+    adminLiveReconnectTimer = null;
+    connectAdminLiveWs();
+  }, delayMs);
+}
+
+function markAdminLiveAuthFailed() {
+  adminLiveAuthFailed = true;
+  if (adminLiveReconnectTimer) {
+    clearTimeout(adminLiveReconnectTimer);
+    adminLiveReconnectTimer = null;
+  }
+  try {
+    adminLiveWs?.close();
+  } catch (_) {}
+  setAdminLiveStatus("נדרשת התחברות", "offline");
+  goLogin();
+}
+
+async function connectAdminLiveWs() {
+  if (adminLiveAuthFailed) return;
+  const session = await refreshSession();
+  if (!session.ok) {
+    if (session.expired) markAdminLiveAuthFailed();
+    else {
+      setAdminLiveStatus("ממתין לשרת…", "busy");
+      scheduleAdminLiveReconnect(adminLiveRetryMs);
+      adminLiveRetryMs = Math.min(adminLiveRetryMs * 1.6, 10000);
+    }
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const url = `${proto}://${location.host}/ws/live-calls`;
+  setAdminLiveStatus("מתחבר…", "busy");
+  try {
+    adminLiveWs?.close();
+  } catch (_) {}
+  let opened = false;
+  adminLiveWs = new WebSocket(url);
+  adminLiveWs.addEventListener("open", () => {
+    opened = true;
+    adminLiveRetryMs = 1500;
+    adminLiveAuthFailed = false;
+    setAdminLiveStatus("ממתין לשיחות", "live");
+    try {
+      adminLiveWs.send(JSON.stringify({ type: "ping" }));
+    } catch (_) {}
+  });
+  adminLiveWs.addEventListener("message", (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch (_) {
+      return;
+    }
+    handleAdminLiveMessage(msg);
+  });
+  adminLiveWs.addEventListener("close", async (ev) => {
+    if (adminLiveAuthFailed) return;
+    if (ev.code === 4401 || !opened) {
+      const again = await refreshSession();
+      if (!again.ok) {
+        markAdminLiveAuthFailed();
+        return;
+      }
+    }
+    setAdminLiveStatus("נותק — מתחבר מחדש…", "busy");
+    scheduleAdminLiveReconnect(adminLiveRetryMs);
+    adminLiveRetryMs = Math.min(adminLiveRetryMs * 1.6, 10000);
+  });
+  adminLiveWs.addEventListener("error", () => {
+    try {
+      adminLiveWs.close();
+    } catch (_) {}
+  });
 }
 
 async function searchCustomers(form) {
@@ -2706,6 +2975,14 @@ async function ensureSession() {
 
 logoutBtn?.addEventListener("click", async () => {
   stopSessionKeepAlive();
+  adminLiveAuthFailed = true;
+  if (adminLiveReconnectTimer) {
+    clearTimeout(adminLiveReconnectTimer);
+    adminLiveReconnectTimer = null;
+  }
+  try {
+    adminLiveWs?.close();
+  } catch (_) {}
   try {
     await fetch("/api/auth/logout", {
       method: "POST",
@@ -2774,6 +3051,8 @@ if (await ensureSession()) {
     await loadUsers();
     await loadExtensionAliases();
   }
+  // Live PBX events → update "כל השיחות" without a manual refresh.
+  connectAdminLiveWs();
 
   // Seed a couple brand defaults if lexicon empty.
   if (isAdmin()) {
