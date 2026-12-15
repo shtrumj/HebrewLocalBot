@@ -126,3 +126,39 @@ def test_ticket_opened_is_remembered(monkeypatch):
     remembered = bridge.ticket_for("abc")
     assert remembered["ticket_id"] == 9501
     assert remembered["ticket_url"] == "/support/edit/9501"
+
+
+def test_outbound_call_does_not_open_pending_ticket(monkeypatch):
+    from types import SimpleNamespace
+
+    from server.tika_bot import notify_call_arrived
+
+    opened: list[dict] = []
+
+    def _arrived(**kwargs):
+        opened.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr("server.tika_bot.bot_bridge.call_arrived", _arrived)
+    notify_call_arrived(
+        SimpleNamespace(
+            call_id="out-1",
+            caller="0501234567",
+            connected_line="0501234567",
+            started_at="2026-12-15T09:00:00+00:00",
+            direction="outbound",
+        )
+    )
+    assert opened == []
+
+    notify_call_arrived(
+        SimpleNamespace(
+            call_id="in-1",
+            caller="0501234567",
+            connected_line="",
+            started_at="2026-12-15T09:00:00+00:00",
+            direction="inbound",
+        )
+    )
+    assert opened[0]["direction"] == "inbound"
+    assert opened[0]["phone"] == "0501234567"

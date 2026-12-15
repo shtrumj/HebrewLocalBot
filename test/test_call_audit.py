@@ -4,11 +4,49 @@ from pathlib import Path
 
 from server.call_audit import (
     extract_external_dial_target,
+    is_internal_to_external_dial,
     record_unanswered_outbound,
     record_unanswered_outbound_from_ami,
 )
+from server.asterisk_ami import CallSummaryService
 from server.crm import get_call
 from server.db import ensure_db
+
+
+def test_internal_to_external_does_not_look_like_an_inbound_ticket():
+    outbound = {
+        "Event": "Dial",
+        "Channel": "SIP/209-0001",
+        "CallerIDNum": "209",
+        "DialString": "SIP/012/0509311042,300,",
+        "Uniqueid": "u-out",
+        "DestUniqueid": "u-trunk",
+    }
+    inbound = {
+        "Event": "Dial",
+        "Channel": "SIP/012-0009",
+        "Destination": "SIP/209-0002",
+        "CallerIDNum": "0501234567",
+        "Uniqueid": "u-in",
+    }
+    internal = {
+        "Event": "Dial",
+        "Channel": "SIP/209-0003",
+        "Destination": "SIP/201-0004",
+        "Exten": "201",
+        "Uniqueid": "u-int",
+    }
+    assert is_internal_to_external_dial(outbound)
+    assert not is_internal_to_external_dial(inbound)
+    assert not is_internal_to_external_dial(internal)
+
+    svc = CallSummaryService(config={"host": "127.0.0.1"})
+    svc._remember_outbound_dial(outbound)
+    svc._remember_outbound_dial(inbound)
+    svc._remember_outbound_dial(internal)
+    assert svc._leg_is_outbound("SIP/209-0001", "u-out")
+    assert not svc._leg_is_outbound("SIP/209-0002", "u-in")
+    assert not svc._leg_is_outbound("SIP/201-0004", "u-int")
 
 
 def test_extract_external_dial_target_from_dialstring():

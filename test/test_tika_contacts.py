@@ -272,12 +272,47 @@ def test_push_summary_for_call_stores_tika_json(tmp_path: Path, monkeypatch):
     assert stored["id"] == 3
     assert stored["candidates"][0]["id"] == 100
     assert captured.get("call_uuid")
+    assert captured.get("direction") == "inbound"
     assert captured.get("recording_url", "").startswith("http://15.19.16.191:8000/calls/")
     from server.crm import get_call
 
     row = get_call("sum-1", path=db)
     assert row["tika"]["candidates"][0]["issue"].startswith("Outlook")
     assert row["tika"]["recording_url"].startswith("http://")
+
+
+def test_outbound_summary_stays_outbound(tmp_path: Path, monkeypatch):
+    db = tmp_path / "tika-out.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="sum-out",
+        started_at="2026-12-13T07:00:00+00:00",
+        ended_at="2026-12-13T07:03:00+00:00",
+        extension="209",
+        source_phone="0501234567",
+        channel="SIP/209-1",
+        uniqueid="sum-out",
+        transcript="נציג: מתקשרים אליך לגבי הקריאה",
+        summary="שיחה יוצאת אל לקוח עם קריאה פתוחה",
+        path=db,
+    )
+    catalog = tmp_path / "catalog" / "sum-out"
+    catalog.mkdir(parents=True)
+    (catalog / "manifest.json").write_text(
+        '{"direction": "outbound", "connected_line": "0501234567"}',
+        encoding="utf-8",
+    )
+    captured: dict = {}
+
+    def fake_push(**kwargs):
+        captured.update(kwargs)
+        return {"id": 4, "linked": True, "open_tickets": [{"id": 1}]}
+
+    monkeypatch.setattr("server.tika_contacts.push_call_summary", fake_push)
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000")
+    push_summary_for_call("sum-out", path=db, force=True)
+    assert captured.get("direction") == "outbound"
 
 
 def test_remind_at_from_event_is_five_minutes_before():

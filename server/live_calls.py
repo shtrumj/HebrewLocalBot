@@ -67,6 +67,7 @@ class LiveCallState:
     linkedid: str = ""
     caller: str = ""
     connected_line: str = ""
+    direction: str = "inbound"
     remote_file: str = ""
     remote_caller_file: str = ""
     remote_agent_file: str = ""
@@ -397,6 +398,7 @@ class LiveCallStreamer:
                 "channel": call.channel,
                 "caller": call.caller,
                 "connected_line": call.connected_line,
+                "direction": call.direction or "inbound",
                 "started_at": call.started_at,
                 "uniqueid": call.uniqueid,
                 "linkedid": call.linkedid,
@@ -538,6 +540,7 @@ class LiveCallStreamer:
                 "channel": self.call.channel,
                 "caller": self.call.caller,
                 "connected_line": self.call.connected_line,
+                "direction": self.call.direction or "inbound",
                 "started_at": self.call.started_at,
                 "uniqueid": self.call.uniqueid,
                 "linkedid": self.call.linkedid,

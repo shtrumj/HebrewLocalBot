@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=40" />
+    <link rel="stylesheet" href="/static/admin.css?v=42" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -183,6 +183,7 @@
               כל תיקון בשיחה נשמר כקליפ זהב. ערוך את «אחרי» ושמור — גם התור בשיחה מתעדכן.
               טקסט ארוך נפתח במסך מלא, עם מהירות וקיצורי מקלדת לפענוח.
               «שמור והעלם» שומר את התיקון ומוריד את כל השיחה מהרשימה.
+              «שקט» מסמן קליפ בלי דיבור, והאימון הבא לומד אותו בלי מילים.
             </p>
           </div>
           <div class="call-dialog-actions">
@@ -376,12 +377,13 @@
           <p id="correctionStudioMsg" class="form-msg" aria-live="polite"></p>
           <div class="correction-actions">
             <button type="button" class="primary-btn" data-role="save-studio">שמור</button>
+            <button type="button" class="ghost-btn" data-role="silence-studio">שקט</button>
             <button type="button" class="ghost-btn" data-role="approve-studio">שמור והעלם</button>
           </div>
         </footer>
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=57" type="module"></script>
+    <script src="/static/admin.js?v=59" type="module"></script>
   </body>
 </html>

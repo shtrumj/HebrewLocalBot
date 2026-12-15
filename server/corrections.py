@@ -496,12 +496,17 @@ def update_correction_text(
     text: str,
     *,
     approve: bool = False,
+    silence: bool = False,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """Edit the saved gold text and the matching turn in the call."""
+    """Edit the saved gold text and the matching turn in the call.
+
+    ``silence`` marks a clip that has no speech. The gold text becomes empty
+    and the next training run learns that this audio should produce no words.
+    """
     ensure_corrections_table(path)
-    after = _norm_text(text)
-    if not after:
+    after = "" if silence else _norm_text(text)
+    if not silence and not after:
         raise ValueError("text is required")
     cid = (correction_id or "").strip()
     with connect(path) as conn:
@@ -534,30 +539,46 @@ def update_correction_text(
                     (call_id,),
                 )
             item["status"] = "approved"
-        else:
+        elif silence:
             conn.execute(
-                "UPDATE asr_corrections SET after_text = ? WHERE id = ?",
-                (after, cid),
+                """
+                UPDATE asr_corrections
+                SET after_text = '', status = 'silence'
+                WHERE id = ?
+                """,
+                (cid,),
             )
+            item["status"] = "silence"
+        else:
+            status = "applied" if item.get("status") == "silence" else str(item.get("status") or "applied")
+            conn.execute(
+                "UPDATE asr_corrections SET after_text = ?, status = ? WHERE id = ?",
+                (after, status, cid),
+            )
+            item["status"] = status
     item["after_text"] = after
     if not call_id or previous == after:
         return item
     segments = load_segments(call_id)
     replaced = False
+    kept: list[dict[str, Any]] = []
     for seg in segments:
-        if str(seg.get("speaker") or "") != speaker:
-            continue
-        if _norm_text(seg.get("text")) != previous:
-            continue
-        seg["text"] = after
-        seg["source"] = "correction"
-        seg.pop("loose", None)
-        replaced = True
-        break
+        same = (
+            str(seg.get("speaker") or "") == speaker
+            and _norm_text(seg.get("text")) == previous
+        )
+        if same and not replaced:
+            replaced = True
+            if silence:
+                continue
+            seg["text"] = after
+            seg["source"] = "correction"
+            seg.pop("loose", None)
+        kept.append(seg)
     if not replaced:
         return item
-    save_segments(call_id, segments)
-    text_out = _rebuild_text(segments)
+    save_segments(call_id, kept)
+    text_out = _rebuild_text(kept)
     man = load_manifest(call_id)
     save_manifest(call_id, {**man, "text": text_out, "corrected_at": _now()})
     try:
@@ -650,8 +671,9 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
     seen: set[tuple[str, str, str, str]] = set()
     for row in list_corrections(limit=5000, path=path):
         clip = (row.get("clip_path") or "").strip()
-        sentence = _norm_text(row.get("after_text"))
-        if not clip or not sentence:
+        silence = str(row.get("status") or "") == "silence"
+        sentence = "" if silence else _norm_text(row.get("after_text"))
+        if not clip or (not sentence and not silence):
             continue
         full = ROOT / clip if not Path(clip).is_absolute() else Path(clip)
         if not full.exists():
@@ -670,6 +692,7 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
                 "id": row.get("id"),
                 "audio": str(full),
                 "sentence": sentence,
+                "silence": silence,
                 "speaker": row.get("speaker") or "",
                 "call_id": row.get("call_id") or "",
             }

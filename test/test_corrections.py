@@ -215,6 +215,57 @@ def test_update_correction_text_drops_words(tmp_path: Path, monkeypatch):
     assert load_segments(call_id)[0]["text"] == "טלי מסגם, מי זו?"
 
 
+def test_silence_mark_drops_the_turn_and_trains_empty(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
+    db = tmp_path / "test.db"
+    call_id = "call-quiet"
+    save_manifest(call_id, {"channel": "SIP/206"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "caller", "text": "אוקיי, אז אין", "t0": 79.2, "t1": 80.1, "final": True},
+            {"speaker": "agent", "text": "אין מה לעשות", "t0": 79.4, "t1": 81.5, "final": True},
+        ],
+    )
+    clip = tmp_path / "quiet.wav"
+    import wave
+
+    with wave.open(str(clip), "w") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 8000)
+    from server.corrections import (
+        ensure_corrections_table,
+        export_training_rows,
+        update_correction_text,
+    )
+    from server.db import connect
+    from server.voice_catalog import load_segments
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES (?, ?, 'caller', 79.2, 80.1, ?, ?, ?, 'applied', '', 'now')
+            """,
+            ("quiet", call_id, "אוקיי, אז אין מה לעשות", "אוקיי, אז אין", "quiet.wav"),
+        )
+    item = update_correction_text("quiet", "", path=db, silence=True)
+    assert item["status"] == "silence"
+    assert item["after_text"] == ""
+    speakers = [seg["speaker"] for seg in load_segments(call_id)]
+    assert speakers == ["agent"]
+    rows = export_training_rows(path=db)
+    assert rows[0]["silence"] is True
+    assert rows[0]["sentence"] == ""
+
+
 def test_approve_correction_leaves_default_queue(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
     db = tmp_path / "test.db"

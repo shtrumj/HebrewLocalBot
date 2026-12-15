@@ -477,6 +477,9 @@ class CallSummaryService:
         self._live_by_linkedid: dict[str, str] = {}
         self._live_ext_peer: dict[str, str] = {}
         self._live_ext_started: dict[str, float] = {}
+        # Desk channels / uniqueids that dialed an outside number. Kept so the
+        # later Newstate (the desk leg) does not open a new Tika ticket.
+        self._outbound_marks: dict[str, float] = {}
 
     async def start(self) -> None:
         from server.live_calls import live_hub
@@ -559,6 +562,8 @@ class CallSummaryService:
         event_name = event.get("Event", "").lower()
 
         if self.config.get("live_stream"):
+            if event_name == "dial":
+                self._remember_outbound_dial(event)
             if event_name == "dial" and event.get("SubEvent", "").lower() == "end":
                 # Ast 11: Dial/End + ANSWER is the clean "call accepted" signal.
                 dial_status = (event.get("DialStatus") or "").upper()
@@ -662,9 +667,48 @@ class CallSummaryService:
                 call.caller,
                 call.connected_line,
             )
+            if self._leg_is_outbound(channel, call.uniqueid, call.linkedid):
+                call.direction = "outbound"
             from server.tika_bot import notify_call_arrived
 
             await asyncio.to_thread(notify_call_arrived, call)
+
+    def _remember_outbound_dial(self, event: dict[str, str]) -> None:
+        from server.call_audit import is_internal_to_external_dial
+
+        if not is_internal_to_external_dial(event):
+            return
+        self._remember_outbound(
+            event.get("Channel") or "",
+            event.get("Uniqueid") or "",
+            event.get("DestUniqueid") or "",
+            event.get("Linkedid") or "",
+        )
+
+    def _remember_outbound(self, *keys: str) -> None:
+        now = time.monotonic()
+        if len(self._outbound_marks) > 200:
+            cutoff = now - 600
+            self._outbound_marks = {
+                key: seen
+                for key, seen in self._outbound_marks.items()
+                if seen >= cutoff
+            }
+        for key in keys:
+            text = (key or "").strip()
+            if text:
+                self._outbound_marks[text] = now
+
+    def _leg_is_outbound(self, *keys: str) -> bool:
+        now = time.monotonic()
+        for key in keys:
+            text = (key or "").strip()
+            if not text:
+                continue
+            seen = self._outbound_marks.get(text)
+            if seen is not None and (now - seen) < 600:
+                return True
+        return False
 
     async def _maybe_start_live(
         self, event: dict[str, str], *, channel_key: str = "Channel"
@@ -821,6 +865,11 @@ class CallSummaryService:
             # Store the remote party as caller for CRM/UI; local desk stays in channel.
             caller=parties.get("remote") or raw_caller,
             connected_line=raw_connected or parties.get("remote") or "",
+            direction=(
+                "outbound"
+                if self._leg_is_outbound(channel, uniqueid, linkedid)
+                else "inbound"
+            ),
             remote_file=remote_file,
             remote_caller_file=remote_caller,
             remote_agent_file=remote_agent,

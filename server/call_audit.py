@@ -90,6 +90,33 @@ def extract_external_dial_target(*candidates: str) -> str:
     return ""
 
 
+def is_internal_to_external_dial(event: dict[str, str]) -> bool:
+    """True when a desk extension is dialing an outside number.
+
+    That call must not open a new Tika ticket. A later summary can still
+    attach to a ticket that already exists for the number.
+    """
+    from server.call_summary import extension_from_channel
+
+    ext = normalize_extension(extension_from_channel(event.get("Channel") or ""))
+    if not ext:
+        ext = normalize_extension(event.get("CallerIDNum") or "")
+    if not is_desk_extension(ext):
+        return False
+    dest = event.get("Destination") or ""
+    dest_ext = normalize_extension(extension_from_channel(dest)) if dest else ""
+    if dest_ext and is_desk_extension(dest_ext):
+        return False
+    phone = extract_external_dial_target(
+        event.get("DialString") or event.get("Dialstring") or "",
+        event.get("ConnectedLineNum") or "",
+        event.get("DestCallerIDNum") or "",
+        event.get("Exten") or "",
+        event.get("Destination") or "",
+    )
+    return bool(phone)
+
+
 def unanswered_audit_text(*, extension: str, phone: str, status: str, when_local: str = "") -> str:
     label = dial_status_label(status)
     stamp = when_local or datetime.now().astimezone().strftime("%H:%M")

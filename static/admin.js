@@ -2082,7 +2082,8 @@ function renderCorrections(items, stats, train) {
           )
         : "";
       const before = (row.before_text || "").trim();
-      const after = (row.after_text || "").trim();
+      const quiet = row.status === "silence";
+      const after = quiet ? "" : (row.after_text || "").trim();
       // Only show the struck "before" when it actually differs — otherwise the
       // card looks like the same line twice. Long lines stay clamped; the
       // full text opens in the studio.
@@ -2094,12 +2095,14 @@ function renderCorrections(items, stats, train) {
       <article class="correction-row" data-call-id="${escapeHtml(row.call_id || "")}">
         <div class="correction-meta">${escapeHtml(row.call_id || "")} · ${speakerLabel(row.speaker)} · ${Number(row.t0 || 0).toFixed(1)}–${Number(row.t1 || 0).toFixed(1)}s · ${escapeHtml(row.status || "")}</div>
         ${beforeLine}
+        ${quiet ? `<p class="correction-quiet">שקט — האימון הבא ילמד את הקליפ בלי מילים</p>` : ""}
         <label class="correction-edit">
           <span class="correction-tag">אחרי</span>
           <textarea dir="auto" rows="2">${escapeHtml(after)}</textarea>
         </label>
         <div class="correction-actions">
           <button type="button" class="primary-btn" data-role="save-correction" data-id="${escapeHtml(row.id || "")}">שמור</button>
+          <button type="button" class="ghost-btn" data-role="silence-correction" data-id="${escapeHtml(row.id || "")}">שקט</button>
           <button type="button" class="ghost-btn" data-role="approve-correction" data-id="${escapeHtml(row.id || "")}">שמור והעלם</button>
           <button type="button" class="ghost-btn" data-role="open-correction">מסך מלא</button>
         </div>
@@ -2140,12 +2143,12 @@ function renderCorrectionIndicators(stats, train) {
     .map((sample) => {
       const gainClass = Number(sample.gain) >= 1 ? "gain-up" : Number(sample.gain) <= -1 ? "gain-down" : "";
       return `
-        <article class="score-sample">
-          <p class="who" dir="ltr">${escapeHtml(sample.call_id || "")} · ${formatGain(sample.gain)}</p>
-          <p dir="auto"><span class="correction-tag">זהב</span> ${escapeHtml(sample.after || "")}</p>
-          <p dir="auto"><span class="correction-tag">מודל</span> ${escapeHtml(sample.model_text || "")}</p>
-          <p class="${gainClass}">מקור ${formatScore(sample.old_score)} ← מודל ${formatScore(sample.model_score)}</p>
-        </article>`;
+        <button type="button" class="score-sample" data-role="open-score-sample" data-id="${escapeHtml(sample.id || "")}" data-call-id="${escapeHtml(sample.call_id || "")}">
+          <span class="who" dir="ltr">${escapeHtml(sample.call_id || "")} · ${formatGain(sample.gain)} · עריכה</span>
+          <span dir="auto"><span class="correction-tag">זהב</span> ${escapeHtml(sample.after || "")}</span>
+          <span dir="auto"><span class="correction-tag">מודל</span> ${escapeHtml(sample.model_text || "")}</span>
+          <span class="${gainClass}">מקור ${formatScore(sample.old_score)} ← מודל ${formatScore(sample.model_score)}</span>
+        </button>`;
     })
     .join("");
   const measuredNote = score?.measured
@@ -2211,6 +2214,45 @@ if (correctionStudioAudio) {
   bindCallPlayers(correctionStudioAudio);
 }
 
+function openCorrectionFromRow(row) {
+  if (!row || !correctionStudio) return;
+  const id = row.id || "";
+  const before = (row.before_text || "").trim();
+  const after = (row.after_text || "").trim();
+  correctionStudio.dataset.id = id;
+  const metaEl = document.getElementById("correctionStudioMeta");
+  if (metaEl) {
+    metaEl.textContent = `${row.call_id || ""} · ${speakerLabel(row.speaker)} · ${Number(row.t0 || 0).toFixed(1)}–${Number(row.t1 || 0).toFixed(1)}s · ${row.status || ""}`;
+  }
+  if (correctionStudioText) correctionStudioText.value = after;
+  const beforePanel = document.getElementById("correctionStudioBefore");
+  const beforeBody = document.getElementById("correctionStudioBeforeText");
+  if (beforePanel && beforeBody) {
+    const show = Boolean(before) && before !== after;
+    beforePanel.hidden = !show;
+    beforeBody.textContent = before;
+    const summary = beforePanel.querySelector("summary");
+    if (summary) summary.textContent = `לפני · ${before.length} תווים`;
+    beforePanel.open = show && before.length < 280;
+  }
+  if (correctionStudioMsg) correctionStudioMsg.textContent = "";
+  const audio = correctionStudio.querySelector("audio");
+  const src = id ? `/api/admin/corrections/${encodeURIComponent(id)}/audio` : "";
+  if (audio) {
+    audio.preload = "auto";
+    if (!src) audio.removeAttribute("src");
+    else if (audio.getAttribute("src") !== src) audio.src = src;
+    audio.playbackRate = savedPlaybackRate();
+    audio.loop = false;
+    audio.dispatchEvent(new Event("ratechange"));
+  }
+  const player = correctionStudio.querySelector(".hlb-player");
+  if (player) player.hidden = !src;
+  for (const clip of correctionsResults?.querySelectorAll("audio") || []) clip.pause();
+  if (!correctionStudio.open) correctionStudio.showModal();
+  correctionStudio.querySelector(".hlb-play")?.focus();
+}
+
 function openCorrectionStudio(article) {
   if (!article || !correctionStudio) return;
   const id = article.querySelector("[data-role='save-correction']")?.dataset.id || "";
@@ -2256,11 +2298,11 @@ function openCorrectionStudio(article) {
   correctionStudio.querySelector(".hlb-play")?.focus();
 }
 
-async function saveCorrectionText(id, text, approve = false) {
+async function saveCorrectionText(id, text, approve = false, silence = false) {
   const res = await apiFetch(`/api/admin/corrections/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, approve }),
+    body: JSON.stringify({ text: silence ? "" : text, approve, silence }),
   });
   if (!res.ok) return null;
   try {
@@ -2297,26 +2339,36 @@ correctionsResults?.addEventListener("click", async (event) => {
     return;
   }
   const button = event.target.closest(
-    "[data-role='save-correction'], [data-role='approve-correction']"
+    "[data-role='save-correction'], [data-role='approve-correction'], [data-role='silence-correction']"
   );
   if (!button || !correctionsResults) return;
   const approve = button.dataset.role === "approve-correction";
+  const silence = button.dataset.role === "silence-correction";
   const article = button.closest(".correction-row");
   const field = article?.querySelector("textarea");
   const text = (field?.value || "").trim();
-  if (!text) {
+  if (!silence && !text) {
     if (correctionsMsg) correctionsMsg.textContent = "כתוב את הטקסט המתוקן לפני השמירה.";
     return;
   }
   button.disabled = true;
-  if (correctionsMsg) correctionsMsg.textContent = approve ? "שומר ומעלים…" : "שומר תיקון…";
-  const saved = await saveCorrectionText(button.dataset.id || "", text, approve);
+  if (correctionsMsg) {
+    correctionsMsg.textContent = silence ? "מסמן כשקט…" : approve ? "שומר ומעלים…" : "שומר תיקון…";
+  }
+  const saved = await saveCorrectionText(button.dataset.id || "", text, approve, silence);
   button.disabled = false;
   if (!saved) {
     if (correctionsMsg) correctionsMsg.textContent = "שמירת התיקון נכשלה.";
     return;
   }
   if (saved.stats) paintQueueStats(saved.stats);
+  if (silence) {
+    if (field) field.value = "";
+    if (correctionsMsg) {
+      correctionsMsg.textContent = "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים.";
+    }
+    return;
+  }
   if (approve) {
     hideApprovedCall(saved.correction?.call_id || article.dataset.callId || "", button.dataset.id || "");
     if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
@@ -2330,6 +2382,24 @@ document.getElementById("showApprovedCorrections")?.addEventListener("change", (
 });
 
 document.getElementById("correctionIndicators")?.addEventListener("click", async (event) => {
+  const sample = event.target.closest("[data-role='open-score-sample']");
+  if (sample) {
+    const callId = sample.dataset.callId || "";
+    const id = sample.dataset.id || "";
+    if (correctionsMsg) correctionsMsg.textContent = "פותח את קליפ הזהב…";
+    const res = await apiFetch(
+      `/api/admin/corrections?include_approved=true&limit=1000&call_id=${encodeURIComponent(callId)}`
+    );
+    const data = res.ok ? await res.json() : { items: [] };
+    const row = (data.items || []).find((item) => item.id === id);
+    if (!row) {
+      if (correctionsMsg) correctionsMsg.textContent = "קליפ הזהב לא נמצא.";
+      return;
+    }
+    if (correctionsMsg) correctionsMsg.textContent = "";
+    openCorrectionFromRow(row);
+    return;
+  }
   const button = event.target.closest("[data-role='measure-model']");
   if (!button) return;
   button.disabled = true;
@@ -2364,21 +2434,20 @@ correctionStudio?.addEventListener("close", () => {
 correctionStudio?.querySelector("[data-role='close-studio']")?.addEventListener("click", () => {
   correctionStudio.close();
 });
-async function saveStudioCorrection(approve) {
-  const button = correctionStudio?.querySelector(
-    approve ? "[data-role='approve-studio']" : "[data-role='save-studio']"
-  );
+async function saveStudioCorrection(approve, silence = false) {
+  const role = silence ? "silence-studio" : approve ? "approve-studio" : "save-studio";
+  const button = correctionStudio?.querySelector(`[data-role='${role}']`);
   const id = correctionStudio?.dataset.id || "";
   const text = (correctionStudioText?.value || "").trim();
-  if (!text) {
+  if (!silence && !text) {
     if (correctionStudioMsg) correctionStudioMsg.textContent = "כתוב את הטקסט המתוקן לפני השמירה.";
     return;
   }
   if (button) button.disabled = true;
   if (correctionStudioMsg) {
-    correctionStudioMsg.textContent = approve ? "שומר ומעלים…" : "שומר תיקון…";
+    correctionStudioMsg.textContent = silence ? "מסמן כשקט…" : approve ? "שומר ומעלים…" : "שומר תיקון…";
   }
-  const saved = await saveCorrectionText(id, text, approve);
+  const saved = await saveCorrectionText(id, text, approve, silence);
   if (button) button.disabled = false;
   if (!saved) {
     if (correctionStudioMsg) correctionStudioMsg.textContent = "שמירת התיקון נכשלה.";
@@ -2389,7 +2458,14 @@ async function saveStudioCorrection(approve) {
     `[data-role='save-correction'][data-id='${CSS.escape(id)}']`
   );
   const field = card?.closest(".correction-row")?.querySelector("textarea");
-  if (field) field.value = text;
+  if (field) field.value = silence ? "" : text;
+  if (silence) {
+    if (correctionStudioText) correctionStudioText.value = "";
+    const note = "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים.";
+    if (correctionStudioMsg) correctionStudioMsg.textContent = note;
+    if (correctionsMsg) correctionsMsg.textContent = note;
+    return;
+  }
   if (approve) {
     hideApprovedCall(saved.correction?.call_id || card?.closest(".correction-row")?.dataset.callId || "", id);
     if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
@@ -2401,6 +2477,9 @@ async function saveStudioCorrection(approve) {
 
 correctionStudio?.querySelector("[data-role='save-studio']")?.addEventListener("click", () => {
   saveStudioCorrection(false);
+});
+correctionStudio?.querySelector("[data-role='silence-studio']")?.addEventListener("click", () => {
+  saveStudioCorrection(false, true);
 });
 correctionStudio?.querySelector("[data-role='approve-studio']")?.addEventListener("click", () => {
   saveStudioCorrection(true);

@@ -901,6 +901,7 @@ async def admin_corrections(
 class CorrectionEditRequest(BaseModel):
     text: str = ""
     approve: bool = False
+    silence: bool = False
 
 
 @app.patch("/api/admin/corrections/{correction_id}")
@@ -913,6 +914,7 @@ async def admin_correction_edit(correction_id: str, body: CorrectionEditRequest)
             correction_id,
             body.text,
             approve=body.approve,
+            silence=body.silence,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="correction not found") from exc

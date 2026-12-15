@@ -28,6 +28,13 @@ _train_lock = threading.Lock()
 _train_thread: Optional[threading.Thread] = None
 
 
+def gold_clip_fits(n_tokens: int, seconds: float, *, silence: bool = False) -> bool:
+    """A silent gold clip is valid with no words. Speech still needs tokens."""
+    if silence:
+        return 0.1 <= float(seconds) <= WHISPER_MAX_AUDIO_SECONDS
+    return sample_fits_whisper(n_tokens, seconds)
+
+
 def sample_fits_whisper(n_tokens: int, seconds: float) -> bool:
     """Gold clips longer than Whisper's window crash the decoder embedding."""
     return (
@@ -153,6 +160,31 @@ def _load_train_audio(path: str | Path, *, min_samples: int = 1600) -> Any:
     return np.asarray(samples, dtype=np.float32).reshape(-1)
 
 
+def _adapter_weights_present(out_dir: Path) -> bool:
+    for folder in (out_dir, out_dir / "adapters"):
+        if (folder / "adapters.safetensors").is_file() and (
+            folder / "adapter_config.json"
+        ).is_file():
+            return True
+    return False
+
+
+def _persist_lora_adapter(model: Any, out_dir: Path) -> None:
+    """Keep the trainer's adapter files. Save only when that write did not happen."""
+    if _adapter_weights_present(out_dir):
+        return
+    save_fn = getattr(model, "save_pretrained", None)
+    if not callable(save_fn):
+        logger.warning("model has no save_pretrained; keeping trainer output_dir")
+        return
+    try:
+        target = out_dir / "adapters"
+        target.mkdir(parents=True, exist_ok=True)
+        save_fn(str(target))
+    except Exception:
+        logger.exception("adapter save_pretrained failed; keeping trainer output_dir")
+
+
 def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     try:
         from mlx_tune import FastSTTModel, STTDataCollator, STTSFTConfig, STTSFTTrainer
@@ -189,7 +221,9 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
             continue
         seconds = float(waveform.size) / 16_000.0
         n_tokens = _transcript_token_count(tokenizer, str(row.get("sentence") or ""))
-        if not sample_fits_whisper(n_tokens, seconds):
+        if not gold_clip_fits(
+            n_tokens, seconds, silence=bool(row.get("silence"))
+        ):
             too_long += 1
             logger.info(
                 "skip gold clip outside Whisper window tokens=%s seconds=%.1f call=%s",
@@ -249,18 +283,9 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
         ),
     )
     trainer.train()
-    # Persist adapter weights next to the job output.
-    save_fn = getattr(model, "save_pretrained", None) or getattr(
-        FastSTTModel, "save_pretrained", None
-    )
-    if callable(save_fn):
-        try:
-            if save_fn is FastSTTModel.save_pretrained:
-                FastSTTModel.save_pretrained(model, str(out_dir))
-            else:
-                model.save_pretrained(str(out_dir))
-        except Exception:
-            logger.exception("adapter save_pretrained failed; keeping trainer output_dir")
+    # The trainer already writes <job>/adapters/. save_pretrained lives on the
+    # loaded model, not on the FastSTTModel class.
+    _persist_lora_adapter(model, out_dir)
     (out_dir / "README.txt").write_text(
         f"LoRA adapter from {len(rows)} ASR corrections\nbase={base}\n",
         encoding="utf-8",

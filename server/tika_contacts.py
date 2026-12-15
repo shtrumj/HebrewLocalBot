@@ -702,6 +702,7 @@ def push_summary_for_call(
         return existing
 
     connected = ""
+    direction = "inbound"
     try:
         from server.voice_catalog import CATALOG_ROOT
 
@@ -714,6 +715,9 @@ def push_summary_for_call(
             man = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(man, dict):
                 connected = str(man.get("connected_line") or man.get("caller") or "")
+                stored_dir = str(man.get("direction") or "").strip()
+                if stored_dir == "outbound":
+                    direction = "outbound"
     except Exception:
         connected = ""
     phone = crm_phone_for_call(
@@ -740,7 +744,7 @@ def push_summary_for_call(
         summary=summary,
         started_at=str(row.get("started_at") or ""),
         duration_seconds=duration,
-        direction="inbound",
+        direction=direction,
         transcript=str(row.get("transcript") or ""),
         call_uuid=share,
         recording_url=recording,

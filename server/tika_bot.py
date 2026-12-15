@@ -3,8 +3,11 @@
 Bot → Tika: hello, call.arrived, transcript.update / transcript.final, call.ended.
 Tika → bot: hello.ack, protocol.adjusted, ticket.opened (WebSocket).
 
-A new answered call with an outside number opens a pending Tika ticket
+A new answered inbound call (outside → desk) opens a pending Tika ticket
 (קריאה חדשה) and keeps תיאור הבעיה filled from the live transcript.
+A desk dialing out (internal → external) does not open that pending card.
+Its summary is posted with direction=outbound and attaches only when a
+ticket for that number already exists.
 """
 
 from __future__ import annotations
@@ -363,7 +366,16 @@ def _share_uuid(call_id: str) -> str:
 
 
 def notify_call_arrived(call: Any) -> None:
-    """Open the pending Tika ticket for a live outside call. Safe to call twice."""
+    """Open the pending Tika ticket for a live inbound call. Safe to call twice.
+
+    A desk dialing out (internal → external) does not open קריאה חדשה.
+    """
+    if str(getattr(call, "direction", "") or "") == "outbound":
+        logger.info(
+            "tika call.arrived skipped for outbound %s",
+            str(getattr(call, "call_id", "") or "")[:24],
+        )
+        return
     try:
         call_id = str(getattr(call, "call_id", "") or "")
         phone = external_phone(

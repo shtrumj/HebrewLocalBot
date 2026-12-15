@@ -920,8 +920,17 @@ a.tab {
   background: rgba(0, 0, 0, 0.18);
   display: grid;
   gap: 0.2rem;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
 }
-.score-sample p {
+.score-sample:hover {
+  border-color: var(--accent);
+}
+.score-sample p,
+.score-sample span {
   margin: 0;
 }
 .score-sample .who {
@@ -935,6 +944,11 @@ a.tab {
   flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+}
+.correction-quiet {
+  margin: 0;
+  color: var(--accent);
+  font-size: 0.85rem;
 }
 .correction-meta {
   color: var(--muted);
