@@ -187,3 +187,64 @@ def test_eval_call_is_measured_even_when_the_edit_is_small(tmp_path: Path, monke
     assert report["samples"][0]["eval"] is True
     assert report["samples"][0]["model_score"] == 100
     assert report["eval_calls"] == ["call-eval"]
+    assert report["verified"] is False
+
+
+def test_gold_calls_are_the_only_score_and_stay_out_of_training(tmp_path: Path, monkeypatch):
+    wav = tmp_path / "clip.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(struct.pack("<h", 0) * 16000)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
+    monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
+    monkeypatch.setattr("server.asr_score.GOLD_PATH", tmp_path / "gold.json")
+    from server.asr_score import measure_active_model, set_gold_call
+    from server.corrections import ensure_corrections_table, export_training_rows
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES
+              ('gold-row', 'verified', 'caller', 0, 1, 'לפני ארוך מאוד', 'אחרי המתוקן', 'clip.wav', 'applied', '', 'now'),
+              ('train-row', 'ordinary', 'caller', 0, 1, 'יאללה טלי מפגע מי זו', 'טלי מסגם מי זו', 'clip.wav', 'approved', '', 'now')
+            """
+        )
+    assert set_gold_call("verified", True) == ["verified"]
+    assert set_gold_call("second", True) == ["verified", "second"]
+
+    rows = export_training_rows(path=db)
+    assert [row["call_id"] for row in rows] == ["ordinary"]
+
+    monkeypatch.setattr(
+        "server.asr_train.inference.transcribe_with_active_model",
+        lambda *_args, **_kwargs: {"text": "אחרי המתוקן"},
+    )
+    monkeypatch.setattr(
+        "server.asr_train.inference.active_adapter_path",
+        lambda: "data/asr_adapters/demo",
+    )
+    report = measure_active_model(path=db)
+    assert report["verified"] is True
+    assert report["gold_calls"] == ["verified", "second"]
+    assert report["measured"] == 1
+    assert report["samples"][0]["call_id"] == "verified"
+    assert report["samples"][0]["gold"] is True
+
+    from server.call_summary import retranscribe_call
+
+    try:
+        retranscribe_call("verified")
+    except RuntimeError as exc:
+        assert "תקן זהב" in str(exc)
+    else:
+        raise AssertionError("gold call was retranscribed")

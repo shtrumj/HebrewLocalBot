@@ -811,6 +811,15 @@ async def admin_call_train_eval_set(call_id: str, body: TrainEvalRequest) -> dic
     return call_correction_benchmark(call_id)
 
 
+@app.post("/api/admin/calls/{call_id}/gold")
+async def admin_call_gold_set(call_id: str, body: TrainEvalRequest) -> dict:
+    """Mark a manually checked call as a gold standard. Several calls can be marked."""
+    from server.asr_score import call_correction_benchmark, set_gold_call
+
+    set_gold_call(call_id, bool(body.enabled))
+    return call_correction_benchmark(call_id)
+
+
 @app.get("/api/admin/customers")
 async def admin_customers(q: str = "", limit: int = 100) -> dict:
     rows = list_customers(q=q, limit=limit)
@@ -1035,6 +1044,7 @@ async def admin_asr_train_status() -> dict:
         "score_busy": score_busy(),
         "history": training_history(),
         "eval_calls": __import__("server.asr_score", fromlist=["load_eval_calls"]).load_eval_calls(),
+        "gold_calls": __import__("server.asr_score", fromlist=["load_gold_calls"]).load_gold_calls(),
         "progress": __import__(
             "server.asr_train.progress", fromlist=["train_progress_snapshot"]
         ).train_progress_snapshot(),
@@ -1312,6 +1322,8 @@ async def call_retranscribe(call_id: str) -> dict:
         result = await asyncio.to_thread(retranscribe_call, call_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("retranscribe failed for %s", call_id)
         raise HTTPException(status_code=500, detail=str(exc)) from exc

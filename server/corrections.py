@@ -1055,7 +1055,17 @@ def split_gold_for_whisper(
 def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str]] = set()
+    try:
+        from server.asr_score import load_gold_calls
+
+        held_out = set(load_gold_calls())
+    except Exception:
+        held_out = set()
+    held_clips = 0
     for row in _all_correction_rows(path):
+        if str(row.get("call_id") or "") in held_out:
+            held_clips += 1
+            continue
         clip = (row.get("clip_path") or "").strip()
         silence = str(row.get("status") or "") == "silence"
         sentence = "" if silence else canonical_gold_text(row.get("after_text"))
@@ -1082,6 +1092,8 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
             "call_id": row.get("call_id") or "",
         }
         rows.extend(split_gold_for_whisper(item) if not silence else [item])
+    if held_clips:
+        logger.info("ASR train held out %s clips from gold-standard calls", held_clips)
     return rows
 
 

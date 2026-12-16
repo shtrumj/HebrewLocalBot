@@ -565,6 +565,11 @@ a.tab {
   border-color: #d7b56d;
   color: #f3e2b8;
 }
+#goldStandardBtn[aria-pressed="true"] {
+  border-color: #e2c27a;
+  background: rgba(226, 194, 122, 0.16);
+  color: #f6e7c0;
+}
 
 .speaker-focus-btn[aria-pressed="true"] {
   border-color: rgba(61, 214, 198, 0.75);

@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 SCORE_PATH = ROOT / "data" / "asr_model_score.json"
 EVAL_PATH = ROOT / "data" / "asr_eval_calls.json"
+GOLD_PATH = ROOT / "data" / "asr_gold_calls.json"
 PROBE_LIMIT = 6
 MAX_PROBE_SECONDS = 30.0
 _score_lock = threading.Lock()
@@ -151,6 +152,61 @@ def save_eval_calls(calls: list[str]) -> list[str]:
     return cleaned
 
 
+def _load_call_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("could not read call list %s", path, exc_info=True)
+        return []
+    calls = data.get("calls") if isinstance(data, dict) else data
+    out: list[str] = []
+    for item in calls or []:
+        call_id = str(item or "").strip()
+        if call_id and call_id not in out:
+            out.append(call_id)
+    return out
+
+
+def _save_call_list(path: Path, calls: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for item in calls:
+        call_id = str(item or "").strip()
+        if call_id and call_id not in cleaned:
+            cleaned.append(call_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"calls": cleaned}, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return cleaned
+
+
+def load_gold_calls() -> list[str]:
+    """Calls a person marked as verified. They are scored, and not trained on."""
+    return _load_call_list(GOLD_PATH)
+
+
+def save_gold_calls(calls: list[str]) -> list[str]:
+    return _save_call_list(GOLD_PATH, calls)
+
+
+def is_gold_call(call_id: str) -> bool:
+    return str(call_id or "").strip() in set(load_gold_calls())
+
+
+def set_gold_call(call_id: str, enabled: bool) -> list[str]:
+    call_id = str(call_id or "").strip()
+    calls = load_gold_calls()
+    if not call_id:
+        return calls
+    if enabled and call_id not in calls:
+        calls.append(call_id)
+    if not enabled:
+        calls = [item for item in calls if item != call_id]
+    return save_gold_calls(calls)
+
+
 def set_eval_call(call_id: str, enabled: bool) -> list[str]:
     call_id = str(call_id or "").strip()
     calls = load_eval_calls()
@@ -200,6 +256,7 @@ def call_correction_benchmark(call_id: str, path=None) -> dict[str, Any]:
     return {
         "call_id": call_id,
         "enabled": call_id in load_eval_calls(),
+        "gold": call_id in load_gold_calls(),
         "turns": turns,
         "before_score": before_score,
         "full_score": full_score,
@@ -249,6 +306,26 @@ def _full_call_before_score(call_id: str, turns: list[dict[str, Any]]) -> float 
             " ".join(after_parts),
         )
     return text_match_score(" ".join(before_parts), " ".join(after_parts))
+
+
+def select_gold_rows(path=None) -> list[dict[str, Any]]:
+    """Every saved correction on calls marked as a verified gold standard."""
+    from server.corrections import _clip_full_path, list_corrections
+
+    if not load_gold_calls():
+        return []
+    rows: list[dict[str, Any]] = []
+    for call_id in load_gold_calls():
+        for row in list_corrections(call_id=call_id, limit=1000, path=path):
+            if str(row.get("status") or "") == "silence":
+                continue
+            clip = _clip_full_path(str(row.get("clip_path") or ""))
+            if clip is None or not clip.exists():
+                continue
+            if not str(row.get("after_text") or "").strip():
+                continue
+            rows.append(row)
+    return rows
 
 
 def select_eval_rows(path=None) -> list[dict[str, Any]]:
@@ -450,15 +527,20 @@ def measure_active_model(path=None) -> dict[str, Any]:
     from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
     from server.corrections import _clip_full_path
 
-    probes = select_probe_rows(path=path)
-    seen = {str(row.get("id") or "") for row in probes}
-    for row in select_eval_rows(path=path):
-        row_id = str(row.get("id") or "")
-        if row_id and row_id in seen:
-            continue
-        probes.append(row)
-        if row_id:
-            seen.add(row_id)
+    gold_calls = load_gold_calls()
+    verified = bool(gold_calls)
+    if verified:
+        probes = select_gold_rows(path=path)
+    else:
+        probes = select_probe_rows(path=path)
+        seen = {str(row.get("id") or "") for row in probes}
+        for row in select_eval_rows(path=path):
+            row_id = str(row.get("id") or "")
+            if row_id and row_id in seen:
+                continue
+            probes.append(row)
+            if row_id:
+                seen.add(row_id)
     samples: list[dict[str, Any]] = []
     old_scores: list[float] = []
     model_scores: list[float] = []
@@ -489,6 +571,7 @@ def measure_active_model(path=None) -> dict[str, Any]:
                 "model_score": model_score,
                 "gain": round(model_score - old_score, 1),
                 "eval": str(row.get("call_id") or "") in set(load_eval_calls()),
+                "gold": str(row.get("call_id") or "") in set(gold_calls),
             }
         )
     old_mean = _mean(old_scores)
@@ -506,11 +589,17 @@ def measure_active_model(path=None) -> dict[str, Any]:
         "regressed": sum(1 for sample in samples if sample["gain"] <= -1),
         "samples": samples,
         "eval_calls": load_eval_calls(),
+        "gold_calls": gold_calls,
+        "verified": verified,
         "adapter": active_adapter_path(),
         "measured_at": datetime.now(timezone.utc).isoformat(),
         "message": ""
         if samples
-        else "אין קטעים קצרים עם תיקון משמעותי למדידה.",
+        else (
+            "אין תיקונים בשיחות תקן הזהב."
+            if verified
+            else "אין קטעים קצרים עם תיקון משמעותי למדידה."
+        ),
     }
     _save_report(report)
     return report

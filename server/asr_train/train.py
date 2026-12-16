@@ -110,6 +110,13 @@ def start_train_job() -> dict[str, Any]:
         )
     rows = export_training_rows()
     if len(rows) < 5:
+        from server.asr_score import load_gold_calls
+
+        if load_gold_calls():
+            raise RuntimeError(
+                "שיחות תקן הזהב נשמרות לבדיקה ולא נכנסות לאימון. "
+                "צריך עוד תיקונים משיחות אחרות."
+            )
         raise RuntimeError("אין מספיק קבצי זהב על הדיסק לאימון")
 
     job = create_train_job()

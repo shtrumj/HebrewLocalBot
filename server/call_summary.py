@@ -864,7 +864,12 @@ def retranscribe_call(call_id: str, *, language: str = DEFAULT_LANGUAGE) -> dict
     Re-run Whisper+enhance on local catalog audio.
 
     Prefers separate caller/agent legs (real speaker separation). Falls back to mixed.
+    A call marked as a verified gold standard keeps its corrected transcript.
     """
+    from server.asr_score import is_gold_call
+
+    if is_gold_call(call_id):
+        raise RuntimeError("השיחה מסומנת כתקן זהב. התמלול המתוקן לא יוחלף.")
     set_retranscribe_progress(
         call_id, percent=2, message="מכין הקלטות…", status="running"
     )

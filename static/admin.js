@@ -156,6 +156,7 @@ const callDetailSummary = document.getElementById("callDetailSummary");
 const callDetailTika = document.getElementById("callDetailTika");
 const contextMarksBtn = document.getElementById("contextMarksBtn");
 const trainEvalBtn = document.getElementById("trainEvalBtn");
+const goldStandardBtn = document.getElementById("goldStandardBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const tikaContactBtn = document.getElementById("tikaContactBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
@@ -1891,7 +1892,10 @@ async function retranscribeActiveCall() {
     }
   } catch (err) {
     if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = "תמלול מחדש נכשל — נסה שוב.";
+      callDetailRetranscribeStatus.textContent = apiDetailText(
+        err?.message,
+        "תמלול מחדש נכשל — נסה שוב."
+      );
     }
   } finally {
     stopPoll = true;
@@ -3023,6 +3027,9 @@ function trainLogReport(train) {
   }
   const evalCalls = Array.isArray(train?.eval_calls) ? train.eval_calls : [];
   if (evalCalls.length) lines.push(`שיחות לבדיקה אחרי אימון: ${evalCalls.join(", ")}`);
+  const goldCalls = Array.isArray(train?.gold_calls) ? train.gold_calls : score.gold_calls || [];
+  if (goldCalls.length) lines.push(`שיחות תקן זהב: ${goldCalls.join(", ")}`);
+  if (score.verified) lines.push("הציון נמדד רק מול שיחות שנבדקו ידנית.");
   for (const sample of Array.isArray(score.samples) ? score.samples : []) {
     const mark = sample.eval ? "שיחת בדיקה" : "תיקון";
     lines.push(
@@ -3123,7 +3130,9 @@ function renderCorrectionIndicators(stats, train) {
         </button>`;
     })
     .join("");
-  const measuredNote = score?.measured
+  const measuredNote = score?.verified
+    ? `נמדדו ${score.measured || 0} קטעים משיחות תקן זהב · ${score.improved || 0} השתפרו`
+    : score?.measured
     ? `נמדדו ${score.measured} קטעים עם תיקון משמעותי · ${score.improved || 0} השתפרו`
     : score?.message || "עוד לא נמדד המודל מול תיקונים משמעותיים.";
   host.innerHTML = `
@@ -3148,7 +3157,7 @@ function renderCorrectionIndicators(stats, train) {
     </div>
     <div class="score-actions">
       <button type="button" class="ghost-btn" data-role="measure-model" ${busy ? "disabled" : ""}>${busy ? "מודד…" : "מדוד שיפור"}</button>
-      <p class="score-note">${escapeHtml(measuredNote)}${stats?.significant_corrections ? ` · ${stats.significant_corrections} תיקונים משמעותיים בארכיון` : ""}${Array.isArray(train?.eval_calls) && train.eval_calls.length ? ` · ${train.eval_calls.length} שיחות לבדיקה אחרי אימון` : ""}</p>
+      <p class="score-note">${escapeHtml(measuredNote)}${score?.verified ? ` · ${Array.isArray(score.gold_calls) ? score.gold_calls.length : 0} שיחות שנבדקו ידנית` : ""}${!score?.verified && stats?.significant_corrections ? ` · ${stats.significant_corrections} תיקונים משמעותיים בארכיון` : ""}${Array.isArray(train?.eval_calls) && train.eval_calls.length ? ` · ${train.eval_calls.length} שיחות לבדיקה אחרי אימון` : ""}</p>
     </div>
     ${sampleHtml ? `<div class="score-samples">${sampleHtml}</div>` : ""}`;
 }
@@ -3932,6 +3941,14 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
   }
 });
 
+function paintGoldStandard(info) {
+  if (!goldStandardBtn) return;
+  const marked = !!info?.gold;
+  goldStandardBtn.disabled = !activeCallDetailId;
+  goldStandardBtn.setAttribute("aria-pressed", marked ? "true" : "false");
+  goldStandardBtn.textContent = marked ? "תקן זהב" : "סמן כתקן זהב";
+}
+
 function paintTrainEval(info) {
   if (!trainEvalBtn) return;
   if (!info && activeCallDetailId) {
@@ -3947,6 +3964,7 @@ function paintTrainEval(info) {
   trainEvalBtn.title = count
     ? `לפני התיקון: ${formatScore(score)} מתוך 100 · תורים שתוקנו ${formatScore(info?.before_score)} · ${count} תיקונים`
     : "אין תיקונים בשיחה הזו עדיין";
+  paintGoldStandard(info);
   if (callDetailRetranscribeStatus && count && !callDetailRetranscribeStatus.textContent) {
     callDetailRetranscribeStatus.textContent =
       `בנצ׳מרק לפני התיקון: ${formatScore(score)} · תורים שתוקנו ${formatScore(info?.before_score)} · ${count} תיקונים`;
@@ -4008,6 +4026,43 @@ trainEvalBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   toggleTrainEval();
+});
+
+async function toggleGoldStandard() {
+  if (!activeCallDetailId || !goldStandardBtn) return;
+  const enabled = goldStandardBtn.getAttribute("aria-pressed") !== "true";
+  goldStandardBtn.disabled = true;
+  try {
+    const res = await apiFetch(
+      `/api/admin/calls/${encodeURIComponent(activeCallDetailId)}/gold`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const info = await res.json();
+    if (activeCallDetail) activeCallDetail.train_eval = info;
+    paintTrainEval(info);
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = info.gold
+        ? "השיחה נשמרה כתקן זהב. תמלול מחדש לא ידרוס אותה, והציון יימדד מולה."
+        : "השיחה הוסרה מתקן הזהב.";
+    }
+  } catch (_) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "שמירת תקן הזהב נכשלה.";
+    }
+  } finally {
+    goldStandardBtn.disabled = !activeCallDetailId;
+  }
+}
+
+goldStandardBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  toggleGoldStandard();
 });
 compareElevenBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
