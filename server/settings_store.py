@@ -45,6 +45,7 @@ SETTINGS_GROUPS = {
         "host",
         "port",
         "voice_reply",
+        "accept_new_calls",
     ],
 }
 
@@ -69,6 +70,7 @@ def _defaults() -> dict[str, str]:
         "tts_engine": str(creds.get("tts_engine", "blue")),
         "tts_voice": str(creds.get("tts_voice", "noa")),
         "voice_reply": "1" if creds.get("voice_reply", True) else "0",
+        "accept_new_calls": "1",
         "anthropic_api_key": str(creds.get("anthropic_api_key") or os.getenv("ANTHROPIC_API_KEY") or ""),
         "gemini_api_key": str(
             creds.get("gemini_api_key")

@@ -12,7 +12,7 @@ from typing import Any, Iterable, Optional
 
 import numpy as np
 
-from server.config import ROOT, SAMPLE_RATE
+from server.config import MODEL, ROOT, SAMPLE_RATE
 from server.db import connect, row_to_dict
 from server.voice_catalog import (
     audio_path,
@@ -41,6 +41,17 @@ _FORMAT_CHARS = dict.fromkeys(map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d\u20
 def _norm_text(value: str | None) -> str:
     cleaned = (value or "").translate(_FORMAT_CHARS)
     return " ".join(cleaned.strip().split())
+
+
+_DIGIT_GAP = re.compile(r"(?<=\d)(?:[\s\-–—./]+)(?=\d)")
+_STRAY_NUMBER_DASH = re.compile(r"(^|\s)[\-–—]+(?=\d)")
+
+
+def canonical_gold_text(value: str | None) -> str:
+    """One written form for a gold sentence: digits stay digits, without separators."""
+    text = _DIGIT_GAP.sub("", _norm_text(value))
+    text = _STRAY_NUMBER_DASH.sub(r"\1", text)
+    return _norm_text(text)
 
 
 def _intervals_overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
@@ -863,12 +874,62 @@ def align_gold_words(
     return [item for item in timed if item is not None]
 
 
+def trim_window_to_gold(
+    sentence: str,
+    heard_words: list[dict[str, Any]],
+    duration: float,
+) -> tuple[float, float] | None:
+    """Cut heard speech that sits before or after the gold words.
+
+    A full rewrite often shares few words with the clip. That clip stays whole.
+    A clip is trimmed only when the gold words match a middle span and the
+    edges are extra speech.
+    """
+    from difflib import SequenceMatcher
+
+    gold = [_token_key(part) for part in canonical_gold_text(sentence).split() if _token_key(part)]
+    heard = [
+        item
+        for item in heard_words
+        if _token_key(str(item.get("text") or ""))
+    ]
+    if len(gold) < 1 or len(heard) < 2 or duration <= 0.8:
+        return None
+    heard_keys = [_token_key(str(item.get("text") or "")) for item in heard]
+    matcher = SequenceMatcher(a=gold, b=heard_keys, autojunk=False)
+    matched_gold = 0
+    matched_heard: list[int] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            continue
+        matched_gold += i2 - i1
+        matched_heard.extend(range(j1, j2))
+    need = 1 if len(gold) == 1 else max(2, (len(gold) + 1) // 2)
+    if matched_gold < need or not matched_heard:
+        return None
+    first = min(matched_heard)
+    last = max(matched_heard)
+    if first == 0 and last == len(heard) - 1:
+        return None
+    prefix = float(heard[first].get("t0") or 0.0) if first else 0.0
+    suffix_end = float(heard[last].get("t1") or heard[last].get("t0") or duration)
+    suffix = max(0.0, duration - suffix_end)
+    if prefix < 0.35 and suffix < 0.35:
+        return None
+    t0 = max(0.0, float(heard[first].get("t0") or 0.0) - 0.12)
+    t1 = min(duration, suffix_end + 0.16)
+    if t1 - t0 < 0.4 or duration - (t1 - t0) < 0.25:
+        return None
+    return t0, t1
+
+
 def _heard_words(audio: Path) -> list[dict[str, Any]]:
     try:
         from server.mlx_gpu import mlx_transcribe
 
         result = mlx_transcribe(
             str(audio),
+            path_or_hf_repo=MODEL,
             language="he",
             verbose=False,
             temperature=0.0,
@@ -997,7 +1058,7 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
     for row in _all_correction_rows(path):
         clip = (row.get("clip_path") or "").strip()
         silence = str(row.get("status") or "") == "silence"
-        sentence = "" if silence else _norm_text(row.get("after_text"))
+        sentence = "" if silence else canonical_gold_text(row.get("after_text"))
         if not clip or (not sentence and not silence):
             continue
         full = ROOT / clip if not Path(clip).is_absolute() else Path(clip)

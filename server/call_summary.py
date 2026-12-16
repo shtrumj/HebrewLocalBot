@@ -1657,7 +1657,7 @@ def _openrouter_summarize(
         "Content-Type": "application/json",
         "Accept": "application/json",
         "HTTP-Referer": os.getenv("PUBLIC_BASE_URL") or "http://127.0.0.1:8000",
-        "X-Title": "HebrewLocalBot",
+        "X-Title": "LineNote",
     }
     with httpx.Client(timeout=90.0) as client:
         response = client.post(OPENROUTER_CHAT_URL, headers=headers, json=payload)

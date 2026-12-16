@@ -111,6 +111,20 @@ body {
   border-radius: 999px;
   padding: 0.4rem 0.85rem;
 }
+.call-intake-btn {
+  border-radius: 999px;
+  padding: 0.4rem 0.85rem;
+}
+.call-intake-btn.is-paused {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: rgba(240, 164, 93, 0.12);
+}
+.call-intake-status {
+  margin: 0;
+  color: var(--warn);
+  font-size: 0.9rem;
+}
 body.role-read [data-admin-only],
 body.role-read .admin-write {
   display: none !important;

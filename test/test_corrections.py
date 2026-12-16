@@ -553,3 +553,22 @@ def test_long_gold_clip_is_split_into_whisper_windows(tmp_path: Path, monkeypatc
         )
     rows = export_training_rows(path=db)
     assert rows[0]["sentence"] == "כן."
+
+
+def test_gold_text_keeps_one_digit_form():
+    from server.corrections import canonical_gold_text, trim_window_to_gold
+
+    assert canonical_gold_text("ב -1476, נכון? לא, 334-6121") == "ב 1476, נכון? לא, 3346121"
+    heard = [
+        {"text": "אני", "t0": 0.1, "t1": 0.4},
+        {"text": "היום", "t0": 0.45, "t1": 0.8},
+        {"text": "מהבית", "t0": 0.85, "t1": 1.3},
+        {"text": "ובמחשב", "t0": 1.6, "t1": 2.2},
+        {"text": "נייד", "t0": 2.25, "t1": 2.7},
+        {"text": "שלי", "t0": 2.75, "t1": 3.1},
+    ]
+    window = trim_window_to_gold("ובמחשב נייד שלי", heard, 3.4)
+    assert window is not None
+    assert window[0] > 1.2
+    assert window[1] >= 3.1
+    assert trim_window_to_gold("משפט אחר לגמרי כאן", heard, 3.4) is None

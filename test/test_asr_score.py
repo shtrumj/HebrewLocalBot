@@ -80,6 +80,9 @@ def test_training_history_counts_clips_and_finished_runs(tmp_path: Path, monkeyp
 
 def test_match_score_rewards_the_gold_text():
     assert text_match_score("טרוט שלום", "טרוט שלום") == 100
+    assert text_match_score("334-6121", "3346121") == 100
+    assert text_match_score("שלוש שלוש ארבע שש אחת שתיים אחת", "3346121") == 100
+    assert text_match_score("יש אחת", "יש אחת") == 100
     weak = text_match_score("יאללה טלי מפגע", "טלי מסגם")
     assert weak < 88
     assert is_significant_correction("יאללה טלי מפגע מי זו", "טלי מסגם מי זו")

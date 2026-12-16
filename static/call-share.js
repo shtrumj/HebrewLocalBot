@@ -266,7 +266,7 @@ async function loadShare() {
     }
     exportBtn.disabled = !(activeTurns.length || (call.text || "").trim());
     shareStatus.textContent = "";
-    document.title = `${shareTitle.textContent} · HebrewLocalBot`;
+    document.title = `${shareTitle.textContent} · LineNote`;
     startKaraokeSync();
   } catch (err) {
     shareStatus.textContent = "לא ניתן לטעון את התמליל — ייתכן שהקישור אינו קיים.";

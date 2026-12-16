@@ -22,8 +22,61 @@ _score_lock = threading.Lock()
 _score_thread: Optional[threading.Thread] = None
 
 
+_DIGIT_WORDS = {
+    "אפס": "0",
+    "אחת": "1",
+    "אחד": "1",
+    "שתיים": "2",
+    "שתים": "2",
+    "שניים": "2",
+    "שני": "2",
+    "שלוש": "3",
+    "שלושה": "3",
+    "ארבע": "4",
+    "ארבעה": "4",
+    "חמש": "5",
+    "חמישה": "5",
+    "שש": "6",
+    "שישה": "6",
+    "שבע": "7",
+    "שבעה": "7",
+    "שמונה": "8",
+    "תשע": "9",
+    "תשעה": "9",
+}
+
+
+def fold_spoken_digits(text: str) -> str:
+    """Treat a run of spoken digit words as the same number the gold text wrote."""
+    from server.corrections import canonical_gold_text
+
+    tokens = canonical_gold_text(text).split()
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if not run:
+            return
+        beside_digits = bool(out) and out[-1][-1:].isdigit()
+        if len(run) >= 2 or beside_digits:
+            out.append("".join(_DIGIT_WORDS[word] for word in run))
+        else:
+            out.extend(run)
+        run.clear()
+
+    for token in tokens:
+        key = re.sub(r"[^\w\u0590-\u05FF]+", "", token, flags=re.UNICODE)
+        if key in _DIGIT_WORDS:
+            run.append(key)
+            continue
+        flush()
+        out.append(token)
+    flush()
+    return " ".join(out)
+
+
 def _letters(text: str) -> str:
-    cleaned = re.sub(r"[\u0591-\u05c7]", "", text or "")
+    cleaned = re.sub(r"[\u0591-\u05c7]", "", fold_spoken_digits(text))
     return re.sub(r"[^\w\u0590-\u05FF]+", "", cleaned, flags=re.UNICODE)
 
 

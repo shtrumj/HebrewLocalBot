@@ -63,6 +63,8 @@ async function apiFetch(url, options = {}) {
   return res;
 }
 
+const callIntakeBtn = document.getElementById("callIntakeBtn");
+const callIntakeStatus = document.getElementById("callIntakeStatus");
 const statsRow = document.getElementById("statsRow");
 const modelsForm = document.getElementById("modelsForm");
 const pbxForm = document.getElementById("pbxForm");
@@ -2950,6 +2952,17 @@ function renderTrainProgress(train) {
         : 0;
   const loss = progress.loss;
   const avg = progress.avg_loss;
+  const score = train?.score || {};
+  const adapterName = String(train?.active_adapter || "").split("/").pop();
+  const scoredName = String(score.adapter || "").split("/").pop();
+  const measuredHere = score.model_score != null && adapterName && scoredName === adapterName;
+  let measureLine = "";
+  if (train?.score_busy) measureLine = "המדידה של האדפטר הזה רצה עכשיו.";
+  else if (measuredHere) {
+    measureLine = `מדידת המודל: מקור ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain}. ה־loss האחרון הוא חלון הדיווח.`;
+  } else if (!busy && job.status === "done") {
+    measureLine = "המדידה של האדפטר הזה עוד לא נשמרה.";
+  }
   const title = busy ? "אימון רץ" : interrupted ? "האימון נעצר" : job.status === "error" ? "האימון נכשל" : "אימון אחרון";
   const stepLine = total
     ? `צעד ${step} מתוך ${total} · ${percent}%`
@@ -2971,6 +2984,7 @@ function renderTrainProgress(train) {
         <div class="train-progress-fill" style="width:${percent}%"></div>
       </div>
       ${details.length ? `<p class="train-progress-meta">${escapeHtml(details.join(" · "))}</p>` : ""}
+      ${measureLine ? `<p class="train-progress-meta">${escapeHtml(measureLine)}</p>` : ""}
       <pre class="train-log" dir="rtl">${escapeHtml(lines.join("\n"))}</pre>
       <div class="train-log-actions">
         <button type="button" class="ghost-btn" data-role="copy-train-log">העתק את כל לוג האימון</button>
@@ -2988,8 +3002,9 @@ function trainLogReport(train) {
     `עבודה: ${job.id || progress.job_id || ""}`,
     `מצב: ${job.status || (train?.busy ? "running" : "")}`,
     `צעדים: ${progress.step || 0} מתוך ${progress.total || 0}`,
-    progress.loss != null ? `loss אחרון: ${Number(progress.loss).toFixed(3)}` : "",
+    progress.loss != null ? `loss אחרון (חלון דיווח): ${Number(progress.loss).toFixed(3)}` : "",
     progress.avg_loss != null ? `ממוצע loss: ${Number(progress.avg_loss).toFixed(3)}` : "",
+    "הציון הוא מדידת המודל מול תיקונים ושיחת הבדיקה.",
     train?.active_adapter ? `אדפטר: ${train.active_adapter}` : "",
     job.correction_count ? `קליפים באימון: ${job.correction_count}` : "",
     "",
@@ -3001,6 +3016,11 @@ function trainLogReport(train) {
       ? `מקור ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain} · נמדדו ${score.measured || 0}`
       : score.message || "עוד לא נמדד שיפור.",
   ];
+  const adapterName = String(train?.active_adapter || "").split("/").pop();
+  const scoredName = String(score.adapter || "").split("/").pop();
+  if (score.model_score != null && adapterName && scoredName && scoredName !== adapterName) {
+    lines.push(`המדידה השמורה שייכת לאדפטר ${scoredName}.`);
+  }
   const evalCalls = Array.isArray(train?.eval_calls) ? train.eval_calls : [];
   if (evalCalls.length) lines.push(`שיחות לבדיקה אחרי אימון: ${evalCalls.join(", ")}`);
   for (const sample of Array.isArray(score.samples) ? score.samples : []) {
@@ -3525,6 +3545,64 @@ async function readApiDetail(res) {
   if (data && typeof data.reason === "string" && data.reason) return data.reason;
   return "";
 }
+
+function paintCallIntake(accepting) {
+  if (!callIntakeBtn) return;
+  const paused = !accepting;
+  callIntakeBtn.textContent = paused ? "קבל שיחות חדשות" : "אל תקבל שיחות חדשות";
+  callIntakeBtn.classList.toggle("is-paused", paused);
+  callIntakeBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+  if (callIntakeStatus) {
+    callIntakeStatus.hidden = !paused;
+    callIntakeStatus.textContent = paused
+      ? "שיחות חדשות לא מתקבלות. שיחה שכבר התחילה ממשיכה עד הסיום."
+      : "";
+  }
+}
+
+async function refreshCallIntake() {
+  if (!isAdmin() || !callIntakeBtn) return;
+  try {
+    const res = await apiFetch("/api/admin/call-intake");
+    if (!res.ok) return;
+    const data = await res.json();
+    paintCallIntake(data.accept_new_calls !== false);
+  } catch (_) {
+    /* login redirect or the server is restarting */
+  }
+}
+
+callIntakeBtn?.addEventListener("click", async () => {
+  if (!isAdmin() || !callIntakeBtn) return;
+  const acceptingNow = callIntakeBtn.getAttribute("aria-pressed") !== "true";
+  callIntakeBtn.disabled = true;
+  try {
+    const res = await apiFetch("/api/admin/call-intake", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ accept_new_calls: !acceptingNow }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (callIntakeStatus) {
+        callIntakeStatus.hidden = false;
+        callIntakeStatus.textContent =
+          res.status === 404
+            ? "השרת עוד לא טען את הכפתור. הפעל מחדש כשאין עומס."
+            : data.detail || "לא ניתן לעדכן את קבלת השיחות.";
+      }
+      return;
+    }
+    paintCallIntake(data.accept_new_calls !== false);
+  } catch (_) {
+    if (callIntakeStatus) {
+      callIntakeStatus.hidden = false;
+      callIntakeStatus.textContent = "לא ניתן לעדכן את קבלת השיחות.";
+    }
+  } finally {
+    callIntakeBtn.disabled = false;
+  }
+});
 
 async function refreshServerRestart() {
   if (!isAdmin() || restartWait || !serverRestartBtn) return;
@@ -4689,6 +4767,8 @@ if (await ensureSession()) {
     await loadExtensionAliases();
     await refreshServerRestart();
     setInterval(refreshServerRestart, 4000);
+    await refreshCallIntake();
+    setInterval(refreshCallIntake, 4000);
   }
   // Live PBX events → update "כל השיחות" without a manual refresh.
   connectAdminLiveWs();

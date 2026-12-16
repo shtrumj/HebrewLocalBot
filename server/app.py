@@ -74,7 +74,7 @@ executor = ThreadPoolExecutor(max_workers=1)
 reply_executor = ThreadPoolExecutor(max_workers=2)
 call_summary_service = CallSummaryService()
 
-app = FastAPI(title="WhisperASR Streaming", version="0.1.0")
+app = FastAPI(title="LineNote", version="0.1.0")
 
 
 def _auth_is_public(path: str) -> bool:
@@ -139,6 +139,8 @@ def _auth_needs_admin(path: str, method: str) -> bool:
     if path.startswith("/api/admin/storage") and m != "GET":
         return True
     if path.startswith("/api/admin/calls") and m != "GET":
+        return True
+    if path == "/api/admin/call-intake" and m != "GET":
         return True
     if path.startswith("/api/admin/server"):
         return True
@@ -702,6 +704,25 @@ async def admin_calls(
         limit=limit,
     )
     return {"count": len(rows), "items": rows}
+
+
+@app.get("/api/admin/call-intake")
+async def admin_call_intake_status() -> dict:
+    from server.call_intake import intake_status
+
+    return intake_status()
+
+
+class CallIntakeRequest(BaseModel):
+    accept_new_calls: bool = True
+
+
+@app.post("/api/admin/call-intake")
+async def admin_call_intake_set(body: CallIntakeRequest) -> dict:
+    from server.call_intake import set_accept_new_calls
+
+    enabled = set_accept_new_calls(body.accept_new_calls)
+    return {"ok": True, "accept_new_calls": enabled}
 
 
 @app.get("/api/admin/calls/{call_id}")

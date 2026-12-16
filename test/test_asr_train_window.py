@@ -1,12 +1,52 @@
 from pathlib import Path
 
 from server.asr_train.train import (
+    TRAIN_PASSES,
     WHISPER_MAX_AUDIO_SECONDS,
     WHISPER_MAX_TEXT_TOKENS,
+    _ClipTrace,
     _persist_lora_adapter,
+    format_hard_step,
     gold_clip_fits,
+    lora_train_steps,
     sample_fits_whisper,
 )
+
+
+def test_train_steps_follow_four_passes():
+    assert TRAIN_PASSES == 4
+    # One step sees 4 clips, so 4 passes over 244 clips is 244 steps.
+    assert lora_train_steps(244) == 244
+    assert lora_train_steps(245) == 248
+    assert lora_train_steps(5) == 20
+
+
+def test_hard_step_names_the_four_clips_after_the_first_pass():
+    seen: list[list[dict]] = []
+
+    class _Inner:
+        def __call__(self, samples):
+            seen.append(samples)
+            return {"ok": True}
+
+    trace = _ClipTrace(_Inner(), width=4, quiet_until=2)
+    clips = [
+        {"id": str(index), "call_id": f"call-{index}", "sentence": f"משפט {index} " * 12}
+        for index in range(4)
+    ]
+    assert trace(clips) == {"ok": True}
+    assert trace.note_loss(2.4, step=2) is None
+    detail = trace.note_loss(2.4, step=3)
+    assert detail is not None
+    assert "call-0" in detail
+    assert "call-3" in detail
+    assert "אחד או יותר לא תואם" in detail
+    trace.note_loss(2.1, step=4)
+    summary = trace.summary_lines()
+    assert summary
+    assert "call-0" in summary[1]
+    assert "2 פעמים" in summary[1]
+    assert "loss 2.40" in format_hard_step(2.4, trace.recent)
 
 
 def test_long_gold_clip_is_outside_whisper_window():

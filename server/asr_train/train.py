@@ -10,22 +10,40 @@ from typing import Any, Optional
 
 from server.config import MODEL, ROOT
 from server.corrections import (
+    canonical_gold_text,
     correction_stats,
     create_train_job,
     export_training_rows,
     mark_corrections_used,
+    trim_window_to_gold,
     update_train_job,
+    _heard_words,
+    _wav_seconds,
 )
 
 logger = logging.getLogger(__name__)
 
 ADAPTERS_ROOT = ROOT / "data" / "asr_adapters"
+TRAIN_PASSES = 4
+TRAIN_BATCH_SIZE = 1
+TRAIN_GRAD_ACCUM = 4
+TRAIN_LR = 1e-5
+# A step loss above this, after the first pass, names the four clips in that step.
+HIGH_STEP_LOSS = 1.5
 # Whisper's text decoder is 448 positions, and a few are used by the
 # start-of-transcript / language / task prefix. Audio context is 30 seconds.
 WHISPER_MAX_TEXT_TOKENS = 440
 WHISPER_MAX_AUDIO_SECONDS = 30.0
 _train_lock = threading.Lock()
 _train_thread: Optional[threading.Thread] = None
+
+
+def lora_train_steps(n_clips: int) -> int:
+    """Four passes over the clips. One optimizer step already sees four clips."""
+    clips = max(0, int(n_clips))
+    per_step = max(1, TRAIN_BATCH_SIZE * TRAIN_GRAD_ACCUM)
+    per_pass = max(1, (clips + per_step - 1) // per_step)
+    return max(20, TRAIN_PASSES * per_pass)
 
 
 def gold_clip_fits(n_tokens: int, seconds: float, *, silence: bool = False) -> bool:
@@ -213,6 +231,71 @@ def _persist_lora_adapter(model: Any, out_dir: Path) -> None:
         logger.exception("adapter save_pretrained failed; keeping trainer output_dir")
 
 
+def clip_label(sample: dict[str, Any]) -> dict[str, str]:
+    sentence = " ".join(str(sample.get("sentence") or "").split())
+    if len(sentence) > 48:
+        sentence = sentence[:47] + "…"
+    if not sentence:
+        sentence = "(שקט)"
+    return {
+        "id": str(sample.get("id") or ""),
+        "call_id": str(sample.get("call_id") or ""),
+        "sentence": sentence,
+    }
+
+
+def format_hard_step(loss: float, clips: list[dict[str, str]]) -> str:
+    shown = " | ".join(
+        f"{clip.get('call_id') or clip.get('id') or '?'} «{clip.get('sentence') or ''}»"
+        for clip in clips
+    )
+    return (
+        f"loss {loss:.3f} · ממוצע של {len(clips)} קליפים, אחד או יותר לא תואם את השמע: {shown}"
+    )
+
+
+class _ClipTrace:
+    """Remember the clips in the current optimizer step and which ones stay hard."""
+
+    def __init__(self, inner: Any, *, width: int, quiet_until: int) -> None:
+        self.inner = inner
+        self.width = max(1, int(width))
+        self.quiet_until = max(0, int(quiet_until))
+        self.recent: list[dict[str, str]] = []
+        self.hard: dict[str, dict[str, Any]] = {}
+
+    def __call__(self, samples: Any) -> Any:
+        batch = samples if isinstance(samples, list) else [samples]
+        labeled = [clip_label(sample) for sample in batch if isinstance(sample, dict)]
+        self.recent.extend(labeled)
+        self.recent = self.recent[-self.width :]
+        return self.inner(samples)
+
+    def note_loss(self, loss: float, step: int) -> str | None:
+        if step <= self.quiet_until or float(loss) < HIGH_STEP_LOSS or not self.recent:
+            return None
+        for clip in self.recent:
+            key = clip["id"] or f"{clip['call_id']}|{clip['sentence']}"
+            row = self.hard.setdefault(key, {**clip, "hits": 0, "loss": 0.0})
+            row["hits"] = int(row["hits"]) + 1
+            row["loss"] = max(float(row["loss"]), float(loss))
+        return format_hard_step(loss, list(self.recent))
+
+    def summary_lines(self) -> list[str]:
+        repeats = [row for row in self.hard.values() if int(row["hits"]) >= 2]
+        repeats.sort(key=lambda row: (-int(row["hits"]), -float(row["loss"])))
+        if not repeats:
+            return []
+        lines = [
+            "קליפים שחזרו עם loss גבוה ביותר מפעם אחת. כדאי לבדוק שהשמע תואם למשפט:"
+        ]
+        for row in repeats[:12]:
+            lines.append(
+                f"{row['call_id']} · {row['hits']} פעמים · loss {float(row['loss']):.2f} · «{row['sentence']}»"
+            )
+        return lines
+
+
 def _train_with_progress(trainer: Any, *, job_id: str) -> None:
     """Mirror the trainer's step counter into the admin progress log."""
     import tqdm as tqdm_module
@@ -228,13 +311,6 @@ def _train_with_progress(trainer: Any, *, job_id: str) -> None:
             result = super().update(n)
             if not str(getattr(self, "desc", "") or "").startswith("Training"):
                 return result
-            note_train_step(
-                job_id=job_id,
-                step=int(self.n or 0),
-                total=int(self.total or 0),
-                loss=last_loss["loss"],
-                avg_loss=last_loss["avg"],
-            )
             if int(self.n or 0) == 1 or int(self.n or 0) % 5 == 0:
                 update_train_job(
                     job_id,
@@ -252,18 +328,34 @@ def _train_with_progress(trainer: Any, *, job_id: str) -> None:
             result = super().set_postfix(ordered_dict, refresh=refresh, **kwargs)
             if not str(getattr(self, "desc", "") or "").startswith("Training"):
                 return result
+            step = int(self.n or 0)
             note_train_step(
                 job_id=job_id,
-                step=int(self.n or 0),
+                step=step,
                 total=int(self.total or 0),
                 loss=last_loss["loss"],
                 avg_loss=last_loss["avg"],
             )
+            trace = getattr(trainer, "clip_trace", None)
+            if trace is not None and last_loss["loss"] is not None:
+                detail = trace.note_loss(float(last_loss["loss"]), step)
+                if detail:
+                    from server.asr_train.progress import note_train_message
+
+                    note_train_message(detail, job_id=job_id)
+                    logger.info("ASR hard step %s %s", step, detail)
             return result
 
     tqdm_module.tqdm = _ProgressBar
     try:
         trainer.train()
+        trace = getattr(trainer, "clip_trace", None)
+        if trace is not None:
+            from server.asr_train.progress import note_train_message
+
+            for line in trace.summary_lines():
+                note_train_message(line, job_id=job_id)
+                logger.info("ASR hard clips %s", line)
     finally:
         tqdm_module.tqdm = original
 
@@ -280,8 +372,38 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     from server.asr_train.progress import note_train_message
 
-    note_train_message(f"טוען מודל בסיס · {len(rows)} דגימות", job_id=job_id)
-    update_train_job(job_id, progress=f"טוען מודל בסיס ({len(rows)} דגימות)…")
+    note_train_message(f"מיישר קליפים לטקסט הזהב · {len(rows)} דגימות", job_id=job_id)
+    update_train_job(job_id, progress=f"מיישר קליפים ({len(rows)} דגימות)…")
+
+    aligned_rows: list[dict[str, Any]] = []
+    trimmed = 0
+    for index, row in enumerate(rows, start=1):
+        item = dict(row)
+        silence = bool(item.get("silence"))
+        sentence = "" if silence else canonical_gold_text(item.get("sentence"))
+        item["sentence"] = sentence
+        if not silence and sentence:
+            try:
+                audio_path = Path(str(item.get("audio") or ""))
+                heard = _heard_words(audio_path)
+                window = trim_window_to_gold(sentence, heard, _wav_seconds(audio_path))
+            except Exception:
+                logger.debug("gold clip alignment failed for %s", item.get("audio"), exc_info=True)
+                window = None
+            if window:
+                item["trim"] = window
+                trimmed += 1
+        aligned_rows.append(item)
+        if index == 1 or index == len(rows) or index % 10 == 0:
+            note_train_message(
+                f"מיישר קליפ {index} מתוך {len(rows)}",
+                job_id=job_id,
+            )
+    if trimmed:
+        note_train_message(f"יושרו {trimmed} קליפים לטקסט הזהב", job_id=job_id)
+
+    note_train_message(f"טוען מודל בסיס · {len(aligned_rows)} דגימות", job_id=job_id)
+    update_train_job(job_id, progress=f"טוען מודל בסיס ({len(aligned_rows)} דגימות)…")
 
     base = MODEL
     model, processor = FastSTTModel.from_pretrained(base)
@@ -298,13 +420,19 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     train_data: list[dict[str, Any]] = []
     skipped = 0
     too_long = 0
-    for row in rows:
+    for row in aligned_rows:
         try:
             waveform = _load_train_audio(row["audio"])
         except Exception:
             skipped += 1
             logger.warning("skip bad gold clip %s", row.get("audio"), exc_info=True)
             continue
+        window = row.get("trim")
+        if isinstance(window, tuple) and len(window) == 2:
+            i0 = max(0, int(float(window[0]) * 16_000))
+            i1 = min(int(waveform.size), int(float(window[1]) * 16_000))
+            if i1 - i0 >= 1600:
+                waveform = waveform[i0:i1]
         seconds = float(waveform.size) / 16_000.0
         n_tokens = _transcript_token_count(tokenizer, str(row.get("sentence") or ""))
         if not gold_clip_fits(
@@ -322,6 +450,8 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
             {
                 "audio": {"array": waveform, "sampling_rate": 16_000},
                 "sentence": row["sentence"],
+                "call_id": str(row.get("call_id") or ""),
+                "id": str(row.get("id") or ""),
             }
         )
     if len(train_data) < 5:
@@ -336,17 +466,26 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
             "ASR train skipped unreadable=%s too_long=%s", skipped, too_long
         )
 
-    collator = STTDataCollator(
-        model=model,
-        processor=processor,
-        language="he",
-        task="transcribe",
-        audio_column="audio",
-        text_column="sentence",
+    steps = lora_train_steps(len(train_data))
+    trace = _ClipTrace(
+        STTDataCollator(
+            model=model,
+            processor=processor,
+            language="he",
+            task="transcribe",
+            audio_column="audio",
+            text_column="sentence",
+        ),
+        width=TRAIN_GRAD_ACCUM,
+        quiet_until=max(1, (len(train_data) + TRAIN_GRAD_ACCUM - 1) // TRAIN_GRAD_ACCUM),
     )
-    steps = max(20, min(200, len(train_data) * 2))
     skipped_note = f" · בלי {too_long} קטעים ארוכים" if too_long else ""
-    ready = f"מאמן LoRA · {len(train_data)} קטעים · {steps} צעדים{skipped_note}"
+    ready = (
+        f"מאמן LoRA · {len(train_data)} קטעים · {TRAIN_PASSES} מעברים · "
+        f"{steps} צעדים{skipped_note}. "
+        "כל loss הוא ממוצע של 4 קליפים ונרשם בכל צעד. "
+        "מעל 1.5 אחרי המעבר הראשון יופיעו ארבעת הקליפים."
+    )
     note_train_message(ready, job_id=job_id)
     update_train_job(
         job_id,
@@ -355,21 +494,22 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     trainer = STTSFTTrainer(
         model=model,
         processor=processor,
-        data_collator=collator,
+        data_collator=trace,
         train_dataset=train_data,
         args=STTSFTConfig(
             output_dir=str(out_dir),
-            per_device_train_batch_size=1,
-            gradient_accumulation_steps=4,
-            learning_rate=1e-5,
+            per_device_train_batch_size=TRAIN_BATCH_SIZE,
+            gradient_accumulation_steps=TRAIN_GRAD_ACCUM,
+            learning_rate=TRAIN_LR,
             max_steps=steps,
             warmup_steps=max(2, steps // 10),
-            logging_steps=5,
+            logging_steps=1,
             weight_decay=0.01,
             language="he",
             sample_rate=16_000,
         ),
     )
+    trainer.clip_trace = trace
     _train_with_progress(trainer, job_id=job_id)
     # The trainer already writes <job>/adapters/. save_pretrained lives on the
     # loaded model, not on the FastSTTModel class.

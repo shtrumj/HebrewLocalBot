@@ -473,6 +473,7 @@ class CallSummaryService:
         self._speaker_split_inflight: set[str] = set()
         self._speaker_split_by_call: dict[str, asyncio.Lock] = {}
         self._live_by_channel: dict[str, Any] = {}
+        self._accepted_recordings: set[str] = set()
         self._live_by_uniqueid: dict[str, str] = {}
         self._live_by_linkedid: dict[str, str] = {}
         self._live_ext_peer: dict[str, str] = {}
@@ -737,6 +738,12 @@ class CallSummaryService:
 
         if self.ami is None:
             return
+        from server.call_intake import accept_new_calls
+
+        if not accept_new_calls():
+            channel = event.get(channel_key) or event.get("Channel") or ""
+            logger.info("skip new call %s; intake paused", channel or "?")
+            return
         channel = event.get(channel_key) or event.get("Channel") or ""
         if not is_monitorable_channel(channel):
             return
@@ -882,6 +889,9 @@ class CallSummaryService:
             language=self.config.get("summary_language", "he"),
         )
         self._live_by_channel[channel] = streamer
+        self._accepted_recordings.add(safe_id)
+        if uniqueid:
+            self._accepted_recordings.add(uniqueid)
         self._live_by_uniqueid[uniqueid] = channel
         if linkedid:
             self._live_by_linkedid[linkedid] = channel
@@ -1467,6 +1477,10 @@ class CallSummaryService:
                 for s in self._live_by_channel.values()
             ):
                 continue
+            from server.call_intake import accept_new_calls
+
+            if not accept_new_calls() and not self._recording_was_accepted(path):
+                continue
             async with self._lock:
                 if key in self._seen_files:
                     continue
@@ -1493,6 +1507,10 @@ class CallSummaryService:
                 except Exception:
                     self._seen_files.discard(key)
                     logger.exception("failed summarizing %s", path)
+
+    def _recording_was_accepted(self, path: Path) -> bool:
+        name = path.name
+        return any(key and key in name for key in self._accepted_recordings)
 
     def snapshot(self) -> dict[str, Any]:
         ami_status = self.ami.status if self.ami is not None else self.status

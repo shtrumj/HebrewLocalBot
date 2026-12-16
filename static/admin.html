@@ -3,19 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HebrewLocalBot — ניהול</title>
+    <title>LineNote — ניהול</title>
     <meta name="theme-color" content="#0f1c1a" />
-    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-    <link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32" />
-    <link rel="icon" href="/static/favicon-16.png" type="image/png" sizes="16x16" />
-    <link rel="apple-touch-icon" href="/static/favicon-192.png" />
+    <link rel="icon" href="/static/favicon.svg?v=2" type="image/svg+xml" />
+    <link rel="icon" href="/static/favicon-32.png?v=2" type="image/png" sizes="32x32" />
+    <link rel="icon" href="/static/favicon-16.png?v=2" type="image/png" sizes="16x16" />
+    <link rel="apple-touch-icon" href="/static/favicon-192.png?v=2" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=54" />
+    <link rel="stylesheet" href="/static/admin.css?v=57" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -23,7 +23,7 @@
       <div class="admin-chrome">
         <header class="admin-top">
           <div>
-            <p class="brand-mark">HebrewLocalBot</p>
+            <p class="brand-mark">LineNote</p>
             <h1>מרכז ניהול שיחות ו-CRM</h1>
           </div>
           <nav class="top-links" aria-label="ניווט ראשי">
@@ -101,8 +101,10 @@
             <button id="summarizeAllBtn" class="primary-btn admin-write" type="button" title="Qwen4 via OpenRouter · 3 שורות · נפילה ל-Gemini">
               סכם הכל (Qwen)
             </button>
+            <button id="callIntakeBtn" class="ghost-btn call-intake-btn admin-write" type="button">אל תקבל שיחות חדשות</button>
           </div>
         </header>
+        <p id="callIntakeStatus" class="call-intake-status admin-write" role="status" aria-live="polite" hidden></p>
         <p id="summarizeAllStatus" class="call-dialog-meta" aria-live="polite"></p>
         <form id="callsSearch" class="search-bar calls-search" aria-label="חיפוש שיחות">
           <input name="q" type="search" placeholder="חיפוש חופשי · תמליל / נושא / טלפון חיצוני" />
@@ -390,6 +392,6 @@
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=87" type="module"></script>
+    <script src="/static/admin.js?v=90" type="module"></script>
   </body>
 </html>

@@ -23,7 +23,7 @@ def test_index_served():
     client = TestClient(app)
     response = client.get("/")
     assert response.status_code == 200
-    assert "WhisperASR" in response.text
+    assert "LineNote" in response.text
 
 
 def test_load_credentials_matches_file(credentials):
