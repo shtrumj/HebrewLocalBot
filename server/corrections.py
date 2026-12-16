@@ -294,7 +294,9 @@ def apply_correction(
         if " ".join(str(term or "").split())
     }
 
-    segments = load_segments(call_id)
+    from server.voice_catalog import ensure_split_segments, split_long_segments
+
+    segments = ensure_split_segments(call_id)
     before = ""
     if segment_index is not None and 0 <= segment_index < len(segments):
         target = segments[segment_index]
@@ -368,6 +370,7 @@ def apply_correction(
     before = _norm_text(before)
     after = _norm_text(after)
 
+    segments = split_long_segments(segments)
     save_segments(call_id, segments)
     man = load_manifest(call_id)
     text_out = _rebuild_text(segments)
@@ -420,7 +423,7 @@ def apply_correction(
         if before == after and confirmed:
             return {
                 "correction": {},
-                "segments": segments,
+                "segments": split_long_segments(segments),
                 "text": text_out,
                 "speakers": speakers,
                 "audio": man.get("audio") or {},
@@ -434,7 +437,7 @@ def apply_correction(
                 if _norm_text(item.get("after_text")) == after:
                     return {
                         "correction": item,
-                        "segments": segments,
+                        "segments": split_long_segments(segments),
                         "text": text_out,
                         "speakers": speakers,
                         "audio": man.get("audio") or {},
@@ -478,12 +481,95 @@ def apply_correction(
 
     return {
         "correction": row_to_dict(row) or {},
-        "segments": segments,
+        "segments": split_long_segments(segments),
         "text": text_out,
         "speakers": speakers,
         "audio": man.get("audio") or {},
         "manifest": man,
         "deduped": False,
+    }
+
+
+def reassign_turn_speaker(
+    call_id: str,
+    *,
+    t0: float,
+    t1: float,
+    from_speaker: str,
+    speaker: str,
+) -> dict[str, Any]:
+    """Move one review turn to the other speaker without rewriting its window.
+
+    A neighboring line that only grazes this window stays where it is.
+    """
+    from server.voice_catalog import ensure_split_segments, split_long_segments
+
+    source = (from_speaker or "").strip().lower()
+    target = (speaker or "").strip().lower()
+    if source not in {"caller", "agent"} or target not in {"caller", "agent"}:
+        raise ValueError("speaker must be caller or agent")
+    if source == target:
+        raise ValueError("speaker is unchanged")
+    t0_f = float(t0)
+    t1_f = float(t1) if float(t1) > t0_f else t0_f + 0.2
+    segments = ensure_split_segments(call_id)
+    changed = 0
+    for seg in segments:
+        if str(seg.get("speaker") or "") != source:
+            continue
+        s0 = float(seg.get("t0") or 0.0)
+        s1 = float(seg.get("t1") or s0)
+        overlap = min(s1, t1_f) - max(s0, t0_f)
+        duration = max(0.05, s1 - s0)
+        mid = (s0 + s1) / 2.0
+        inside = t0_f - 0.02 <= mid <= t1_f + 0.02
+        if inside or overlap / duration >= 0.6:
+            seg["speaker"] = target
+            seg["source"] = "correction"
+            changed += 1
+    if not changed:
+        raise ValueError("turn not found")
+    segments.sort(key=lambda seg: (float(seg.get("t0") or 0.0), str(seg.get("speaker") or "")))
+    segments = split_long_segments(segments)
+    save_segments(call_id, segments)
+    man = load_manifest(call_id)
+    text_out = _rebuild_text(segments)
+    speakers = sorted({str(seg.get("speaker")) for seg in segments if seg.get("speaker")})
+    man = {**man, "text": text_out, "speakers": speakers, "corrected_at": _now()}
+    save_manifest(call_id, man)
+    try:
+        from server.crm import save_analyzed_call
+
+        kept_summary = ""
+        with connect() as conn:
+            existing = conn.execute(
+                "SELECT summary FROM calls WHERE id = ?", (call_id,)
+            ).fetchone()
+            if existing is not None:
+                kept_summary = str(existing["summary"] or "")
+        save_analyzed_call(
+            call_id=call_id,
+            started_at=man.get("started_at") or _now(),
+            ended_at=_now(),
+            extension=man.get("connected_line") or "",
+            source_phone=man.get("caller") or man.get("source_phone") or "",
+            channel=man.get("channel") or "",
+            uniqueid=man.get("uniqueid") or call_id,
+            transcript=text_out,
+            summary=kept_summary,
+            language="he",
+            speakers=speakers,
+            audio=man.get("audio") or {},
+            segments=segments,
+        )
+    except Exception:
+        logger.debug("CRM update after speaker reassignment failed", exc_info=True)
+    return {
+        "segments": segments,
+        "text": text_out,
+        "speakers": speakers,
+        "audio": man.get("audio") or {},
+        "manifest": man,
     }
 
 
@@ -585,7 +671,9 @@ def update_correction_text(
     item["after_text"] = after
     if not call_id or previous == after:
         return item
-    segments = load_segments(call_id)
+    from server.voice_catalog import ensure_split_segments, split_long_segments
+
+    segments = ensure_split_segments(call_id)
     replaced = False
     kept: list[dict[str, Any]] = []
     for seg in segments:
@@ -603,6 +691,7 @@ def update_correction_text(
         kept.append(seg)
     if not replaced:
         return item
+    kept = split_long_segments(kept)
     save_segments(call_id, kept)
     text_out = _rebuild_text(kept)
     man = load_manifest(call_id)
@@ -753,6 +842,11 @@ def align_gold_words(
                 "t1": float(src.get("t1") or src.get("t0") or 0.0),
             }
     duration = _wav_seconds(audio)
+    for index, item in enumerate(timed):
+        if item is None:
+            continue
+        if float(item["t1"]) - float(item["t0"]) > 3.0:
+            timed[index] = None
     known = [index for index, item in enumerate(timed) if item is not None]
     if not known:
         return []
@@ -800,6 +894,60 @@ def _heard_words(audio: Path) -> list[dict[str, Any]]:
     return words
 
 
+def _gold_groups(timed: list[dict[str, Any]], max_seconds: float) -> list[list[dict[str, Any]]]:
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for word in timed:
+        if current and float(word["t1"]) - float(current[0]["t0"]) > max_seconds:
+            groups.append(current)
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _groups_fit_whisper(groups: list[list[dict[str, Any]]], seconds: float) -> bool:
+    if not groups:
+        return False
+    for group in groups:
+        t0 = max(0.0, float(group[0]["t0"]) - 0.05)
+        t1 = min(seconds, float(group[-1]["t1"]) + 0.08)
+        duration = t1 - t0
+        if duration < 0.4 or duration > 30.0:
+            return False
+        if len(group) / duration > 4.5:
+            return False
+    return True
+
+
+def _proportional_gold_groups(
+    sentence: str, seconds: float, max_seconds: float
+) -> list[list[dict[str, Any]]]:
+    words = [part for part in _norm_text(sentence).split() if part]
+    if not words or seconds <= 0:
+        return []
+    count = max(1, int((seconds + max_seconds - 0.01) // max_seconds))
+    groups: list[list[dict[str, Any]]] = []
+    for index in range(count):
+        start = int(round(index * len(words) / count))
+        end = int(round((index + 1) * len(words) / count))
+        piece = words[start:end]
+        if not piece:
+            continue
+        t0 = seconds * index / count
+        t1 = seconds * (index + 1) / count
+        step = (t1 - t0) / len(piece)
+        groups.append(
+            [
+                {"text": word, "t0": t0 + offset * step, "t1": t0 + (offset + 1) * step}
+                for offset, word in enumerate(piece)
+            ]
+        )
+    return groups
+
+
 def split_gold_for_whisper(
     row: dict[str, Any],
     *,
@@ -813,21 +961,12 @@ def split_gold_for_whisper(
     if seconds <= 30.0 or not sentence or not audio.exists():
         return [row]
     timed = align_gold_words(audio, sentence, heard_words=heard_words)
-    if not timed:
+    groups = _gold_groups(timed, max_seconds) if timed else []
+    if not _groups_fit_whisper(groups, seconds):
+        groups = _proportional_gold_groups(sentence, seconds, max_seconds)
+    if not groups:
         logger.warning("long gold clip was not aligned, skipped %s", audio)
         return []
-    groups: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = []
-    for word in timed:
-        if current and float(word["t1"]) - float(current[0]["t0"]) > max_seconds:
-            groups.append(current)
-            current = [word]
-        else:
-            current.append(word)
-    if current:
-        groups.append(current)
-    if len(groups) <= 1 and seconds <= 30.0:
-        return [row]
     split_dir = gold_dir() / "splits"
     split_dir.mkdir(parents=True, exist_ok=True)
     samples, rate = read_wav_f32(audio)

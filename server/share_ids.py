@@ -192,7 +192,9 @@ def public_call_payload(call_id: str, path: Path | None = None) -> Optional[dict
     share_uuid = ensure_call_share_uuid(call_id, path=path)
     row = get_call(call_id, path=path)
     man = load_manifest(call_id) or {}
-    segs = load_segments(call_id)
+    from server.voice_catalog import ensure_split_segments
+
+    segs = ensure_split_segments(call_id)
     if row is None and not segs and not man:
         return None
 

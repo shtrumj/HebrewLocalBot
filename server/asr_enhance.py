@@ -1214,15 +1214,46 @@ def _bert_available() -> bool:
         return False
 
 
+def _bert_device_name() -> str:
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
 @lru_cache(maxsize=1)
 def _load_alephbert():
+    import torch
     from transformers import AutoModelForMaskedLM, AutoTokenizer
 
     model_id = "onlplab/alephbert-base"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForMaskedLM.from_pretrained(model_id)
+    device = _bert_device_name()
+    try:
+        model.to(device)
+    except Exception:
+        logger.info("AlephBERT could not move to %s; using CPU", device)
+        device = "cpu"
+        model.to(device)
     model.eval()
+    logger.info("AlephBERT ready on %s", "GPU" if device == "mps" else "CPU")
     return tokenizer, model
+
+
+def _bert_logits(model, encoded):
+    """Run one masked forward on the model device and return CPU logits."""
+    import torch
+
+    device = next(model.parameters()).device
+    moved = {key: value.to(device) for key, value in encoded.items()}
+    with torch.no_grad():
+        logits = model(**moved).logits
+    return logits.detach().to("cpu")
 
 
 def _lexicon_norms(lexicon: Iterable[str]) -> set[str]:
@@ -1439,8 +1470,6 @@ def contextual_neighbor_polish(
     if not left and not right and len(text) < 8:
         return text
     try:
-        import torch
-
         tokenizer, model = _load_alephbert()
     except Exception:
         logger.info("Hebrew BERT model not cached/available; skipping context polish")
@@ -1467,8 +1496,7 @@ def contextual_neighbor_polish(
         )
         window = [part for part in window if part]
         encoded = tokenizer(" ".join(window), return_tensors="pt")
-        with torch.no_grad():
-            logits = model(**encoded).logits
+        logits = _bert_logits(model, encoded)
         mask_index = (encoded.input_ids == tokenizer.mask_token_id)[0].nonzero(
             as_tuple=True
         )[0]
@@ -2709,8 +2737,7 @@ def _bert_loose_score(
     encoded = tokenizer(
         " ".join(window), return_tensors="pt", truncation=True, max_length=256
     )
-    with torch.no_grad():
-        logits = model(**encoded).logits
+    logits = _bert_logits(model, encoded)
     mask_index = (encoded.input_ids == tokenizer.mask_token_id)[0].nonzero(
         as_tuple=True
     )[0]
@@ -3224,8 +3251,7 @@ def bert_contextual_polish(
         masked = list(out)
         masked[i] = tokenizer.mask_token or "[MASK]"
         encoded = tokenizer(" ".join(masked), return_tensors="pt")
-        with torch.no_grad():
-            logits = model(**encoded).logits
+        logits = _bert_logits(model, encoded)
         mask_index = (encoded.input_ids == tokenizer.mask_token_id)[0].nonzero(
             as_tuple=True
         )[0]

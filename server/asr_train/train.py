@@ -51,6 +51,22 @@ def training_busy() -> bool:
     return _train_thread is not None and _train_thread.is_alive()
 
 
+def _score_after_train() -> None:
+    """Measure the new adapter after the training thread has released the GPU."""
+    import time
+
+    for _ in range(50):
+        if not training_busy():
+            break
+        time.sleep(0.2)
+    try:
+        from server.asr_score import start_score_job
+
+        start_score_job()
+    except Exception:
+        logger.exception("ASR score after training did not start")
+
+
 def _live_call_active() -> bool:
     try:
         from server.live_calls import live_hub
@@ -83,6 +99,9 @@ def start_train_job() -> dict[str, Any]:
 
     def runner() -> None:
         try:
+            from server.asr_train.progress import note_train_message, reset_train_progress
+
+            reset_train_progress(job_id, "טוען נתונים…")
             update_train_job(job_id, status="running", progress="טוען נתונים…")
             adapter_dir = _run_lora(rows, job_id=job_id)
             rel = str(adapter_dir.relative_to(ROOT))
@@ -90,20 +109,23 @@ def start_train_job() -> dict[str, Any]:
 
             set_active_adapter(str(adapter_dir))
             mark_corrections_used(rel)
+            note_train_message("האימון הסתיים והאדפטר נשמר.", job_id=job_id)
             update_train_job(
                 job_id,
                 status="done",
                 progress="הסתיים",
                 adapter_path=rel,
             )
-            try:
-                from server.asr_score import start_score_job
-
-                start_score_job()
-            except Exception:
-                logger.exception("ASR score after training did not start")
+            threading.Thread(
+                target=_score_after_train,
+                name="asr-score-after-train",
+                daemon=True,
+            ).start()
         except Exception as exc:
             logger.exception("ASR LoRA train failed")
+            from server.asr_train.progress import note_train_message
+
+            note_train_message(f"האימון נכשל: {exc}", job_id=job_id)
             update_train_job(
                 job_id,
                 status="error",
@@ -191,6 +213,61 @@ def _persist_lora_adapter(model: Any, out_dir: Path) -> None:
         logger.exception("adapter save_pretrained failed; keeping trainer output_dir")
 
 
+def _train_with_progress(trainer: Any, *, job_id: str) -> None:
+    """Mirror the trainer's step counter into the admin progress log."""
+    import tqdm as tqdm_module
+
+    from server.asr_train.progress import note_train_step
+    from server.corrections import update_train_job
+
+    original = tqdm_module.tqdm
+    last_loss: dict[str, float | None] = {"loss": None, "avg": None}
+
+    class _ProgressBar(original):
+        def update(self, n=1):
+            result = super().update(n)
+            if not str(getattr(self, "desc", "") or "").startswith("Training"):
+                return result
+            note_train_step(
+                job_id=job_id,
+                step=int(self.n or 0),
+                total=int(self.total or 0),
+                loss=last_loss["loss"],
+                avg_loss=last_loss["avg"],
+            )
+            if int(self.n or 0) == 1 or int(self.n or 0) % 5 == 0:
+                update_train_job(
+                    job_id,
+                    progress=f"צעד {int(self.n or 0)} מתוך {int(self.total or 0)}",
+                )
+            return result
+
+        def set_postfix(self, ordered_dict=None, refresh=True, **kwargs):
+            values = dict(ordered_dict or {})
+            values.update(kwargs)
+            if values.get("loss") is not None:
+                last_loss["loss"] = float(values["loss"])
+            if values.get("avg_loss") is not None:
+                last_loss["avg"] = float(values["avg_loss"])
+            result = super().set_postfix(ordered_dict, refresh=refresh, **kwargs)
+            if not str(getattr(self, "desc", "") or "").startswith("Training"):
+                return result
+            note_train_step(
+                job_id=job_id,
+                step=int(self.n or 0),
+                total=int(self.total or 0),
+                loss=last_loss["loss"],
+                avg_loss=last_loss["avg"],
+            )
+            return result
+
+    tqdm_module.tqdm = _ProgressBar
+    try:
+        trainer.train()
+    finally:
+        tqdm_module.tqdm = original
+
+
 def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     try:
         from mlx_tune import FastSTTModel, STTDataCollator, STTSFTConfig, STTSFTTrainer
@@ -201,6 +278,9 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
 
     out_dir = ADAPTERS_ROOT / _now_stamp()
     out_dir.mkdir(parents=True, exist_ok=True)
+    from server.asr_train.progress import note_train_message
+
+    note_train_message(f"טוען מודל בסיס · {len(rows)} דגימות", job_id=job_id)
     update_train_job(job_id, progress=f"טוען מודל בסיס ({len(rows)} דגימות)…")
 
     base = MODEL
@@ -266,9 +346,11 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
     )
     steps = max(20, min(200, len(train_data) * 2))
     skipped_note = f" · בלי {too_long} קטעים ארוכים" if too_long else ""
+    ready = f"מאמן LoRA · {len(train_data)} קטעים · {steps} צעדים{skipped_note}"
+    note_train_message(ready, job_id=job_id)
     update_train_job(
         job_id,
-        progress=f"מאמן LoRA · {len(train_data)} קטעים · {steps} צעדים{skipped_note}…",
+        progress=f"{ready}…",
     )
     trainer = STTSFTTrainer(
         model=model,
@@ -288,7 +370,7 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str) -> Path:
             sample_rate=16_000,
         ),
     )
-    trainer.train()
+    _train_with_progress(trainer, job_id=job_id)
     # The trainer already writes <job>/adapters/. save_pretrained lives on the
     # loaded model, not on the FastSTTModel class.
     _persist_lora_adapter(model, out_dir)

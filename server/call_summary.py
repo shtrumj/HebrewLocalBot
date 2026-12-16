@@ -1296,6 +1296,9 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     if not text:
         raise RuntimeError("retranscribe produced empty transcript")
 
+    from server.voice_catalog import split_long_segments
+
+    segments = split_long_segments(segments)
     save_segments(call_id, segments)
     speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
     # Re-read so a concurrent collapse_saved_bridge `duplicate_of` is preserved.

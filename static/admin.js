@@ -76,6 +76,61 @@ const lexiconResults = document.getElementById("lexiconResults");
 const lexiconMsg = document.getElementById("lexiconMsg");
 const correctionsResults = document.getElementById("correctionsResults");
 const correctionsMsg = document.getElementById("correctionsMsg");
+
+function apiDetailText(raw, fallback = "") {
+  const text = String(raw || "").trim();
+  if (!text) return fallback;
+  try {
+    const data = JSON.parse(text);
+    if (typeof data?.detail === "string" && data.detail.trim()) return data.detail.trim();
+    if (Array.isArray(data?.detail)) {
+      const joined = data.detail
+        .map((item) => (typeof item === "string" ? item : item?.msg || ""))
+        .filter(Boolean)
+        .join(" ");
+      if (joined) return joined;
+    }
+  } catch (_) {
+    /* The server already sent a plain sentence. */
+  }
+  return text;
+}
+
+function setCorrectionsMsg(text, kind = "info") {
+  if (!correctionsMsg) return;
+  const message = String(text || "").trim();
+  correctionsMsg.className = "form-msg";
+  correctionsMsg.setAttribute("role", "status");
+  if (!message) {
+    correctionsMsg.textContent = "";
+    return;
+  }
+  const wait = kind === "wait" || (kind === "auto" && message.includes("שיחה חיה"));
+  const error = kind === "error" || (kind === "auto" && !wait);
+  if (wait || error) {
+    const body = wait && message.includes("—")
+      ? message.split("—").slice(1).join("—").trim()
+      : message;
+    correctionsMsg.classList.add(wait ? "is-wait" : "is-error");
+    correctionsMsg.setAttribute("role", "alert");
+    correctionsMsg.innerHTML = `
+      <span class="form-msg-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          ${
+            wait
+              ? '<path d="M7 3h3l1.4 3.6-1.8 1.4a11 11 0 0 0 5.4 5.4L16.4 12 20 13.4V17a2 2 0 0 1-2 2A15 15 0 0 1 5 6a2 2 0 0 1 2-3z"/><path d="M15 4.5h5M17.5 2v5"/>'
+              : '<circle cx="12" cy="12" r="8"/><path d="M12 8v5"/><path d="M12 16h.01"/>'
+          }
+        </svg>
+      </span>
+      <span class="form-msg-copy">
+        <strong>${wait ? "שיחה חיה" : "הפעולה נעצרה"}</strong>
+        <span>${escapeHtml(body || message)}</span>
+      </span>`;
+    return;
+  }
+  correctionsMsg.textContent = message;
+}
 const asrTrainStatus = document.getElementById("asrTrainStatus");
 const asrTrainBtn = document.getElementById("asrTrainBtn");
 const asrAdapterClearBtn = document.getElementById("asrAdapterClearBtn");
@@ -665,7 +720,18 @@ function renderCallDetail(call, callId) {
         last && seg.t0 != null && last.t1 != null
           ? Number(seg.t0) - Number(last.t1)
           : 0;
-      if (last && last.speaker === speaker && gap < 0.8) {
+      const combinedDur =
+        last && seg.t1 != null && last.t0 != null
+          ? Number(seg.t1) - Number(last.t0)
+          : 0;
+      const combinedChars = last ? `${last.text} ${text}`.trim().length : 0;
+      const keepTogether =
+        last &&
+        last.speaker === speaker &&
+        gap < 0.8 &&
+        combinedDur <= 8 &&
+        combinedChars <= 140;
+      if (keepTogether) {
         if (!isFinal && !last.final) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
@@ -686,19 +752,22 @@ function renderCallDetail(call, callId) {
         turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
       }
     }
-    activeCallDetail = { ...call, _turns: turns };
+    const shownTurns = splitLongTurns(turns);
+    activeCallDetail = { ...call, _turns: shownTurns };
     stopTurnPlayback();
-    callDetailSpeakers.innerHTML = turns
+    callDetailSpeakers.innerHTML = shownTurns
       .map(
         (t, index) => `
         <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who-row">
             <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
             <div class="turn-play-group">
+              ${speakerSwapMarkup(t, call.speaker_names)}
               <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
               <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
             </div>
           </div>
+          ${turnSeekMarkup(t)}
           <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
         </article>`
       )
@@ -811,7 +880,282 @@ let turnPlayAudio = null;
 let turnPlayEndedHandler = null;
 let turnPlayToken = 0;
 let turnPlayPreviewSpeaker = "";
+let turnPlayArticle = null;
+let turnPlayTick = null;
 let unbindKaraoke = null;
+
+const LONG_TURN_SECONDS = 8;
+const LONG_TURN_CHARS = 140;
+
+function splitLongTurns(turns) {
+  const out = [];
+  for (const turn of turns || []) {
+    const pieces = splitLongTurn(turn);
+    out.push(...pieces);
+  }
+  return out;
+}
+
+function splitLongTurn(turn) {
+  const text = String(turn?.text || "").replace(/\s+/g, " ").trim();
+  const t0 = Number(turn?.t0);
+  const t1 = Number(turn?.t1);
+  const start = Number.isFinite(t0) ? t0 : 0;
+  const end = Number.isFinite(t1) && t1 > start ? t1 : start;
+  const duration = end - start;
+  if (!text || (duration <= LONG_TURN_SECONDS && text.length <= LONG_TURN_CHARS)) return [turn];
+  const chunks = reviewChunks(text, duration);
+  if (chunks.length < 2) return [turn];
+  const weights = chunks.map((chunk) => Math.max(chunk.length, 1));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  const parentKey = `${turn.speaker || "mixed"}:${start}:${end}`;
+  let cursor = start;
+  let consumed = 0;
+  return chunks.map((chunk, index) => {
+    consumed += weights[index];
+    let pieceEnd = end;
+    if (index < chunks.length - 1) {
+      pieceEnd = start + duration * (consumed / total);
+      const remain = chunks.length - index - 1;
+      pieceEnd = Math.min(Math.max(pieceEnd, cursor + 0.15), end - 0.15 * remain);
+    }
+    const piece = {
+      ...turn,
+      text: chunk,
+      t0: Math.round(cursor * 100) / 100,
+      t1: Math.round(Math.max(pieceEnd, cursor + 0.05) * 100) / 100,
+      parentKey,
+      parentT0: start,
+      parentT1: end,
+      loose: (turn.loose || []).filter((mark) => {
+        const token = typeof mark === "string" ? mark : mark?.text;
+        return token && chunk.includes(String(token));
+      }),
+    };
+    cursor = piece.t1;
+    return piece;
+  }).map((piece, index, pieces) => {
+    if (index === pieces.length - 1) piece.t1 = Math.round(end * 100) / 100;
+    return piece;
+  });
+}
+
+function reviewChunks(text, duration) {
+  const chunks = [];
+  for (const sentence of splitKeep(text, /(?<=[.!?])\s+/)) {
+    if (!chunkTooLong(sentence, text, duration)) {
+      chunks.push(sentence);
+      continue;
+    }
+    for (const clause of splitKeep(sentence, /(?<=[,،;:])\s+/)) {
+      if (chunkTooLong(clause, text, duration)) chunks.push(...wordChunks(clause, text, duration));
+      else chunks.push(clause);
+    }
+  }
+  return chunks.length ? chunks : [text];
+}
+
+function splitKeep(text, pattern) {
+  return String(text || "")
+    .split(pattern)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function chunkTooLong(chunk, full, duration) {
+  const share = duration * (chunk.length / Math.max(full.length, 1));
+  return share > LONG_TURN_SECONDS || chunk.length > LONG_TURN_CHARS;
+}
+
+function wordChunks(text, full, duration) {
+  const words = String(text || "").split(/\s+/).filter(Boolean);
+  if (words.length < 2) return [text];
+  const chunks = [];
+  let current = [];
+  for (const word of words) {
+    const trial = [...current, word].join(" ");
+    if (current.length && chunkTooLong(trial, full, duration)) {
+      chunks.push(current.join(" "));
+      current = [word];
+    } else {
+      current.push(word);
+    }
+  }
+  if (current.length) chunks.push(current.join(" "));
+  return chunks;
+}
+
+function correctionWindow(turn, nextText, silence) {
+  if (!turn?.parentKey) {
+    return {
+      text: silence ? "" : nextText,
+      t0: Number(turn?.t0 || 0),
+      t1: Number(turn?.t1 || turn?.t0 || 0),
+      silence: !!silence,
+    };
+  }
+  const parts = (activeCallDetail?._turns || [])
+    .filter((item) => item.parentKey === turn.parentKey)
+    .map((item) => (item === turn ? (silence ? "" : nextText) : item.text))
+    .map((item) => String(item || "").trim())
+    .filter(Boolean);
+  return {
+    text: parts.join(" "),
+    t0: Number(turn.parentT0 || 0),
+    t1: Number(turn.parentT1 || turn.parentT0 || 0),
+    silence: parts.length === 0,
+  };
+}
+
+function otherSpeaker(speaker) {
+  return speaker === "agent" ? "caller" : "agent";
+}
+
+function speakerSwapMarkup(turn, names) {
+  if (!isAdmin()) return "";
+  const speaker = turn?.speaker;
+  if (speaker !== "caller" && speaker !== "agent") return "";
+  const next = otherSpeaker(speaker);
+  const name = speakerLabel(next, names);
+  return `<button type="button" class="turn-swap" data-role="swap-speaker" title="שייך ל${escapeHtml(name)}">החלף דובר</button>`;
+}
+
+function speakerSwapWindow(turn) {
+  let t0 = Number(turn?.t0 || 0);
+  let t1 = Number(turn?.t1 || t0);
+  const source = turn?.speaker;
+  for (const seg of activeCallDetail?.segments || []) {
+    if (String(seg.speaker || "") !== source) continue;
+    const s0 = Number(seg.t0 || 0);
+    const s1 = Number(seg.t1 || s0);
+    const overlap = Math.min(s1, t1) - Math.max(s0, t0);
+    if (overlap <= 0.05) continue;
+    const mid = (s0 + s1) / 2;
+    if (mid >= t0 - 0.02 && mid <= t1 + 0.02) continue;
+    if (s0 >= t0) t1 = Math.min(t1, s0 - 0.06);
+    else if (s1 <= t1) t0 = Math.max(t0, s1 + 0.06);
+  }
+  if (!(t1 > t0)) {
+    t0 = Number(turn?.t0 || 0);
+    t1 = Number(turn?.t1 || t0);
+  }
+  return { t0, t1 };
+}
+
+async function swapTurnSpeaker(article) {
+  if (!article || !activeCallDetailId || article.dataset.swapping === "1") return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  if (!turn || (turn.speaker !== "caller" && turn.speaker !== "agent")) return;
+  const next = otherSpeaker(turn.speaker);
+  const button = article.querySelector('[data-role="swap-speaker"]');
+  article.dataset.swapping = "1";
+  if (button) button.disabled = true;
+  const windowed = speakerSwapWindow(turn);
+  try {
+    let res = await apiFetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/speaker`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          speaker: next,
+          from_speaker: turn.speaker,
+          t0: Number(turn.t0 || 0),
+          t1: Number(turn.t1 || turn.t0 || 0),
+        }),
+      }
+    );
+    if (res.status === 404) {
+      res = await apiFetch(
+        `/api/calls/${encodeURIComponent(activeCallDetailId)}/corrections`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: turn.text,
+            speaker: next,
+            from_speaker: turn.speaker,
+            t0: windowed.t0,
+            t1: windowed.t1,
+          }),
+        }
+      );
+    }
+    if (!res.ok) throw new Error(await res.text());
+    const result = await res.json();
+    renderCallDetail(
+      {
+        ...activeCallDetail,
+        text: result.text,
+        final_text: result.text,
+        transcript: result.text,
+        segments: result.segments || [],
+        speakers: result.speakers || [],
+        audio: result.audio || activeCallDetail.audio || {},
+        status: "ended",
+      },
+      activeCallDetailId
+    );
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = `הקטע שויך ל${speakerLabel(next, activeCallDetail?.speaker_names)}.`;
+    }
+  } catch (_) {
+    delete article.dataset.swapping;
+    if (button) button.disabled = false;
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "שינוי הדובר נכשל.";
+    }
+  }
+}
+
+function turnSeekMarkup(turn) {
+  const t0 = Number(turn?.t0);
+  const t1 = Number(turn?.t1);
+  if (!Number.isFinite(t0)) return "";
+  const end = Number.isFinite(t1) && t1 > t0 ? t1 : t0;
+  return `
+    <div class="turn-seek" dir="ltr">
+      <input class="turn-seek-range" data-role="turn-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="קפיצה לשנייה בקטע" />
+      <span class="turn-seek-time" data-role="turn-seek-time">${t0.toFixed(1)} / ${end.toFixed(1)} שנ׳</span>
+    </div>`;
+}
+
+function turnBounds(article, turn) {
+  const t0 = Number(
+    article?.querySelector?.('[data-role="t0"]')?.value ?? turn?.t0 ?? article?.dataset?.t0 ?? 0
+  );
+  let t1 = Number(
+    article?.querySelector?.('[data-role="t1"]')?.value ?? turn?.t1 ?? article?.dataset?.t1 ?? t0
+  );
+  const start = Number.isFinite(t0) ? Math.max(0, t0) : 0;
+  if (!Number.isFinite(t1) || t1 <= start) t1 = start + 1.5;
+  return { t0: start, t1 };
+}
+
+function seekTimeFromControl(article, seek, turn) {
+  const { t0, t1 } = turnBounds(article, turn);
+  const frac = Math.max(0, Math.min(1, Number(seek?.value || 0) / 1000));
+  return t0 + frac * (t1 - t0);
+}
+
+function paintTurnSeek(article, time) {
+  const seek = article?.querySelector?.("[data-role='turn-seek']");
+  const label = article?.querySelector?.("[data-role='turn-seek-time']");
+  if (!seek || !article) return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  const { t0, t1 } = turnBounds(article, turn);
+  const clamped = Math.max(t0, Math.min(t1, Number(time)));
+  const pct = t1 > t0 ? ((clamped - t0) / (t1 - t0)) * 1000 : 0;
+  if (!seek.dataset.scrubbing) seek.value = String(Math.round(pct));
+  seek.style.setProperty("--pct", `${(pct / 10).toFixed(1)}%`);
+  if (label) label.textContent = `${clamped.toFixed(1)} / ${t1.toFixed(1)} שנ׳`;
+}
+
+function turnSeekStart(article, turn) {
+  const seek = article?.querySelector?.("[data-role='turn-seek']");
+  if (!seek || Number(seek.value) <= 0) return null;
+  return seekTimeFromControl(article, seek, turn);
+}
 
 function stopKaraokeSync() {
   if (typeof unbindKaraoke === "function") {
@@ -849,6 +1193,15 @@ function stopTurnPlayback() {
     }
     turnPlayEndedHandler = null;
   }
+  if (turnPlayAudio && turnPlayTick) {
+    try {
+      turnPlayAudio.removeEventListener("timeupdate", turnPlayTick);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  turnPlayTick = null;
+  turnPlayArticle = null;
   if (turnPlayAudio) {
     try {
       turnPlayAudio.pause();
@@ -962,7 +1315,7 @@ function playTurnSegment(
   t1,
   speaker,
   button,
-  { untilEnd = false, restart = false, preferLeg = false } = {}
+  { untilEnd = false, restart = false, preferLeg = false, fromTime = null } = {}
 ) {
   const resolved = resolveTurnAudio(speaker, { preferLeg });
   const audio = resolved.audio;
@@ -987,14 +1340,24 @@ function playTurnSegment(
   let end = Number(t1);
   if (!Number.isFinite(end) || end <= start) end = start + 1.5;
   // Tiny pad so short greetings are audible without swallowing the next turn.
-  const playStart = Math.max(0, start - 0.05);
+  const seeked = Number(fromTime);
+  const playStart = Number.isFinite(seeked)
+    ? Math.max(start, Math.min(end, seeked))
+    : Math.max(0, start - 0.05);
   const playEnd = end + 0.15;
+  turnPlayArticle = button?.closest?.("article.speaker-turn") || null;
+  paintTurnSeek(turnPlayArticle, playStart);
   if (button) {
     if (preferLeg) button.dataset.speaker = speaker || "mixed";
     button.classList.add("is-playing");
     paintTurnPlayButton(button, true);
   }
   turnPlayAudio = audio;
+  turnPlayTick = () => {
+    if (token !== turnPlayToken) return;
+    paintTurnSeek(turnPlayArticle, audio.currentTime);
+  };
+  audio.addEventListener("timeupdate", turnPlayTick);
   const startPlayback = () => {
     if (token !== turnPlayToken) return;
     try {
@@ -1002,6 +1365,7 @@ function playTurnSegment(
     } catch (_) {
       /* ignore seek race */
     }
+    paintTurnSeek(turnPlayArticle, playStart);
     const playPromise = audio.play();
     if (playPromise?.catch) {
       playPromise.catch((err) => {
@@ -1044,6 +1408,7 @@ function beginTurnEdit(article) {
         <span class="turn-play-source" data-role="play-source"></span>
       </div>
     </div>
+    ${turnSeekMarkup(turn)}
     <div class="turn-edit">
       ${
         Array.isArray(turn.loose) && turn.loose.length
@@ -1086,6 +1451,7 @@ function beginTurnEdit(article) {
       untilEnd,
       restart,
       preferLeg: true,
+      fromTime: turnSeekStart(article, { t0, t1 }),
     });
     paintEditPlayback();
   };
@@ -1113,10 +1479,15 @@ function beginTurnEdit(article) {
     renderCallDetail(activeCallDetail, activeCallDetailId);
   });
   const saveTurn = async (silence) => {
-    const text = silence ? "" : article.querySelector("textarea")?.value || "";
+    const edited = silence ? "" : article.querySelector("textarea")?.value || "";
     const speaker = article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
-    const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
-    const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
+    const editedT0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
+    const editedT1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || editedT0);
+    const windowed = correctionWindow(turn, edited, silence);
+    const text = windowed.text;
+    const t0 = turn.parentKey ? windowed.t0 : editedT0;
+    const t1 = turn.parentKey ? windowed.t1 : editedT1;
+    const drop = windowed.silence;
     const btn = article.querySelector(silence ? '[data-role="silence"]' : '[data-role="save"]');
     if (btn) btn.disabled = true;
     try {
@@ -1130,7 +1501,7 @@ function beginTurnEdit(article) {
             speaker,
             t0,
             t1,
-            silence,
+            silence: drop,
             from_speaker: turn.speaker,
           }),
         }
@@ -1261,9 +1632,19 @@ async function postLooseDecision(button, payload, okMessage, failMessage) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           speaker: turn.speaker,
-          t0: Number(turn.t0 || 0),
-          t1: Number(turn.t1 || turn.t0 || 0),
           ...payload,
+          ...(() => {
+            const windowed = correctionWindow(
+              turn,
+              payload.text == null ? turn.text : payload.text,
+              false
+            );
+            return {
+              t0: windowed.t0,
+              t1: windowed.t1,
+              text: payload.text == null ? payload.text : windowed.text,
+            };
+          })(),
         }),
       }
     );
@@ -1330,6 +1711,53 @@ async function keepLooseDetected(button) {
   );
 }
 
+function seekTurnFromEvent(event) {
+  const seek = event.target?.closest?.("[data-role='turn-seek']");
+  if (!seek) return;
+  event.stopPropagation();
+  const article = seek.closest("article.speaker-turn");
+  if (!article) return;
+  const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+  const time = seekTimeFromControl(article, seek, turn);
+  paintTurnSeek(article, time);
+  const playing = article.querySelector(".turn-play.is-playing");
+  if (playing) {
+    const bounds = turnBounds(article, turn);
+    const speaker =
+      article.querySelector('[data-role="speaker"]')?.value || turn?.speaker || "mixed";
+    playTurnSegment(bounds.t0, bounds.t1, speaker, playing, {
+      untilEnd: playing.dataset.role === "play-to-end",
+      restart: true,
+      preferLeg: article.classList.contains("editing"),
+      fromTime: time,
+    });
+    return;
+  }
+  const resolved = resolveTurnAudio(turn?.speaker || "mixed");
+  if (resolved.audio) {
+    try {
+      resolved.audio.currentTime = time;
+    } catch (_) {
+      /* seek before metadata */
+    }
+  }
+}
+
+callDetailSpeakers?.addEventListener("pointerdown", (event) => {
+  const seek = event.target?.closest?.("[data-role='turn-seek']");
+  if (!seek) return;
+  seek.dataset.scrubbing = "1";
+  event.stopPropagation();
+});
+callDetailSpeakers?.addEventListener("input", (event) => {
+  seekTurnFromEvent(event);
+});
+callDetailSpeakers?.addEventListener("change", (event) => {
+  const seek = event.target?.closest?.("[data-role='turn-seek']");
+  if (seek) delete seek.dataset.scrubbing;
+  seekTurnFromEvent(event);
+});
+
 callDetailSpeakers?.addEventListener("click", (e) => {
   const keepBtn = e.target.closest?.('[data-role="keep"]');
   if (keepBtn) {
@@ -1362,6 +1790,14 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     approveLooseSuggestion(approveBtn);
     return;
   }
+  const swapBtn = e.target.closest?.('[data-role="swap-speaker"]');
+  if (swapBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isAdmin()) return;
+    swapTurnSpeaker(swapBtn.closest("article.speaker-turn"));
+    return;
+  }
   const playBtn = e.target.closest?.('[data-role="play"], [data-role="play-to-end"]');
   if (playBtn) {
     e.preventDefault();
@@ -1373,12 +1809,13 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     if (!turn) return;
     playTurnSegment(turn.t0, turn.t1, turn.speaker, playBtn, {
       untilEnd: playBtn.dataset.role === "play-to-end",
+      fromTime: turnSeekStart(article, turn),
     });
     return;
   }
   const article = e.target.closest?.("article.speaker-turn");
   if (!article || article.classList.contains("editing")) return;
-  if (e.target.closest?.("button, textarea, select, input, a")) return;
+  if (e.target.closest?.("button, textarea, select, input, a, .turn-seek")) return;
   if (!isAdmin()) return;
   beginTurnEdit(article);
 });
@@ -2233,17 +2670,25 @@ function renderCorrections(items, stats, train) {
       ? "מוכן לאימון"
       : `חסרים תיקונים (מינימום ${stats?.min_corrections || 30} או ${stats?.min_audio_seconds || 600}s)`;
     const job = train?.job;
+    const shownStep = trainStepFromLog(train);
+    const jobProgress = shownStep
+      ? `צעד ${shownStep.step} מתוך ${shownStep.total}`
+      : job?.progress || "";
     const jobLine = job
-      ? `עבודה אחרונה: ${job.status} · ${job.progress || ""}${job.error ? " · " + job.error : ""}`
+      ? `עבודה אחרונה: ${job.status} · ${jobProgress}${job.error ? " · " + job.error : ""}`
       : "עדיין לא רץ אימון.";
     const adapter = train?.active_adapter
       ? `אדפטר פעיל: ${train.active_adapter}`
       : "אדפטר: מודל בסיס";
     asrTrainStatus.innerHTML = `
+      ${renderTrainProgress(train)}
       <p><strong>${stats?.count || 0}</strong> תיקונים · ${stats?.audio_seconds || 0}s אודיו · ${ready}</p>
       <p>${adapter}</p>
-      <p>${jobLine}${train?.busy ? " · רץ עכשיו…" : ""}</p>`;
+      <p data-train-job>${jobLine}${train?.busy ? " · רץ עכשיו…" : ""}</p>`;
+    const log = asrTrainStatus.querySelector(".train-log");
+    if (log) log.scrollTop = log.scrollHeight;
   }
+  ensureTrainPoll(!!train?.busy || !!train?.score_busy);
   if (asrTrainBtn) {
     asrTrainBtn.disabled = !stats?.train_ready || !!train?.busy;
   }
@@ -2441,14 +2886,212 @@ function renderTrainingChart(history) {
     </figure>`;
 }
 
+let trainPollTimer = 0;
+
+function formatTrainClock(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+function trainElapsedSeconds(train) {
+  const progress = train?.progress || {};
+  if (Number(progress.elapsed_s) > 0) return Number(progress.elapsed_s);
+  const started = Date.parse(train?.job?.created_at || "");
+  if (!Number.isFinite(started)) return 0;
+  const end = train?.busy ? Date.now() : Date.parse(train?.job?.updated_at || "") || Date.now();
+  return Math.max(0, (end - started) / 1000);
+}
+
+function plannedTrainSteps(train) {
+  const progress = train?.progress || {};
+  const text = [...(progress.log || []), progress.message || "", train?.job?.progress || ""].join("\n");
+  const match = text.match(/(\d+)\s+צעדים/);
+  return match ? Number(match[1]) : 0;
+}
+
+function trainStepFromLog(train) {
+  const planned = plannedTrainSteps(train);
+  const log = Array.isArray(train?.progress?.log) ? train.progress.log : [];
+  for (let index = log.length - 1; index >= 0; index -= 1) {
+    const match = String(log[index] || "").match(/צעד\s+(\d+)\s+מתוך\s+(\d+)/);
+    if (!match) continue;
+    const total = Number(match[2]);
+    if (planned && total !== planned) continue;
+    return { step: Number(match[1]), total };
+  }
+  return null;
+}
+
+function renderTrainProgress(train) {
+  const job = train?.job || {};
+  const progress = train?.progress || {};
+  const busy = !!train?.busy;
+  const interrupted = !busy && (job.status === "running" || job.status === "queued" || job.progress === "האימון נעצר");
+  const rawLog = Array.isArray(progress.log) ? progress.log.filter(Boolean) : [];
+  const planned = plannedTrainSteps(train);
+  const log = rawLog.filter((line) => {
+    const match = String(line).match(/צעד\s+\d+\s+מתוך\s+(\d+)/);
+    return !match || !planned || Number(match[1]) === planned;
+  });
+  if (!busy && !interrupted && !log.length && !progress.message) return "";
+  const fromLog = trainStepFromLog(train);
+  const step = fromLog ? fromLog.step : Number(progress.step || 0);
+  const total = fromLog ? fromLog.total : planned || Number(progress.total || 0);
+  const percent = total ? Math.max(0, Math.min(100, Math.round((100 * step) / total))) : busy ? 0 : 100;
+  const elapsed = trainElapsedSeconds(train);
+  const reportedEta = Number(progress.eta_s);
+  const eta =
+    Number.isFinite(reportedEta) && reportedEta > 0
+      ? reportedEta
+      : busy && step > 0 && total > step && elapsed > 0
+        ? (elapsed * (total - step)) / step
+        : 0;
+  const loss = progress.loss;
+  const avg = progress.avg_loss;
+  const title = busy ? "אימון רץ" : interrupted ? "האימון נעצר" : job.status === "error" ? "האימון נכשל" : "אימון אחרון";
+  const stepLine = total
+    ? `צעד ${step} מתוך ${total} · ${percent}%`
+    : progress.message || job.progress || "ממתין לעדכון התקדמות";
+  const details = [
+    loss != null && Number.isFinite(Number(loss)) ? `loss ${Number(loss).toFixed(3)}` : "",
+    avg != null && Number.isFinite(Number(avg)) ? `ממוצע ${Number(avg).toFixed(3)}` : "",
+    elapsed ? `עברו ${formatTrainClock(elapsed)}` : "",
+    busy && Number.isFinite(eta) && eta > 0 ? `נשארו כ־${formatTrainClock(eta)}` : "",
+  ].filter(Boolean);
+  const lines = log.length ? log : [progress.message || job.progress || ""].filter(Boolean);
+  return `
+    <div class="train-progress" role="status" aria-live="polite">
+      <div class="train-progress-head">
+        <strong>${escapeHtml(title)}</strong>
+        <span>${escapeHtml(stepLine)}</span>
+      </div>
+      <div class="train-progress-track" aria-hidden="true">
+        <div class="train-progress-fill" style="width:${percent}%"></div>
+      </div>
+      ${details.length ? `<p class="train-progress-meta">${escapeHtml(details.join(" · "))}</p>` : ""}
+      <pre class="train-log" dir="rtl">${escapeHtml(lines.join("\n"))}</pre>
+      <div class="train-log-actions">
+        <button type="button" class="ghost-btn" data-role="copy-train-log">העתק את כל לוג האימון</button>
+      </div>
+    </div>`;
+}
+
+function trainLogReport(train) {
+  const job = train?.job || {};
+  const progress = train?.progress || {};
+  const score = train?.score || {};
+  const log = Array.isArray(progress.log) ? progress.log.filter(Boolean) : [];
+  const lines = [
+    "לוג אימון ASR",
+    `עבודה: ${job.id || progress.job_id || ""}`,
+    `מצב: ${job.status || (train?.busy ? "running" : "")}`,
+    `צעדים: ${progress.step || 0} מתוך ${progress.total || 0}`,
+    progress.loss != null ? `loss אחרון: ${Number(progress.loss).toFixed(3)}` : "",
+    progress.avg_loss != null ? `ממוצע loss: ${Number(progress.avg_loss).toFixed(3)}` : "",
+    train?.active_adapter ? `אדפטר: ${train.active_adapter}` : "",
+    job.correction_count ? `קליפים באימון: ${job.correction_count}` : "",
+    "",
+    "לוג מלא",
+    ...(log.length ? log : [progress.message || job.progress || "אין שורות לוג."]),
+    "",
+    "בדיקה מול תיקונים ושיחות",
+    score.model_score != null
+      ? `מקור ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain} · נמדדו ${score.measured || 0}`
+      : score.message || "עוד לא נמדד שיפור.",
+  ];
+  const evalCalls = Array.isArray(train?.eval_calls) ? train.eval_calls : [];
+  if (evalCalls.length) lines.push(`שיחות לבדיקה אחרי אימון: ${evalCalls.join(", ")}`);
+  for (const sample of Array.isArray(score.samples) ? score.samples : []) {
+    const mark = sample.eval ? "שיחת בדיקה" : "תיקון";
+    lines.push(
+      `${mark} ${sample.call_id || ""} · זהב: ${sample.after || ""} · מודל: ${sample.model_text || ""} · מקור ${sample.old_score} ← מודל ${sample.model_score} · שיפור ${sample.gain}`
+    );
+  }
+  const trains = Array.isArray(train?.history?.trains) ? train.history.trains : [];
+  if (trains.length) {
+    lines.push("", "אימונים קודמים");
+    for (const row of trains) {
+      lines.push(`${row.t || ""} · ${row.clips || 0} קליפים · ${row.adapter || ""}`);
+    }
+  }
+  const scores = Array.isArray(train?.history?.scores) ? train.history.scores : [];
+  if (scores.length) {
+    lines.push("", "מדידות מודל");
+    for (const row of scores) {
+      lines.push(
+        `${row.t || ""} · ${row.adapter || ""} · מקור ${row.old_score} · מודל ${row.model_score} · שיפור ${row.gain}`
+      );
+    }
+  }
+  return lines.filter((line, index, all) => line !== "" || all[index - 1] !== "").join("\n");
+}
+
+async function copyTrainLog(button) {
+  if (button) button.disabled = true;
+  try {
+    const res = await apiFetch("/api/admin/asr/train");
+    if (!res.ok) throw new Error(await res.text());
+    const train = await res.json();
+    const copied = await writeClipboard(trainLogReport(train));
+    setCorrectionsMsg(copied ? "לוג האימון הועתק ללוח." : "ההעתקה ללוח נכשלה.");
+    if (button) button.textContent = copied ? "הועתק" : "העתק את כל לוג האימון";
+  } catch (_) {
+    setCorrectionsMsg("העתקת לוג האימון נכשלה.", "error");
+    if (button) button.textContent = "העתק את כל לוג האימון";
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function ensureTrainPoll(busy) {
+  if (busy && !trainPollTimer) {
+    trainPollTimer = setInterval(refreshTrainProgress, 2000);
+  }
+  if (!busy && trainPollTimer) {
+    clearInterval(trainPollTimer);
+    trainPollTimer = 0;
+  }
+}
+
+async function refreshTrainProgress() {
+  const statusRes = await apiFetch("/api/admin/asr/train");
+  if (!statusRes.ok) return;
+  const status = await statusRes.json();
+  const panel = document.getElementById("panel-corrections");
+  if (panel && !panel.hidden && asrTrainStatus) {
+    const current = asrTrainStatus.querySelector(".train-progress");
+    const stick = !current || current.querySelector(".train-log")?.scrollTop + current.querySelector(".train-log")?.clientHeight >= current.querySelector(".train-log")?.scrollHeight - 8;
+    const markup = renderTrainProgress(status);
+    if (current) current.outerHTML = markup;
+    else if (markup) asrTrainStatus.insertAdjacentHTML("afterbegin", markup);
+    const log = asrTrainStatus.querySelector(".train-log");
+    if (stick && log) log.scrollTop = log.scrollHeight;
+    const jobLine = asrTrainStatus.querySelector("[data-train-job]");
+    const shown = trainStepFromLog(status);
+    if (jobLine && shown) {
+      jobLine.textContent = `עבודה אחרונה: ${status.job?.status || "running"} · צעד ${shown.step} מתוך ${shown.total} · רץ עכשיו…`;
+    }
+  }
+  if (asrTrainBtn) asrTrainBtn.disabled = !!status.busy;
+  if (!status.busy && !status.score_busy) {
+    ensureTrainPoll(false);
+    await loadCorrections();
+  }
+}
+
 function renderCorrectionIndicators(stats, train) {
   const host = document.getElementById("correctionIndicators");
   if (!host) return;
   const score = train?.score || null;
   const busy = !!train?.score_busy;
   const samples = Array.isArray(score?.samples) ? score.samples : [];
-  const sampleHtml = samples
-    .slice(0, 4)
+  const shownSamples = [
+    ...samples.filter((sample) => sample.eval),
+    ...samples.filter((sample) => !sample.eval),
+  ].slice(0, 6);
+  const sampleHtml = shownSamples
     .map((sample) => {
       const gainClass = Number(sample.gain) >= 1 ? "gain-up" : Number(sample.gain) <= -1 ? "gain-down" : "";
       return `
@@ -2716,36 +3359,34 @@ correctionsResults?.addEventListener("click", async (event) => {
   const field = article?.querySelector("textarea");
   const text = (field?.value || "").trim();
   if (!silence && !text) {
-    if (correctionsMsg) correctionsMsg.textContent = "כתוב את הטקסט המתוקן לפני השמירה.";
+    setCorrectionsMsg("כתוב את הטקסט המתוקן לפני השמירה.", "error");
     return;
   }
   button.disabled = true;
-  if (correctionsMsg) {
-    correctionsMsg.textContent = silence ? "מסמן כשקט…" : approve ? "שומר ומעלים…" : "שומר תיקון…";
-  }
+  setCorrectionsMsg(silence ? "מסמן כשקט…" : approve ? "שומר ומעלים…" : "שומר תיקון…");
   const saved = await saveCorrectionText(button.dataset.id || "", text, approve, silence);
   button.disabled = false;
   if (!saved) {
-    if (correctionsMsg) correctionsMsg.textContent = "שמירת התיקון נכשלה.";
+    setCorrectionsMsg("שמירת התיקון נכשלה.", "error");
     return;
   }
   if (saved.stats) paintQueueStats(saved.stats);
   if (silence) {
     const showingApproved = document.getElementById("showApprovedCorrections")?.checked;
     hideSilencedCorrection(button.dataset.id || "", { followNext: false });
-    if (correctionsMsg) {
-      correctionsMsg.textContent = showingApproved
+    setCorrectionsMsg(
+      showingApproved
         ? "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים."
-        : "הקליפ סומן כשקט וירד מהרשימה.";
-    }
+        : "הקליפ סומן כשקט וירד מהרשימה."
+    );
     return;
   }
   if (approve) {
     hideApprovedCall(saved.correction?.call_id || article.dataset.callId || "", button.dataset.id || "");
-    if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
+    setCorrectionsMsg("השיחה אושרה וירדה מהרשימה.");
     return;
   }
-  if (correctionsMsg) correctionsMsg.textContent = "התיקון נשמר, גם בשיחה.";
+  setCorrectionsMsg("התיקון נשמר, גם בשיחה.");
 });
 
 document.getElementById("showApprovedCorrections")?.addEventListener("change", () => {
@@ -2757,29 +3398,29 @@ document.getElementById("correctionIndicators")?.addEventListener("click", async
   if (sample) {
     const callId = sample.dataset.callId || "";
     const id = sample.dataset.id || "";
-    if (correctionsMsg) correctionsMsg.textContent = "פותח את קליפ הזהב…";
+    setCorrectionsMsg("פותח את קליפ הזהב…");
     const res = await apiFetch(
       `/api/admin/corrections?include_approved=true&limit=1000&call_id=${encodeURIComponent(callId)}`
     );
     const data = res.ok ? await res.json() : { items: [] };
     const row = (data.items || []).find((item) => item.id === id);
     if (!row) {
-      if (correctionsMsg) correctionsMsg.textContent = "קליפ הזהב לא נמצא.";
+      setCorrectionsMsg("קליפ הזהב לא נמצא.", "error");
       return;
     }
-    if (correctionsMsg) correctionsMsg.textContent = "";
+    setCorrectionsMsg("");
     openCorrectionFromRow(row);
     return;
   }
   const button = event.target.closest("[data-role='measure-model']");
   if (!button) return;
   button.disabled = true;
-  if (correctionsMsg) correctionsMsg.textContent = "מודד את המודל על תיקונים משמעותיים…";
+  setCorrectionsMsg("מודד את המודל על תיקונים משמעותיים…");
   const res = await apiFetch("/api/admin/asr/score", { method: "POST" });
   if (!res.ok) {
     button.disabled = false;
-    const detail = await res.text();
-    if (correctionsMsg) correctionsMsg.textContent = detail || "המדידה לא התחילה.";
+    const detail = apiDetailText(await res.text(), "המדידה לא התחילה.");
+    setCorrectionsMsg(detail, "auto");
     return;
   }
   const poll = setInterval(async () => {
@@ -2789,12 +3430,12 @@ document.getElementById("correctionIndicators")?.addEventListener("click", async
     renderCorrectionIndicators(status.stats || {}, status);
     if (!status.score_busy) {
       clearInterval(poll);
-      if (correctionsMsg) {
-        const gain = status.score?.gain;
-        correctionsMsg.textContent = Number.isFinite(Number(gain))
+      const gain = status.score?.gain;
+      setCorrectionsMsg(
+        Number.isFinite(Number(gain))
           ? `המדידה הסתיימה. שיפור המודל: ${formatGain(gain)}.`
-          : status.score?.message || "המדידה הסתיימה.";
-      }
+          : status.score?.message || "המדידה הסתיימה."
+      );
     }
   }, 2000);
 });
@@ -2836,16 +3477,16 @@ async function saveStudioCorrection(approve, silence = false) {
       ? "הקליפ סומן כשקט. עוברים לקליפ הבא."
       : "הקליפ סומן כשקט וירד מהרשימה.";
     if (correctionStudioMsg) correctionStudioMsg.textContent = note;
-    if (correctionsMsg) correctionsMsg.textContent = note;
+    setCorrectionsMsg(note);
     return;
   }
   if (approve) {
     hideApprovedCall(saved.correction?.call_id || card?.closest(".correction-row")?.dataset.callId || "", id);
-    if (correctionsMsg) correctionsMsg.textContent = "השיחה אושרה וירדה מהרשימה.";
+    setCorrectionsMsg("השיחה אושרה וירדה מהרשימה.");
     return;
   }
   if (correctionStudioMsg) correctionStudioMsg.textContent = "התיקון נשמר, גם בשיחה.";
-  if (correctionsMsg) correctionsMsg.textContent = "התיקון נשמר, גם בשיחה.";
+  setCorrectionsMsg("התיקון נשמר, גם בשיחה.");
 }
 
 correctionStudio?.querySelector("[data-role='save-studio']")?.addEventListener("click", () => {
@@ -2957,17 +3598,24 @@ serverRestartBtn?.addEventListener("click", async () => {
   await waitForServerRestart(current.pid);
 });
 
+asrTrainStatus?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.("[data-role='copy-train-log']");
+  if (!button) return;
+  event.preventDefault();
+  copyTrainLog(button);
+});
+
 asrTrainBtn?.addEventListener("click", async () => {
-  if (correctionsMsg) correctionsMsg.textContent = "מתחיל אימון LoRA…";
+  setCorrectionsMsg("מתחיל אימון LoRA…");
   asrTrainBtn.disabled = true;
   const res = await apiFetch("/api/admin/asr/train", { method: "POST" });
-  const detail = await res.text();
+  const detail = apiDetailText(await res.text(), "אימון נדחה.");
   if (!res.ok) {
-    if (correctionsMsg) correctionsMsg.textContent = detail || "אימון נדחה.";
+    setCorrectionsMsg(detail, "auto");
     await loadCorrections();
     return;
   }
-  if (correctionsMsg) correctionsMsg.textContent = "אימון רץ ברקע. רענון אוטומטי בעוד רגע.";
+  setCorrectionsMsg("אימון רץ ברקע. רענון אוטומטי בעוד רגע.");
   const poll = setInterval(async () => {
     await loadCorrections();
     const statusRes = await apiFetch("/api/admin/asr/train");
@@ -2975,23 +3623,19 @@ asrTrainBtn?.addEventListener("click", async () => {
     const status = await statusRes.json();
     if (!status.busy) {
       clearInterval(poll);
-      if (correctionsMsg) {
-        correctionsMsg.textContent =
-          status.job?.status === "done"
-            ? "האימון הסתיים והאדפטר פעיל."
-            : status.job?.error || "האימון הסתיים.";
-      }
+      setCorrectionsMsg(
+        status.job?.status === "done"
+          ? "האימון הסתיים והאדפטר פעיל."
+          : status.job?.error || "האימון הסתיים.",
+        status.job?.status === "done" ? "info" : "error"
+      );
     }
   }, 4000);
 });
 
 asrAdapterClearBtn?.addEventListener("click", async () => {
   const res = await apiFetch("/api/admin/asr/adapter/clear", { method: "POST" });
-  if (correctionsMsg) {
-    correctionsMsg.textContent = res.ok
-      ? "חזרה למודל הבסיס."
-      : "לא ניתן לנקות אדפטר.";
-  }
+  setCorrectionsMsg(res.ok ? "חזרה למודל הבסיס." : "לא ניתן לנקות אדפטר.", res.ok ? "info" : "error");
   await loadCorrections();
 });
 
@@ -3212,17 +3856,36 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
 
 function paintTrainEval(info) {
   if (!trainEvalBtn) return;
+  if (!info && activeCallDetailId) {
+    refreshTrainEval();
+    return;
+  }
   const enabled = !!info?.enabled;
-  const score = info?.before_score;
+  const score = info?.full_score ?? info?.before_score;
   trainEvalBtn.disabled = !activeCallDetailId;
   trainEvalBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
   trainEvalBtn.textContent = enabled ? "בבדיקה אחרי אימון" : "לבדיקה אחרי אימון";
   const count = Number(info?.corrections || 0);
   trainEvalBtn.title = count
-    ? `לפני התיקון: ${formatScore(score)} מתוך 100 · ${count} תיקונים`
+    ? `לפני התיקון: ${formatScore(score)} מתוך 100 · תורים שתוקנו ${formatScore(info?.before_score)} · ${count} תיקונים`
     : "אין תיקונים בשיחה הזו עדיין";
   if (callDetailRetranscribeStatus && count && !callDetailRetranscribeStatus.textContent) {
-    callDetailRetranscribeStatus.textContent = `בנצ׳מרק לפני התיקון: ${formatScore(score)} · ${count} תיקונים`;
+    callDetailRetranscribeStatus.textContent =
+      `בנצ׳מרק לפני התיקון: ${formatScore(score)} · תורים שתוקנו ${formatScore(info?.before_score)} · ${count} תיקונים`;
+  }
+}
+
+async function refreshTrainEval() {
+  if (!activeCallDetailId) return;
+  const callId = activeCallDetailId;
+  try {
+    const res = await apiFetch(`/api/admin/calls/${encodeURIComponent(callId)}/train-eval`);
+    if (!res.ok || activeCallDetailId !== callId) return;
+    const info = await res.json();
+    if (activeCallDetail) activeCallDetail.train_eval = info;
+    paintTrainEval(info);
+  } catch (_) {
+    /* the button stays available for the next open */
   }
 }
 
@@ -3244,8 +3907,9 @@ async function toggleTrainEval() {
     if (activeCallDetail) activeCallDetail.train_eval = info;
     paintTrainEval(info);
     if (callDetailRetranscribeStatus) {
+      const score = info.full_score ?? info.before_score;
       callDetailRetranscribeStatus.textContent = info.enabled
-        ? `השיחה תיבדק אחרי האימון. בנצ׳מרק לפני התיקון: ${formatScore(info.before_score)}`
+        ? `השיחה תיבדק אחרי האימון. בנצ׳מרק לפני התיקון: ${formatScore(score)}`
         : "השיחה הוסרה מהבדיקה שאחרי האימון.";
     }
   } catch (_) {

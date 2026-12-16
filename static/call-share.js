@@ -65,7 +65,16 @@ function buildTurns(segments) {
       last && seg.t0 != null && last.t1 != null
         ? Number(seg.t0) - Number(last.t1)
         : 0;
-    if (last && last.speaker === speaker && gap < 0.8) {
+    const combinedDur =
+      last && seg.t1 != null && last.t0 != null ? Number(seg.t1) - Number(last.t0) : 0;
+    const combinedChars = last ? `${last.text} ${text}`.trim().length : 0;
+    if (
+      last &&
+      last.speaker === speaker &&
+      gap < 0.8 &&
+      combinedDur <= 8 &&
+      combinedChars <= 140
+    ) {
       last.text = `${last.text} ${text}`.trim();
       last.t1 = seg.t1 ?? last.t1;
     } else {
@@ -77,7 +86,74 @@ function buildTurns(segments) {
       });
     }
   }
-  return turns;
+  return splitLongTurns(turns);
+}
+
+const LONG_TURN_SECONDS = 8;
+const LONG_TURN_CHARS = 140;
+
+function splitLongTurns(turns) {
+  const out = [];
+  for (const turn of turns || []) out.push(...splitLongTurn(turn));
+  return out;
+}
+
+function splitLongTurn(turn) {
+  const text = String(turn?.text || "").replace(/\s+/g, " ").trim();
+  const start = Number(turn?.t0);
+  const rawEnd = Number(turn?.t1);
+  const t0 = Number.isFinite(start) ? start : 0;
+  const t1 = Number.isFinite(rawEnd) && rawEnd > t0 ? rawEnd : t0;
+  const duration = t1 - t0;
+  if (!text || (duration <= LONG_TURN_SECONDS && text.length <= LONG_TURN_CHARS)) return [turn];
+  const chunks = [];
+  const tooLong = (chunk) =>
+    duration * (chunk.length / Math.max(text.length, 1)) > LONG_TURN_SECONDS ||
+    chunk.length > LONG_TURN_CHARS;
+  for (const sentence of text.split(/(?<=[.!?])\s+/).map((part) => part.trim()).filter(Boolean)) {
+    if (!tooLong(sentence)) {
+      chunks.push(sentence);
+      continue;
+    }
+    for (const clause of sentence.split(/(?<=[,،;:])\s+/).map((part) => part.trim()).filter(Boolean)) {
+      if (!tooLong(clause)) {
+        chunks.push(clause);
+        continue;
+      }
+      const words = clause.split(/\s+/).filter(Boolean);
+      let current = [];
+      for (const word of words) {
+        const trial = [...current, word].join(" ");
+        if (current.length && tooLong(trial)) {
+          chunks.push(current.join(" "));
+          current = [word];
+        } else current.push(word);
+      }
+      if (current.length) chunks.push(current.join(" "));
+    }
+  }
+  if (chunks.length < 2) return [turn];
+  const weights = chunks.map((chunk) => Math.max(chunk.length, 1));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  let cursor = t0;
+  let consumed = 0;
+  return chunks.map((chunk, index) => {
+    consumed += weights[index];
+    let pieceEnd = t1;
+    if (index < chunks.length - 1) {
+      pieceEnd = t0 + duration * (consumed / total);
+      pieceEnd = Math.min(Math.max(pieceEnd, cursor + 0.15), t1 - 0.15 * (chunks.length - index - 1));
+    }
+    const piece = {
+      ...turn,
+      text: chunk,
+      t0: Math.round(cursor * 100) / 100,
+      t1: Math.round(Math.max(pieceEnd, cursor + 0.05) * 100) / 100,
+    };
+    cursor = piece.t1;
+    if (index === chunks.length - 1) piece.t1 = Math.round(t1 * 100) / 100;
+    return piece;
+  });
 }
 
 function downloadText(filename, body) {

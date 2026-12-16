@@ -4,7 +4,12 @@ from pathlib import Path
 
 import numpy as np
 
-from server.corrections import apply_correction, correction_stats, list_corrections
+from server.corrections import (
+    apply_correction,
+    correction_stats,
+    list_corrections,
+    reassign_turn_speaker,
+)
 from server.voice_catalog import (
     catalog_dir,
     collapse_stutter_text,
@@ -181,6 +186,53 @@ def test_reassigning_a_turn_moves_only_that_speaker(tmp_path: Path, monkeypatch)
     assert ("caller", "כי התדירות שלהם") not in rows
     assert ("agent", "כי התדירות שלהם") in rows
     assert ("agent", "זה רק בבוקר") in rows
+
+
+def test_reassign_speaker_leaves_a_grazing_neighbor(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+
+    call_id = "call-swap"
+    base = catalog_dir(call_id)
+    pcm = np.full(16_000 * 8, 400, dtype="<i2").tobytes()
+    write_wav_pcm16(base / "caller.wav", pcm)
+    write_wav_pcm16(base / "agent.wav", pcm)
+    save_manifest(call_id, {"started_at": "2026-12-16T12:32:31+00:00", "channel": "SIP/209"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "caller", "text": "טוב, סבבה.", "t0": 69.5, "t1": 70.24, "final": True},
+            {
+                "speaker": "agent",
+                "text": "אני יכולה לעשות לו חניה.",
+                "t0": 70.17,
+                "t1": 74.18,
+                "final": True,
+            },
+        ],
+    )
+    result = reassign_turn_speaker(
+        call_id,
+        t0=69.5,
+        t1=70.24,
+        from_speaker="caller",
+        speaker="agent",
+    )
+    rows = [(seg["speaker"], seg["text"], round(float(seg["t1"]), 2)) for seg in result["segments"]]
+    assert ("agent", "טוב, סבבה.", 70.24) in rows
+    assert ("agent", "אני יכולה לעשות לו חניה.", 74.18) in rows
+    back = reassign_turn_speaker(
+        call_id,
+        t0=69.5,
+        t1=70.24,
+        from_speaker="agent",
+        speaker="caller",
+    )
+    rows = [(seg["speaker"], seg["text"]) for seg in back["segments"]]
+    assert ("caller", "טוב, סבבה.") in rows
+    assert ("agent", "אני יכולה לעשות לו חניה.") in rows
 
 
 def test_correction_keeps_the_other_speaker(tmp_path: Path, monkeypatch):
@@ -453,3 +505,51 @@ def test_silence_correction_leaves_default_queue(tmp_path: Path, monkeypatch):
     stats = correction_stats(path=db)
     assert stats["unverified_calls"] == 1
     assert stats["unverified_corrections"] == 1
+
+
+def test_long_gold_clip_is_split_into_whisper_windows(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    from server.corrections import (
+        ensure_corrections_table,
+        export_training_rows,
+        split_gold_for_whisper,
+    )
+    from server.db import connect
+    from server.voice_catalog import write_wav_pcm16
+
+    clip = tmp_path / "long.wav"
+    write_wav_pcm16(clip, b"\x00\x10" * (16_000 * 32))
+    heard = [
+        {"text": "שלום", "t0": 0.2, "t1": 1.0},
+        {"text": "נאוה", "t0": 16.0, "t1": 17.0},
+        {"text": "תודה", "t0": 29.0, "t1": 30.5},
+    ]
+    chunks = split_gold_for_whisper(
+        {"id": "long", "audio": str(clip), "sentence": "שלום נאוה תודה", "call_id": "c"},
+        heard_words=heard,
+    )
+    assert len(chunks) == 2
+    assert chunks[0]["sentence"].startswith("שלום")
+    assert "תודה" in chunks[-1]["sentence"]
+    assert all(Path(item["audio"]).exists() for item in chunks)
+
+    short = tmp_path / "short.wav"
+    write_wav_pcm16(short, b"\x00\x10" * 16_000)
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES (
+              'marked', 'call-bidi', 'caller', 0, 1,
+              'תודה.', '\u202bכן.', 'short.wav', 'applied', '', 'now'
+            )
+            """
+        )
+    rows = export_training_rows(path=db)
+    assert rows[0]["sentence"] == "כן."

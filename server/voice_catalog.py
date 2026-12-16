@@ -160,6 +160,136 @@ def load_segments(call_id: str) -> list[dict[str, Any]]:
         return []
 
 
+# A review turn stays short enough to hear and correct. Longer speech is
+# cut on sentence, clause, then word boundaries, with time shared by length.
+LONG_SEGMENT_SECONDS = 8.0
+LONG_SEGMENT_CHARS = 140
+
+
+def split_long_segments(segments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Split long transcript segments so each piece can be played and corrected."""
+    out: list[dict[str, Any]] = []
+    for seg in segments or []:
+        out.extend(split_long_segment(seg))
+    return out
+
+
+def ensure_split_segments(call_id: str) -> list[dict[str, Any]]:
+    """Persist a split when a saved call still has a long segment."""
+    segments = load_segments(call_id)
+    split = split_long_segments(segments)
+    if _segment_split_key(split) != _segment_split_key(segments):
+        save_segments(call_id, split)
+    return split
+
+
+def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
+    text = " ".join(str(seg.get("text") or "").split())
+    t0 = float(seg.get("t0") or 0.0)
+    t1 = float(seg.get("t1") or t0)
+    if t1 < t0:
+        t1 = t0
+    duration = t1 - t0
+    if not text or (duration <= LONG_SEGMENT_SECONDS and len(text) <= LONG_SEGMENT_CHARS):
+        return [seg]
+    chunks = _review_chunks(text, duration)
+    if len(chunks) < 2:
+        return [seg]
+    weights = [max(len(chunk), 1) for chunk in chunks]
+    total = sum(weights)
+    pieces: list[dict[str, Any]] = []
+    cursor = t0
+    consumed = 0
+    for index, chunk in enumerate(chunks):
+        consumed += weights[index]
+        if index == len(chunks) - 1:
+            end = t1
+        else:
+            end = t0 + duration * (consumed / total)
+            remain = len(chunks) - index - 1
+            end = min(max(end, cursor + 0.15), t1 - 0.15 * remain)
+        piece = dict(seg)
+        piece["text"] = chunk
+        piece["t0"] = round(cursor, 2)
+        piece["t1"] = round(max(end, cursor + 0.05), 2)
+        marks = _loose_for_chunk(seg.get("loose"), chunk)
+        if marks:
+            piece["loose"] = marks
+        else:
+            piece.pop("loose", None)
+        pieces.append(piece)
+        cursor = float(piece["t1"])
+    if pieces:
+        pieces[-1]["t1"] = round(t1, 2)
+    return pieces
+
+
+def _segment_split_key(segments: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            str(seg.get("speaker") or ""),
+            str(seg.get("text") or ""),
+            round(float(seg.get("t0") or 0.0), 2),
+            round(float(seg.get("t1") or 0.0), 2),
+        )
+        for seg in segments
+    ]
+
+
+def _review_chunks(text: str, duration: float) -> list[str]:
+    chunks: list[str] = []
+    for sentence in _split_keep(text, r"(?<=[.!?])\s+"):
+        if not _chunk_too_long(sentence, text, duration):
+            chunks.append(sentence)
+            continue
+        clauses = _split_keep(sentence, r"(?<=[,،;:])\s+")
+        for clause in clauses:
+            if _chunk_too_long(clause, text, duration):
+                chunks.extend(_word_chunks(clause, text, duration))
+            else:
+                chunks.append(clause)
+    return chunks or [text]
+
+
+def _split_keep(text: str, pattern: str) -> list[str]:
+    return [part.strip() for part in re.split(pattern, text) if part and part.strip()]
+
+
+def _chunk_too_long(chunk: str, full: str, duration: float) -> bool:
+    share = duration * (len(chunk) / max(len(full), 1))
+    return share > LONG_SEGMENT_SECONDS or len(chunk) > LONG_SEGMENT_CHARS
+
+
+def _word_chunks(text: str, full: str, duration: float) -> list[str]:
+    words = text.split()
+    if len(words) < 2:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    for word in words:
+        trial = " ".join([*current, word])
+        if current and _chunk_too_long(trial, full, duration):
+            chunks.append(" ".join(current))
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def _loose_for_chunk(loose: Any, chunk: str) -> list[Any]:
+    if not isinstance(loose, list):
+        return []
+    kept: list[Any] = []
+    for mark in loose:
+        token = mark if isinstance(mark, str) else str((mark or {}).get("text") or "")
+        token = token.strip()
+        if token and token in chunk:
+            kept.append(mark)
+    return kept
+
+
 def save_manifest(call_id: str, manifest: dict[str, Any]) -> Path:
     path = catalog_dir(call_id) / "manifest.json"
     manifest = {

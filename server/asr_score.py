@@ -141,13 +141,61 @@ def call_correction_benchmark(call_id: str, path=None) -> dict[str, Any]:
         )
     turns.sort(key=lambda item: float(item.get("t0") or 0.0))
     before_score = text_match_score(" ".join(before_parts), " ".join(after_parts)) if turns else None
+    full_score = _full_call_before_score(call_id, turns)
+    if full_score is None:
+        full_score = before_score
     return {
         "call_id": call_id,
         "enabled": call_id in load_eval_calls(),
         "turns": turns,
         "before_score": before_score,
+        "full_score": full_score,
         "corrections": len(turns),
     }
+
+
+def _full_call_before_score(call_id: str, turns: list[dict[str, Any]]) -> float | None:
+    """Score the whole saved transcript as it was before these corrections."""
+    if not turns:
+        return None
+    try:
+        from server.voice_catalog import load_segments
+
+        segments = load_segments(call_id)
+    except Exception:
+        logger.debug("could not load segments for call benchmark", exc_info=True)
+        return None
+    if not segments:
+        return None
+    used: set[int] = set()
+    before_parts: list[str] = []
+    after_parts: list[str] = []
+    for seg in segments:
+        text = str(seg.get("text") or "")
+        after_parts.append(text)
+        speaker = str(seg.get("speaker") or "")
+        t0 = float(seg.get("t0") or 0.0)
+        replaced = text
+        for index, turn in enumerate(turns):
+            if index in used:
+                continue
+            turn_speaker = str(turn.get("speaker") or "")
+            if turn_speaker and speaker and turn_speaker != speaker:
+                continue
+            after = str(turn.get("after") or "").strip().lstrip("\u202a\u202b\u202c\u202d\u202e")
+            current = text.strip().lstrip("\u202a\u202b\u202c\u202d\u202e")
+            close = abs(float(turn.get("t0") or 0.0) - t0) < 0.8
+            if close or (after and current == after):
+                replaced = str(turn.get("before") or "")
+                used.add(index)
+                break
+        before_parts.append(replaced)
+    if not used:
+        return text_match_score(
+            " ".join(str(turn.get("before") or "") for turn in turns),
+            " ".join(after_parts),
+        )
+    return text_match_score(" ".join(before_parts), " ".join(after_parts))
 
 
 def select_eval_rows(path=None) -> list[dict[str, Any]]:

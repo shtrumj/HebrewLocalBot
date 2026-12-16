@@ -97,6 +97,7 @@ def test_measure_scores_model_against_gold(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.db.DB_PATH", db)
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
+    monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
     from server.corrections import ensure_corrections_table
     from server.db import connect
 
@@ -129,3 +130,57 @@ def test_measure_scores_model_against_gold(tmp_path: Path, monkeypatch):
     assert report["old_score"] < report["model_score"]
     assert report["gain"] > 0
     assert report["samples"][0]["model_text"] == "טלי מסגם מי זו"
+
+
+def test_eval_call_is_measured_even_when_the_edit_is_small(tmp_path: Path, monkeypatch):
+    wav = tmp_path / "clip.wav"
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(struct.pack("<h", 0) * 16000)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
+    monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
+    from server.asr_score import call_correction_benchmark, measure_active_model, set_eval_call
+    from server.corrections import ensure_corrections_table
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES (
+              'small', 'call-eval', 'caller', 0, 1,
+              'מה הם צריכים? הרשעת מנהלת.',
+              'מה הם צריכים? הרשאת מנהל.',
+              'clip.wav', 'applied', '', 'now'
+            )
+            """
+        )
+    set_eval_call("call-eval", True)
+    bench = call_correction_benchmark("call-eval", path=db)
+    assert bench["enabled"] is True
+    assert bench["corrections"] == 1
+    assert bench["before_score"] == bench["turns"][0]["before_score"]
+    assert bench["before_score"] < 100
+    assert bench["full_score"] == bench["before_score"]
+
+    monkeypatch.setattr(
+        "server.asr_train.inference.transcribe_with_active_model",
+        lambda *_args, **_kwargs: {"text": "מה הם צריכים? הרשאת מנהל."},
+    )
+    monkeypatch.setattr(
+        "server.asr_train.inference.active_adapter_path",
+        lambda: "data/asr_adapters/demo",
+    )
+    report = measure_active_model(path=db)
+    assert report["measured"] == 1
+    assert report["samples"][0]["eval"] is True
+    assert report["samples"][0]["model_score"] == 100
+    assert report["eval_calls"] == ["call-eval"]

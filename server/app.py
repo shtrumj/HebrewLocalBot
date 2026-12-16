@@ -50,6 +50,7 @@ from server.corrections import (
     ensure_corrections_table,
     latest_train_job,
     list_corrections,
+    update_train_job,
 )
 from server.db import ensure_db
 from server.live_calls import live_hub
@@ -707,9 +708,11 @@ async def admin_calls(
 async def admin_call_detail(call_id: str) -> dict:
     from server.share_ids import ensure_call_share_uuid
 
+    from server.voice_catalog import ensure_split_segments
+
     row = get_call(call_id)
     if row is None:
-        segs = load_segments(call_id)
+        segs = ensure_split_segments(call_id)
         man = load_manifest(call_id)
         if not segs and not man:
             raise HTTPException(status_code=404, detail="call not found")
@@ -721,6 +724,8 @@ async def admin_call_detail(call_id: str) -> dict:
         from server.config import share_url
 
         share_uuid = ensure_call_share_uuid(call_id)
+        from server.asr_score import call_correction_benchmark
+
         return {
             "call_id": call_id,
             "id": call_id,
@@ -743,6 +748,7 @@ async def admin_call_detail(call_id: str) -> dict:
             "extension": man.get("connected_line") or "",
             "started_at": man.get("started_at") or "",
             "status": "ended",
+            "train_eval": call_correction_benchmark(call_id),
         }
     # Prefer local catalog audio paths when CRM row is missing them.
     if not (row.get("audio") or {}):
@@ -761,6 +767,7 @@ async def admin_call_detail(call_id: str) -> dict:
     from server.asr_score import call_correction_benchmark
 
     row["train_eval"] = call_correction_benchmark(call_id)
+    row["segments"] = ensure_split_segments(call_id)
     return row
 
 
@@ -892,6 +899,35 @@ class CorrectionRequest(BaseModel):
     from_speaker: Optional[str] = None
 
 
+class SpeakerReassignRequest(BaseModel):
+    t0: float = 0.0
+    t1: float = 0.0
+    from_speaker: str = "caller"
+    speaker: str = "agent"
+
+
+@app.post("/api/calls/{call_id}/speaker")
+async def call_reassign_speaker(call_id: str, body: SpeakerReassignRequest) -> dict:
+    from server.corrections import reassign_turn_speaker
+
+    try:
+        return await asyncio.to_thread(
+            reassign_turn_speaker,
+            call_id,
+            t0=body.t0,
+            t1=body.t1,
+            from_speaker=body.from_speaker,
+            speaker=body.speaker,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("speaker reassignment failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/calls/{call_id}/corrections")
 async def call_correction(call_id: str, body: CorrectionRequest) -> dict:
     try:
@@ -960,15 +996,27 @@ async def admin_asr_train_status() -> dict:
     from server.asr_train.inference import active_adapter_path
     from server.asr_train.train import training_busy
 
+    job = latest_train_job()
+    busy = training_busy()
+    if job and job.get("status") in {"running", "queued"} and not busy:
+        job = update_train_job(
+            job["id"],
+            status="error",
+            progress="האימון נעצר",
+            error="האימון נקטע לפני שסיים.",
+        ) or job
     return {
         "stats": correction_stats(),
-        "job": latest_train_job(),
-        "busy": training_busy(),
+        "job": job,
+        "busy": busy,
         "active_adapter": active_adapter_path(),
         "score": load_score_report(),
         "score_busy": score_busy(),
         "history": training_history(),
         "eval_calls": __import__("server.asr_score", fromlist=["load_eval_calls"]).load_eval_calls(),
+        "progress": __import__(
+            "server.asr_train.progress", fromlist=["train_progress_snapshot"]
+        ).train_progress_snapshot(),
     }
 
 
@@ -1158,7 +1206,9 @@ async def live_call_detail(call_id: str) -> dict:
     stored = get_call(call_id)
     if stored is None:
         # Fallback to voice catalog only.
-        segs = load_segments(call_id)
+        from server.voice_catalog import ensure_split_segments
+
+        segs = ensure_split_segments(call_id)
         man = load_manifest(call_id)
         if not segs and not man:
             raise HTTPException(status_code=404, detail="call not found")
@@ -1192,6 +1242,10 @@ async def live_call_detail(call_id: str) -> dict:
     if not stored.get("text"):
         stored["text"] = stored.get("transcript") or ""
         stored["final_text"] = stored["text"]
+    if stored.get("status") in {None, "", "ended", "error"}:
+        from server.voice_catalog import ensure_split_segments
+
+        stored["segments"] = ensure_split_segments(call_id)
     return stored
 
 
