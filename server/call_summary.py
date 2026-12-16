@@ -35,6 +35,14 @@ def extension_from_channel(channel: str) -> str:
     return head
 
 
+def retranscribe_busy() -> bool:
+    """True while any file retranscribe still holds the GPU."""
+    return any(
+        str(row.get("status") or "") == "running"
+        for row in _retranscribe_progress.values()
+    )
+
+
 def get_retranscribe_progress(call_id: str) -> dict[str, Any]:
     row = _retranscribe_progress.get(call_id)
     if not row:
@@ -794,6 +802,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         align_to_reference,
         assign_speakers_by_energy,
         assign_speakers_by_signature,
+        single_recording_speaker,
         audio_path,
         drop_background_voices,
         prefer_clearer_overlap,
@@ -1031,10 +1040,23 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     leg_audio = {source["speaker"]: source["samples"] for source in sources}
     distinct_legs = {"caller", "agent"} <= set(leg_audio)
     if not distinct_legs and len(leg_audio) == 1:
-        mixed_audio = next(iter(leg_audio.values()))
-        words = assign_speakers_by_signature(
-            words, mixed_audio, sample_rate=sample_rate
-        )
+        only_kind = next(iter(leg_audio))
+        recorded_side = single_recording_speaker(only_kind, desk=desk_opener)
+        if recorded_side:
+            # The PBX kept one side. Pitch must not invent the other person.
+            logger.info(
+                "retranscribe %s: one recorded side (%s) → %s",
+                call_id,
+                only_kind,
+                recorded_side,
+            )
+            for word in words:
+                word["speaker"] = recorded_side
+        else:
+            mixed_audio = next(iter(leg_audio.values()))
+            words = assign_speakers_by_signature(
+                words, mixed_audio, sample_rate=sample_rate
+            )
     if distinct_legs:
         words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
         words = prefer_clearer_overlap(words)
@@ -1159,7 +1181,22 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         from server.asr_enhance import mark_loose_context
 
         set_retranscribe_progress(call_id, percent=92, message="בודק קונטקסט…")
-        segments = mark_loose_context(segments, language=language, lexicon=lexicon)
+        relisten = None
+        try:
+            relisten = context_relisten_fn(
+                samples_by,
+                model_id=model_id or MODEL,
+                language=language,
+                sample_rate=sample_rate,
+            )
+        except Exception:
+            logger.debug("retranscribe context relisten setup failed", exc_info=True)
+        segments = mark_loose_context(
+            segments,
+            language=language,
+            lexicon=lexicon,
+            relisten_fn=relisten,
+        )
     except Exception:
         logger.debug("loose context marks failed", exc_info=True)
     labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
@@ -1297,6 +1334,63 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     }
 
 
+def context_relisten_fn(
+    samples_by_speaker: dict[str, Any] | None,
+    *,
+    model_id: str,
+    language: str,
+    sample_rate: int = 16_000,
+):
+    """Re-decode a short speaker window for a marked span. Empty when audio is missing."""
+    samples_by_speaker = samples_by_speaker or {}
+
+    def relisten(segment: dict, _quote: str) -> list[str]:
+        speaker = str(segment.get("speaker") or "mixed")
+        samples = samples_by_speaker.get(speaker)
+        if samples is None:
+            samples = samples_by_speaker.get("mixed")
+        if samples is None:
+            return []
+        t0 = float(segment.get("t0") or 0.0)
+        t1 = float(segment.get("t1") or t0)
+        window0 = max(0.0, t0 - 0.2)
+        window1 = max(t1 + 0.25, window0 + 0.7)
+        heard = _decode_clip(
+            samples,
+            window0,
+            window1,
+            model_id=model_id,
+            language=language,
+            sample_rate=sample_rate,
+        )
+        texts: list[str] = []
+        for word in heard:
+            text = str(word.get("text") or "").strip()
+            if text and text not in texts:
+                texts.append(text)
+        joined = " ".join(texts).strip()
+        if joined and joined not in texts:
+            texts.append(joined)
+        return texts
+
+    return relisten
+
+
+def _samples_from_audio_paths(audio_by: dict[str, Path]) -> dict[str, Any]:
+    from server.voice_catalog import read_wav_f32
+
+    loaded: dict[str, Any] = {}
+    for kind, path in audio_by.items():
+        try:
+            samples, _rate = read_wav_f32(path)
+        except Exception:
+            logger.debug("could not read %s for context relisten", path, exc_info=True)
+            continue
+        if samples.size:
+            loaded[str(kind)] = samples
+    return loaded
+
+
 def mark_call_loose_context(
     call_id: str, *, language: str = DEFAULT_LANGUAGE
 ) -> dict[str, Any]:
@@ -1313,9 +1407,9 @@ def mark_call_loose_context(
     segments = load_segments(call_id)
     if not segments:
         raise FileNotFoundError(f"no transcript for call {call_id}")
+    audio_by: dict[str, Path] = {}
     try:
         man = load_manifest(call_id) or {}
-        audio_by: dict[str, Path] = {}
         for kind, rel in (man.get("audio") or {}).items():
             if not rel:
                 continue
@@ -1340,7 +1434,24 @@ def mark_call_loose_context(
     phone = (man.get("caller") or man.get("source_phone") or "").strip()
     lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
     originals = [(seg.get("text") or "") for seg in segments]
-    marked = mark_loose_context(segments, language=language, lexicon=lexicon)
+    creds = load_credentials()
+    model_id = creds.get("model", MODEL)
+    relisten = None
+    try:
+        samples = _samples_from_audio_paths(audio_by)
+        if samples:
+            relisten = context_relisten_fn(
+                samples, model_id=model_id, language=language
+            )
+    except Exception:
+        logger.debug("context relisten setup failed", exc_info=True)
+        relisten = None
+    marked = mark_loose_context(
+        segments,
+        language=language,
+        lexicon=lexicon,
+        relisten_fn=relisten,
+    )
     for seg, text in zip(marked, originals):
         seg["text"] = text
     save_segments(call_id, marked)

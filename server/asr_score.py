@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from server.config import ROOT
@@ -104,11 +105,127 @@ def score_busy() -> bool:
     return _score_thread is not None and _score_thread.is_alive()
 
 
+def _history_path() -> Path:
+    return SCORE_PATH.with_name("asr_score_history.json")
+
+
+def _score_point(report: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not report or report.get("model_score") is None:
+        return None
+    measured_at = str(report.get("measured_at") or "").strip()
+    if not measured_at:
+        return None
+    adapter = str(report.get("adapter") or "")
+    return {
+        "t": measured_at,
+        "model_score": report.get("model_score"),
+        "old_score": report.get("old_score"),
+        "gain": report.get("gain"),
+        "measured": int(report.get("measured") or 0),
+        "adapter": Path(adapter).name,
+    }
+
+
+def _read_score_history() -> list[dict[str, Any]]:
+    path = _history_path()
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("could not read ASR score history", exc_info=True)
+        return []
+    rows = data.get("scores") if isinstance(data, dict) else None
+    return [row for row in rows or [] if isinstance(row, dict) and row.get("t")]
+
+
+def _write_score_history(points: list[dict[str, Any]]) -> None:
+    path = _history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"scores": points}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
+def record_score_history(report: dict[str, Any]) -> None:
+    """Keep each model measurement. The latest report file stays a single snapshot."""
+    point = _score_point(report)
+    if point is None:
+        return
+    points = _read_score_history()
+    if any(str(row.get("t")) == point["t"] for row in points):
+        return
+    points.append(point)
+    points.sort(key=lambda row: str(row.get("t") or ""))
+    _write_score_history(points)
+
+
+def load_score_history() -> list[dict[str, Any]]:
+    points = _read_score_history()
+    if points:
+        return points
+    seeded = _score_point(load_score_report())
+    if seeded is None:
+        return []
+    _write_score_history([seeded])
+    return [seeded]
+
+
+def training_history(path=None) -> dict[str, Any]:
+    """Gold clips by day, finished trainings, and model scores."""
+    from server.db import connect
+
+    clips: list[dict[str, Any]] = []
+    trains: list[dict[str, Any]] = []
+    try:
+        with connect(path) as conn:
+            rows = conn.execute(
+                """
+                SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n
+                FROM asr_corrections
+                GROUP BY day
+                ORDER BY day
+                """
+            ).fetchall()
+            total = 0
+            for row in rows:
+                day = str(row["day"] or "")
+                if len(day) < 10:
+                    continue
+                added = int(row["n"] or 0)
+                total += added
+                clips.append({"t": day, "added": added, "total": total})
+            jobs = conn.execute(
+                """
+                SELECT correction_count, adapter_path, updated_at, created_at
+                FROM asr_train_jobs
+                WHERE status = 'done'
+                ORDER BY created_at
+                """
+            ).fetchall()
+            for job in jobs:
+                adapter = str(job["adapter_path"] or "")
+                trains.append(
+                    {
+                        "t": str(job["updated_at"] or job["created_at"] or ""),
+                        "clips": int(job["correction_count"] or 0),
+                        "adapter": Path(adapter).name,
+                    }
+                )
+    except Exception:
+        logger.debug("could not read training history", exc_info=True)
+    return {"clips": clips, "trains": trains, "scores": load_score_history()}
+
+
 def _save_report(report: dict[str, Any]) -> None:
     SCORE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = SCORE_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(SCORE_PATH)
+    record_score_history(report)
 
 
 def _snip(text: str, limit: int = 90) -> str:

@@ -263,20 +263,27 @@ def apply_correction(
     t1: float = 0.0,
     segment_index: int | None = None,
     confirm_terms: Optional[list[str]] = None,
+    silence: bool = False,
+    from_speaker: str | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Rewrite a turn, cut a gold clip, and promote corrected terms.
 
     ``confirm_terms`` keeps detected words as heard: drops their loose marks and
     promotes them into the lexicon (e.g. names like מריאנה / דקס).
+    ``silence`` drops the turn: the words were not spoken, and the clip is
+    gold with an empty sentence.
     """
     ensure_corrections_table(path)
-    after = " ".join((text or "").strip().split())
-    if not after:
+    after = "" if silence else " ".join((text or "").strip().split())
+    if not after and not silence:
         raise ValueError("text is required")
     speaker = (speaker or "mixed").strip().lower()
     if speaker not in {"caller", "agent", "mixed"}:
         speaker = "mixed"
+    source_speaker = (from_speaker or speaker or "mixed").strip().lower()
+    if source_speaker not in {"caller", "agent", "mixed"}:
+        source_speaker = speaker
     confirmed = {
         " ".join(str(term or "").split())
         for term in (confirm_terms or [])
@@ -305,7 +312,10 @@ def apply_correction(
         )
         if remaining:
             updated["loose"] = remaining
-        segments[segment_index] = updated
+        if silence:
+            segments.pop(segment_index)
+        else:
+            segments[segment_index] = updated
     else:
         t0_f = float(t0)
         t1_f = float(t1) if float(t1) > float(t0) else float(t0) + 0.5
@@ -318,7 +328,10 @@ def apply_correction(
             seg_speaker = str(seg.get("speaker") or "mixed")
             # A correction rewrites this speaker only. The other person
             # talking in the same window stays in the transcript.
-            if overlap > 0.05 and seg_speaker == speaker:
+            # Reassign the line being edited. The other person in the same
+            # window stays, even when the new label is that other speaker.
+            match_speaker = source_speaker if source_speaker != speaker else speaker
+            if overlap > 0.05 and seg_speaker == match_speaker:
                 same_speaker.append(seg)
             else:
                 kept.append(seg)
@@ -339,7 +352,8 @@ def apply_correction(
         )
         if remaining:
             replacement["loose"] = remaining
-        kept.append(replacement)
+        if not silence:
+            kept.append(replacement)
         kept.sort(key=lambda s: (float(s.get("t0") or 0.0), str(s.get("speaker") or "")))
         segments = kept
         t0, t1 = t0_f, t1_f
@@ -360,6 +374,13 @@ def apply_correction(
     try:
         from server.crm import save_analyzed_call
 
+        kept_summary = ""
+        with connect(path) as conn:
+            existing = conn.execute(
+                "SELECT summary FROM calls WHERE id = ?", (call_id,)
+            ).fetchone()
+            if existing is not None:
+                kept_summary = str(existing["summary"] or "")
         save_analyzed_call(
             call_id=call_id,
             started_at=man.get("started_at") or _now(),
@@ -369,7 +390,7 @@ def apply_correction(
             channel=man.get("channel") or "",
             uniqueid=man.get("uniqueid") or call_id,
             transcript=text_out,
-            summary="",
+            summary=kept_summary,
             language="he",
             speakers=speakers,
             audio=man.get("audio") or {},
@@ -380,7 +401,7 @@ def apply_correction(
 
     if confirmed:
         _promote_confirmed_terms(confirmed)
-    if before != after:
+    if before != after and after:
         _promote_lexicon(after)
 
     with connect(path) as conn:
@@ -432,7 +453,7 @@ def apply_correction(
             INSERT INTO asr_corrections(
               id, call_id, speaker, t0, t1, before_text, after_text,
               clip_path, status, adapter_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'applied', '', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
             """,
             (
                 correction_id,
@@ -443,6 +464,7 @@ def apply_correction(
                 before,
                 after,
                 clip_rel,
+                "silence" if silence else "applied",
                 _now(),
             ),
         )
@@ -475,7 +497,7 @@ def list_corrections(
         clauses.append("call_id = ?")
         params.append(call_id)
     if not include_approved:
-        clauses.append("status != 'approved'")
+        clauses.append("status NOT IN ('approved', 'silence')")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(limit, 1000)))
     with connect(path) as conn:
@@ -604,17 +626,18 @@ def correction_stats(path: Path | None = None) -> dict[str, Any]:
     from server.asr_score import is_significant_correction
 
     open_calls: set[str] = set()
-    approved_calls: set[str] = set()
+    resolved_calls: set[str] = set()
     unverified_corrections = 0
     significant = 0
     for row in rows:
         call_id = str(row.get("call_id") or "").strip()
-        approved = str(row.get("status") or "") == "approved"
-        if call_id and approved:
-            approved_calls.add(call_id)
+        status = str(row.get("status") or "")
+        resolved = status in {"approved", "silence"}
+        if call_id and resolved:
+            resolved_calls.add(call_id)
         elif call_id:
             open_calls.add(call_id)
-        if not approved:
+        if not resolved:
             unverified_corrections += 1
         if is_significant_correction(row.get("before_text"), row.get("after_text")):
             significant += 1
@@ -626,7 +649,7 @@ def correction_stats(path: Path | None = None) -> dict[str, Any]:
         "train_ready": ready,
         "unverified_calls": len(open_calls),
         "unverified_corrections": unverified_corrections,
-        "approved_calls": len(approved_calls - open_calls),
+        "approved_calls": len(resolved_calls - open_calls),
         "significant_corrections": significant,
     }
 

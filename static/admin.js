@@ -1,4 +1,4 @@
-import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=4";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 import { bindCallPlayers, callPlayerMarkup, savedPlaybackRate } from "./call-player.js?v=5";
@@ -79,6 +79,9 @@ const correctionsMsg = document.getElementById("correctionsMsg");
 const asrTrainStatus = document.getElementById("asrTrainStatus");
 const asrTrainBtn = document.getElementById("asrTrainBtn");
 const asrAdapterClearBtn = document.getElementById("asrAdapterClearBtn");
+const serverRestartBtn = document.getElementById("serverRestartBtn");
+const serverRestartReason = document.getElementById("serverRestartReason");
+let restartWait = false;
 const insightsResults = document.getElementById("insightsResults");
 const problemsResults = document.getElementById("problemsResults");
 
@@ -99,6 +102,9 @@ const compareElevenBtn = document.getElementById("compareElevenBtn");
 const tikaContactBtn = document.getElementById("tikaContactBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
 const shareCallBtn = document.getElementById("shareCallBtn");
+const speakerFocusBtn = document.getElementById("speakerFocusBtn");
+const speakerFocusStatus = document.getElementById("speakerFocusStatus");
+const SPEAKER_FOCUS_KEY = "hlb-speaker-focus";
 const shareLinkRow = document.getElementById("shareLinkRow");
 const shareLink = document.getElementById("shareLink");
 const copyShareBtn = document.getElementById("copyShareBtn");
@@ -801,6 +807,8 @@ async function compareActiveCallWithEleven() {
 let turnPlayTimer = null;
 let turnPlayAudio = null;
 let turnPlayEndedHandler = null;
+let turnPlayToken = 0;
+let turnPlayPreviewSpeaker = "";
 let unbindKaraoke = null;
 
 function stopKaraokeSync() {
@@ -825,6 +833,8 @@ function startKaraokeSync() {
 }
 
 function stopTurnPlayback() {
+  turnPlayToken += 1;
+  turnPlayPreviewSpeaker = "";
   if (turnPlayTimer) {
     clearTimeout(turnPlayTimer);
     turnPlayTimer = null;
@@ -847,40 +857,130 @@ function stopTurnPlayback() {
   }
   document.querySelectorAll(".turn-play.is-playing").forEach((btn) => {
     btn.classList.remove("is-playing");
-    const toEnd = btn.dataset.role === "play-to-end";
-    btn.textContent = toEnd ? "▶|" : "▶";
-    btn.setAttribute(
-      "aria-label",
-      toEnd ? "השמע עד הסוף" : "השמע תור"
-    );
-    btn.title = toEnd ? "השמע עד סוף השיחה" : "השמע תור";
+    paintTurnPlayButton(btn, false);
   });
+  paintSpeakerFocus();
 }
 
-function resolveTurnAudio() {
+function paintTurnPlayButton(button, playing) {
+  if (!button) return;
+  const toEnd = button.dataset.role === "play-to-end";
+  const speaker = button.dataset.speaker || "";
+  const who = speaker
+    ? speakerLabel(speaker, activeCallDetail?.speaker_names)
+    : "";
+  if (playing) {
+    button.textContent = "■";
+    button.setAttribute("aria-label", "עצור");
+    button.title = who ? `עצור · ${who}` : "עצור";
+    return;
+  }
+  button.textContent = toEnd ? "▶|" : "▶";
+  const label = toEnd
+    ? who
+      ? `השמע עד הסוף · ${who}`
+      : "השמע עד הסוף"
+    : who
+      ? `השמע ${who}`
+      : "השמע תור";
+  button.setAttribute("aria-label", label);
+  button.title = label;
+}
+
+function speakerFocusEnabled() {
+  try {
+    return sessionStorage.getItem(SPEAKER_FOCUS_KEY) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+
+function setSpeakerFocusEnabled(on) {
+  try {
+    sessionStorage.setItem(SPEAKER_FOCUS_KEY, on ? "1" : "0");
+  } catch (_) {
+    /* ignore */
+  }
+  paintSpeakerFocus();
+}
+
+function paintSpeakerFocus(activeSpeaker = "", { missingLeg = false, preview = false } = {}) {
+  const on = speakerFocusEnabled();
+  if (speakerFocusBtn) {
+    speakerFocusBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    speakerFocusBtn.title = on
+      ? "השמעת תור מערוץ הדובר בלבד"
+      : "השמעת תור מההקלטה המשולבת";
+  }
+  if (!speakerFocusStatus) return;
+  const speaker = activeSpeaker || turnPlayPreviewSpeaker;
+  if (preview && speaker) {
+    speakerFocusStatus.textContent = missingLeg
+      ? `השמעה: ערוץ ${speakerLabel(speaker, activeCallDetail?.speaker_names)} חסר`
+      : `השמעה: ${speakerLabel(speaker, activeCallDetail?.speaker_names)}`;
+    return;
+  }
+  if (!on) {
+    speakerFocusStatus.textContent = "התמקדות כבויה";
+    return;
+  }
+  if (missingLeg) {
+    speakerFocusStatus.textContent = "התמקדות: ערוץ הדובר חסר";
+    return;
+  }
+  if (speaker) {
+    speakerFocusStatus.textContent = `התמקדות: ${speakerLabel(
+      speaker,
+      activeCallDetail?.speaker_names
+    )}`;
+    return;
+  }
+  speakerFocusStatus.textContent = "התמקדות פעילה";
+}
+
+function audioForKind(kind) {
   const audios = [...(callDetailAudio?.querySelectorAll("audio") || [])];
-  if (!audios.length) return null;
   const srcOf = (audio) => audio.currentSrc || audio.src || "";
-  // Line times belong to the full recording. A mono leg can be a different length.
-  return (
-    audios.find((audio) => srcOf(audio).includes("/audio/mixed")) ||
-    audios[0]
-  );
+  return audios.find((audio) => srcOf(audio).includes(`/audio/${kind}`)) || null;
 }
 
-function playTurnSegment(t0, t1, speaker, button, { untilEnd = false } = {}) {
-  const audio = resolveTurnAudio();
+function resolveTurnAudio(speaker, { preferLeg = false } = {}) {
+  const audios = [...(callDetailAudio?.querySelectorAll("audio") || [])];
+  if (!audios.length) return { audio: null, missingLeg: false };
+  const mixed = audioForKind("mixed") || audios[0];
+  if (!preferLeg && !speakerFocusEnabled()) return { audio: mixed, missingLeg: false };
+  const kind = speaker === "caller" || speaker === "agent" ? speaker : "";
+  const leg = kind ? audioForKind(kind) : null;
+  if (leg) return { audio: leg, missingLeg: false };
+  return { audio: mixed, missingLeg: Boolean(kind) };
+}
+
+function playTurnSegment(
+  t0,
+  t1,
+  speaker,
+  button,
+  { untilEnd = false, restart = false, preferLeg = false } = {}
+) {
+  const resolved = resolveTurnAudio(speaker, { preferLeg });
+  const audio = resolved.audio;
   if (!audio) {
     if (callDetailRetranscribeStatus) {
       callDetailRetranscribeStatus.textContent = "אין הקלטה להשמעת התור.";
     }
     return;
   }
-  if (button?.classList.contains("is-playing")) {
+  if (button?.classList.contains("is-playing") && !restart) {
     stopTurnPlayback();
     return;
   }
   stopTurnPlayback();
+  const token = turnPlayToken;
+  if (preferLeg) turnPlayPreviewSpeaker = speaker || "mixed";
+  if (resolved.missingLeg && callDetailRetranscribeStatus) {
+    callDetailRetranscribeStatus.textContent = "ערוץ הדובר חסר — מנגן את ההקלטה המשולבת.";
+  }
+  paintSpeakerFocus(speaker, { missingLeg: resolved.missingLeg, preview: preferLeg });
   const start = Math.max(0, Number(t0) || 0);
   let end = Number(t1);
   if (!Number.isFinite(end) || end <= start) end = start + 1.5;
@@ -888,13 +988,13 @@ function playTurnSegment(t0, t1, speaker, button, { untilEnd = false } = {}) {
   const playStart = Math.max(0, start - 0.05);
   const playEnd = end + 0.15;
   if (button) {
+    if (preferLeg) button.dataset.speaker = speaker || "mixed";
     button.classList.add("is-playing");
-    button.textContent = "■";
-    button.setAttribute("aria-label", "עצור");
-    button.title = "עצור";
+    paintTurnPlayButton(button, true);
   }
   turnPlayAudio = audio;
   const startPlayback = () => {
+    if (token !== turnPlayToken) return;
     try {
       audio.currentTime = playStart;
     } catch (_) {
@@ -902,7 +1002,11 @@ function playTurnSegment(t0, t1, speaker, button, { untilEnd = false } = {}) {
     }
     const playPromise = audio.play();
     if (playPromise?.catch) {
-      playPromise.catch(() => stopTurnPlayback());
+      playPromise.catch((err) => {
+        if (token !== turnPlayToken) return;
+        if (err?.name === "AbortError") return;
+        stopTurnPlayback();
+      });
     }
     if (untilEnd) {
       turnPlayEndedHandler = () => stopTurnPlayback();
@@ -933,11 +1037,17 @@ function beginTurnEdit(article) {
     <div class="who-row">
       <div class="who">תיקון תור · ${speakerLabel(turn.speaker, activeCallDetail?.speaker_names)}</div>
       <div class="turn-play-group">
-        <button type="button" class="turn-play" data-role="play" aria-label="השמע תור" title="השמע תור">▶</button>
-        <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
+        <button type="button" class="turn-play" data-role="play" data-speaker="${escapeHtml(turn.speaker || "mixed")}" aria-label="השמע תור" title="השמע תור">▶</button>
+        <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" data-speaker="${escapeHtml(turn.speaker || "mixed")}" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
+        <span class="turn-play-source" data-role="play-source"></span>
       </div>
     </div>
     <div class="turn-edit">
+      ${
+        Array.isArray(turn.loose) && turn.loose.length
+          ? `<div class="turn-loose" dir="auto">${highlightLoose(turn.text, turn.loose, escapeHtml, { approve: true, fill: true })}</div>`
+          : ""
+      }
       <textarea dir="auto">${escapeHtml(turn.text)}</textarea>
       <div class="turn-edit-row">
         <select data-role="speaker">
@@ -948,16 +1058,42 @@ function beginTurnEdit(article) {
         <label>מ־<input data-role="t0" type="number" step="0.1" value="${Number(turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
         <label>עד־<input data-role="t1" type="number" step="0.1" value="${Number(turn.t1 || turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
         <button type="button" class="primary-btn" data-role="save">שמור תיקון</button>
+        <button type="button" class="ghost-btn" data-role="silence" title="המילים לא נאמרו. השורה יורדת, והאימון לומד שהקטע בלי דיבור">אין דיבור</button>
         <button type="button" class="ghost-btn" data-role="cancel">ביטול</button>
       </div>
     </div>`;
-  const playFromEdit = (button, untilEnd) => {
+  const selectedSpeaker = () =>
+    article.querySelector('[data-role="speaker"]')?.value || turn.speaker || "mixed";
+  const paintEditPlayback = () => {
+    const speaker = selectedSpeaker();
+    const label = speakerLabel(speaker, activeCallDetail?.speaker_names);
+    const source = article.querySelector('[data-role="play-source"]');
+    if (source) source.textContent = `השמעה: ${label}`;
+    article.querySelectorAll(".turn-play").forEach((btn) => {
+      btn.dataset.speaker = speaker;
+      paintTurnPlayButton(btn, btn.classList.contains("is-playing"));
+    });
+    const playing = Boolean(article.querySelector(".turn-play.is-playing"));
+    paintSpeakerFocus(speaker, { preview: true });
+    if (!playing) turnPlayPreviewSpeaker = speaker;
+  };
+  const playFromEdit = (button, untilEnd, { restart = false } = {}) => {
     const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
     const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
-    const speaker =
-      article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
-    playTurnSegment(t0, t1, speaker, button, { untilEnd });
+    playTurnSegment(t0, t1, selectedSpeaker(), button, {
+      untilEnd,
+      restart,
+      preferLeg: true,
+    });
+    paintEditPlayback();
   };
+  paintEditPlayback();
+  article.querySelector('[data-role="speaker"]')?.addEventListener("change", () => {
+    const playing = article.querySelector(".turn-play.is-playing");
+    paintEditPlayback();
+    if (!playing) return;
+    playFromEdit(playing, playing.dataset.role === "play-to-end", { restart: true });
+  });
   article.querySelector('[data-role="play"]')?.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -974,14 +1110,12 @@ function beginTurnEdit(article) {
     stopTurnPlayback();
     renderCallDetail(activeCallDetail, activeCallDetailId);
   });
-  article.querySelector('[data-role="save"]')?.addEventListener("click", async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const text = article.querySelector("textarea")?.value || "";
+  const saveTurn = async (silence) => {
+    const text = silence ? "" : article.querySelector("textarea")?.value || "";
     const speaker = article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
     const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
     const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
-    const btn = article.querySelector('[data-role="save"]');
+    const btn = article.querySelector(silence ? '[data-role="silence"]' : '[data-role="save"]');
     if (btn) btn.disabled = true;
     try {
       const res = await apiFetch(
@@ -989,7 +1123,14 @@ function beginTurnEdit(article) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, speaker, t0, t1 }),
+          body: JSON.stringify({
+            text,
+            speaker,
+            t0,
+            t1,
+            silence,
+            from_speaker: turn.speaker,
+          }),
         }
       );
       if (!res.ok) throw new Error(await res.text());
@@ -1008,14 +1149,28 @@ function beginTurnEdit(article) {
         activeCallDetailId
       );
       if (callDetailRetranscribeStatus) {
-        callDetailRetranscribeStatus.textContent = "התיקון נשמר לקליפ זהב ולמילון.";
+        callDetailRetranscribeStatus.textContent = silence
+          ? "השורה ירדה. האימון הבא ילמד שהקטע בלי מילים."
+          : "התיקון נשמר לקליפ זהב ולמילון.";
       }
     } catch (err) {
       if (btn) btn.disabled = false;
       if (callDetailRetranscribeStatus) {
-        callDetailRetranscribeStatus.textContent = "שמירת התיקון נכשלה.";
+        callDetailRetranscribeStatus.textContent = silence
+          ? "מחיקת השורה נכשלה."
+          : "שמירת התיקון נכשלה.";
       }
     }
+  };
+  article.querySelector('[data-role="save"]')?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    await saveTurn(false);
+  });
+  article.querySelector('[data-role="silence"]')?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    await saveTurn(true);
   });
 }
 
@@ -1040,6 +1195,7 @@ async function openCallDetail(callId) {
   callDetailAudio.innerHTML = "";
   callDetailSpeakers.innerHTML = `<p class="live-empty">טוען תמליל מלא…</p>`;
   callDetailRaw.textContent = "";
+  paintSpeakerFocus();
   callDetailDialog.showModal();
   try {
     let call = null;
@@ -1179,6 +1335,21 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (!isAdmin()) return;
     keepLooseDetected(keepBtn);
+    return;
+  }
+  const suggestBtn = e.target.closest?.('[data-role="suggest"]');
+  if (suggestBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isAdmin()) return;
+    const article = suggestBtn.closest("article.speaker-turn");
+    const field = article?.querySelector("textarea");
+    const from = suggestBtn.dataset.from || "";
+    const to = suggestBtn.dataset.to || "";
+    if (field && to) {
+      const next = applyLooseText(field.value, from, to);
+      if (next !== field.value) field.value = next;
+    }
     return;
   }
   const approveBtn = e.target.closest?.('[data-role="approve"]');
@@ -2049,6 +2220,12 @@ async function loadLexicon() {
 }
 
 function renderCorrections(items, stats, train) {
+  const showingResolved = document.getElementById("showApprovedCorrections")?.checked;
+  if (!showingResolved) {
+    items = (items || []).filter(
+      (row) => !["approved", "silence"].includes(String(row.status || ""))
+    );
+  }
   if (asrTrainStatus) {
     const ready = stats?.train_ready
       ? "מוכן לאימון"
@@ -2140,6 +2317,128 @@ function formatGain(value) {
   return rounded > 0 ? `+${rounded}` : String(rounded);
 }
 
+function renderTrainingChart(history) {
+  const clips = Array.isArray(history?.clips) ? history.clips : [];
+  const scores = Array.isArray(history?.scores) ? history.scores : [];
+  const trains = Array.isArray(history?.trains) ? history.trains : [];
+  const timeOf = (value) => {
+    const text = String(value || "");
+    const iso = text.length === 10 ? `${text}T12:00:00Z` : text;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const stamp = (ms) => {
+    const date = new Date(ms);
+    return `${date.getUTCDate()}.${date.getUTCMonth() + 1}`;
+  };
+  const clipPts = clips
+    .map((row) => ({
+      t: timeOf(row.t),
+      total: Number(row.total) || 0,
+      added: Number(row.added) || 0,
+    }))
+    .filter((row) => row.t != null)
+    .sort((a, b) => a.t - b.t);
+  const scorePts = scores
+    .map((row) => ({
+      t: timeOf(row.t),
+      score: Number(row.model_score),
+      gain: row.gain,
+    }))
+    .filter((row) => row.t != null && Number.isFinite(row.score))
+    .sort((a, b) => a.t - b.t);
+  const trainPts = trains
+    .map((row) => ({
+      t: timeOf(row.t),
+      clips: Number(row.clips) || 0,
+    }))
+    .filter((row) => row.t != null)
+    .sort((a, b) => a.t - b.t);
+  const times = [...clipPts, ...scorePts, ...trainPts].map((row) => row.t);
+  if (!times.length) return "";
+  let minT = Math.min(...times);
+  let maxT = Math.max(...times);
+  if (minT === maxT) {
+    minT -= 86400000;
+    maxT += 86400000;
+  }
+  const maxClip = Math.max(1, ...clipPts.map((row) => row.total), ...trainPts.map((row) => row.clips));
+  const width = 640;
+  const height = 210;
+  const left = 36;
+  const right = 42;
+  const top = 16;
+  const bottom = 30;
+  const plotW = width - left - right;
+  const plotH = height - top - bottom;
+  const xOf = (t) => left + ((t - minT) / (maxT - minT)) * plotW;
+  const yClip = (value) => top + plotH - (value / maxClip) * plotH;
+  const yScore = (value) => top + plotH - (Math.max(0, Math.min(100, value)) / 100) * plotH;
+  const poly = (rows, y) => rows.map((row) => `${xOf(row.t).toFixed(1)},${y(row).toFixed(1)}`).join(" ");
+  const grid = [0, 0.5, 1]
+    .map((part) => {
+      const y = (top + plotH * (1 - part)).toFixed(1);
+      return `<line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}" class="train-grid" />`;
+    })
+    .join("");
+  const scoreAxis = [0, 50, 100]
+    .map((value) => `<text x="${left - 6}" y="${(yScore(value) + 3).toFixed(1)}" class="train-axis score-axis">${value}</text>`)
+    .join("");
+  const clipMarks = [...new Set([0, Math.round(maxClip / 2), maxClip])];
+  const clipAxis = clipMarks
+    .map((value) => `<text x="${width - right + 6}" y="${(yClip(value) + 3).toFixed(1)}" class="train-axis">${value}</text>`)
+    .join("");
+  let lastLabel = -999;
+  const dateLabels = [...clipPts.map((row) => row.t), ...scorePts.map((row) => row.t)]
+    .sort((a, b) => a - b)
+    .filter((t) => {
+      const x = xOf(t);
+      if (x - lastLabel < 48) return false;
+      lastLabel = x;
+      return true;
+    })
+    .map((t) => `<text x="${xOf(t).toFixed(1)}" y="${height - 8}" class="train-axis train-date">${stamp(t)}</text>`)
+    .join("");
+  const clipLine = clipPts.length > 1
+    ? `<polyline points="${poly(clipPts, (row) => yClip(row.total))}" class="train-line-clips" />`
+    : "";
+  const clipDots = clipPts
+    .map((row) => {
+      const title = `${stamp(row.t)} · ${row.total} נקודות · ${row.added} חדשות`;
+      return `<circle cx="${xOf(row.t).toFixed(1)}" cy="${yClip(row.total).toFixed(1)}" r="3.2" class="train-dot-clips"><title>${escapeHtml(title)}</title></circle>`;
+    })
+    .join("");
+  const scoreLine = scorePts.length > 1
+    ? `<polyline points="${poly(scorePts, (row) => yScore(row.score))}" class="train-line-score" />`
+    : "";
+  const scoreDots = scorePts
+    .map((row) => {
+      const gain = row.gain == null ? "" : ` · ${formatGain(row.gain)}`;
+      const title = `${stamp(row.t)} · ציון ${formatScore(row.score)}${gain}`;
+      const x = xOf(row.t).toFixed(1);
+      const y = yScore(row.score).toFixed(1);
+      return `<g><circle cx="${x}" cy="${y}" r="4.5" class="train-dot-score"><title>${escapeHtml(title)}</title></circle><text x="${x}" y="${(Number(y) - 8).toFixed(1)}" class="train-score-label">${escapeHtml(formatScore(row.score))}</text></g>`;
+    })
+    .join("");
+  const trainDots = trainPts
+    .map((row) => {
+      const title = `אימון ${stamp(row.t)} · ${row.clips} נקודות`;
+      return `<circle cx="${xOf(row.t).toFixed(1)}" cy="${yClip(row.clips).toFixed(1)}" r="5.5" class="train-dot-run"><title>${escapeHtml(title)}</title></circle>`;
+    })
+    .join("");
+  return `
+    <figure class="train-chart">
+      <figcaption class="train-chart-legend">
+        <span><i class="swatch swatch-clips"></i> נקודות אימון</span>
+        <span><i class="swatch swatch-score"></i> ציון המודל</span>
+        <span><i class="swatch swatch-run"></i> אימון שהסתיים</span>
+      </figcaption>
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="נקודות אימון וציון לאורך זמן" dir="ltr">
+        ${grid}${clipLine}${trainDots}${clipDots}${scoreLine}${scoreDots}${scoreAxis}${clipAxis}${dateLabels}
+      </svg>
+    </figure>`;
+}
+
 function renderCorrectionIndicators(stats, train) {
   const host = document.getElementById("correctionIndicators");
   if (!host) return;
@@ -2163,6 +2462,7 @@ function renderCorrectionIndicators(stats, train) {
     ? `נמדדו ${score.measured} קטעים עם תיקון משמעותי · ${score.improved || 0} השתפרו`
     : score?.message || "עוד לא נמדד המודל מול תיקונים משמעותיים.";
   host.innerHTML = `
+    ${renderTrainingChart(train?.history)}
     <div class="stats">
       <div class="stat">
         <strong id="unverifiedCallCount">${stats?.unverified_calls ?? 0}</strong>
@@ -2320,6 +2620,30 @@ async function saveCorrectionText(id, text, approve = false, silence = false) {
   }
 }
 
+function correctionRowById(correctionId) {
+  return (
+    correctionsResults?.querySelector(
+      `[data-role='save-correction'][data-id='${CSS.escape(correctionId || "")}']`
+    )?.closest(".correction-row") || null
+  );
+}
+
+function neighboringCorrectionRow(card) {
+  if (!card) return correctionsResults?.querySelector(".correction-row") || null;
+  let next = card.nextElementSibling;
+  while (next && !next.classList.contains("correction-row")) next = next.nextElementSibling;
+  if (next) return next;
+  let prev = card.previousElementSibling;
+  while (prev && !prev.classList.contains("correction-row")) prev = prev.previousElementSibling;
+  return prev;
+}
+
+function clearEmptyCorrectionQueue() {
+  if (correctionsResults && !correctionsResults.querySelector(".correction-row")) {
+    correctionsResults.innerHTML = `<p class="live-empty">אין שיחות שממתינות לאישור.</p>`;
+  }
+}
+
 function hideApprovedCall(callId, correctionId) {
   const showing = document.getElementById("showApprovedCorrections")?.checked;
   if (!showing && correctionStudio?.open) correctionStudio.close();
@@ -2335,8 +2659,42 @@ function hideApprovedCall(callId, correctionId) {
     const card = node.classList.contains("correction-row") ? node : node.closest(".correction-row");
     card?.remove();
   });
-  if (correctionsResults && !correctionsResults.querySelector(".correction-row")) {
-    correctionsResults.innerHTML = `<p class="live-empty">אין שיחות שממתינות לאישור.</p>`;
+  clearEmptyCorrectionQueue();
+}
+
+function hideSilencedCorrection(correctionId, { followNext = false } = {}) {
+  const showing = document.getElementById("showApprovedCorrections")?.checked;
+  const card = correctionRowById(correctionId);
+  const next = neighboringCorrectionRow(card);
+  if (showing) {
+    if (card) {
+      const meta = card.querySelector(".correction-meta");
+      if (meta) meta.textContent = meta.textContent.replace(/·\s*\S+\s*$/, "· silence");
+      const field = card.querySelector("textarea");
+      if (field) field.value = "";
+      if (!card.querySelector(".correction-quiet")) {
+        const note = document.createElement("p");
+        note.className = "correction-quiet";
+        note.textContent = "שקט — האימון הבא ילמד את הקליפ בלי מילים";
+        card.querySelector(".correction-meta")?.after(note);
+      }
+    }
+    if (correctionStudio?.open && followNext && next && next !== card) {
+      openCorrectionStudio(next);
+      return;
+    }
+    if (correctionStudio?.open && correctionStudio.dataset.id === correctionId) {
+      if (correctionStudioText) correctionStudioText.value = "";
+      const metaEl = document.getElementById("correctionStudioMeta");
+      if (metaEl) metaEl.textContent = metaEl.textContent.replace(/·\s*\S+\s*$/, "· silence");
+    }
+    return;
+  }
+  card?.remove();
+  clearEmptyCorrectionQueue();
+  if (correctionStudio?.open) {
+    if (followNext && next) openCorrectionStudio(next);
+    else correctionStudio.close();
   }
 }
 
@@ -2371,9 +2729,12 @@ correctionsResults?.addEventListener("click", async (event) => {
   }
   if (saved.stats) paintQueueStats(saved.stats);
   if (silence) {
-    if (field) field.value = "";
+    const showingApproved = document.getElementById("showApprovedCorrections")?.checked;
+    hideSilencedCorrection(button.dataset.id || "", { followNext: false });
     if (correctionsMsg) {
-      correctionsMsg.textContent = "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים.";
+      correctionsMsg.textContent = showingApproved
+        ? "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים."
+        : "הקליפ סומן כשקט וירד מהרשימה.";
     }
     return;
   }
@@ -2468,8 +2829,10 @@ async function saveStudioCorrection(approve, silence = false) {
   const field = card?.closest(".correction-row")?.querySelector("textarea");
   if (field) field.value = silence ? "" : text;
   if (silence) {
-    if (correctionStudioText) correctionStudioText.value = "";
-    const note = "הקליפ סומן כשקט. האימון הבא ילמד אותו בלי מילים.";
+    hideSilencedCorrection(id, { followNext: true });
+    const note = correctionStudio?.open
+      ? "הקליפ סומן כשקט. עוברים לקליפ הבא."
+      : "הקליפ סומן כשקט וירד מהרשימה.";
     if (correctionStudioMsg) correctionStudioMsg.textContent = note;
     if (correctionsMsg) correctionsMsg.textContent = note;
     return;
@@ -2501,6 +2864,95 @@ document.querySelectorAll(".tab").forEach((btn) => {
 });
 window.addEventListener("hashchange", () => {
   activateTab(tabFromLocation(), { updateHash: false });
+});
+
+function paintServerRestart(data) {
+  if (!serverRestartBtn) return;
+  const reason = String(data?.reason || "");
+  const allowed = !!data?.allowed && !reason;
+  serverRestartBtn.disabled = restartWait || !allowed;
+  serverRestartBtn.dataset.restartAllowed = allowed ? "1" : "0";
+  serverRestartBtn.title = allowed ? "השרת פנוי" : reason;
+  if (serverRestartReason) serverRestartReason.textContent = allowed ? "" : reason;
+}
+
+async function readApiDetail(res) {
+  const data = await res.json().catch(() => null);
+  if (data && typeof data.detail === "string" && data.detail) return data.detail;
+  if (data && typeof data.reason === "string" && data.reason) return data.reason;
+  return "";
+}
+
+async function refreshServerRestart() {
+  if (!isAdmin() || restartWait || !serverRestartBtn) return;
+  try {
+    const res = await apiFetch("/api/admin/server/restart");
+    if (!res.ok) return;
+    paintServerRestart(await res.json());
+  } catch (_) {
+    /* login redirect or a restart already dropping the socket */
+  }
+}
+
+async function waitForServerRestart(oldPid) {
+  restartWait = true;
+  serverRestartBtn.disabled = true;
+  if (serverRestartReason) serverRestartReason.textContent = "ממתין שהשרת יחזור…";
+  const started = Date.now();
+  while (Date.now() - started < 180000) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      const res = await fetch("/api/admin/server/restart", { credentials: "same-origin" });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data?.pid && Number(data.pid) !== Number(oldPid)) {
+        location.reload();
+        return;
+      }
+      if (data?.reason) {
+        restartWait = false;
+        paintServerRestart(data);
+        return;
+      }
+    } catch (_) {
+      if (serverRestartReason) serverRestartReason.textContent = "השרת עולה מחדש…";
+    }
+  }
+  restartWait = false;
+  if (serverRestartReason) {
+    serverRestartReason.textContent = "השרת עוד לא חזר. רענן את הדף בעוד רגע.";
+  }
+  serverRestartBtn.disabled = false;
+}
+
+serverRestartBtn?.addEventListener("click", async () => {
+  if (restartWait || serverRestartBtn.disabled) return;
+  if (!window.confirm("להפעיל מחדש את השרת עכשיו?")) return;
+  let current = null;
+  try {
+    const statusRes = await apiFetch("/api/admin/server/restart");
+    current = statusRes.ok ? await statusRes.json() : null;
+  } catch (_) {
+    return;
+  }
+  if (!current?.allowed) {
+    paintServerRestart(current || { allowed: false, reason: "שיחה חיה" });
+    return;
+  }
+  serverRestartBtn.disabled = true;
+  if (serverRestartReason) serverRestartReason.textContent = "מפעיל מחדש…";
+  const res = await apiFetch("/api/admin/server/restart", { method: "POST" });
+  if (res.status === 409) {
+    const detail = await readApiDetail(res);
+    paintServerRestart({ allowed: false, reason: detail || "לא פנוי" });
+    return;
+  }
+  if (!res.ok) {
+    serverRestartBtn.disabled = false;
+    if (serverRestartReason) serverRestartReason.textContent = "ההפעלה מחדש נכשלה.";
+    return;
+  }
+  await waitForServerRestart(current.pid);
 });
 
 asrTrainBtn?.addEventListener("click", async () => {
@@ -2847,6 +3299,13 @@ async function copyActiveShareLink() {
       : "לא ניתן להעתיק — סמן את הקישור ידנית.";
   }
 }
+
+speakerFocusBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  const next = !speakerFocusEnabled();
+  setSpeakerFocusEnabled(next);
+  if (turnPlayAudio) stopTurnPlayback();
+});
 
 shareCallBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
@@ -3510,6 +3969,8 @@ if (await ensureSession()) {
   if (isAdmin()) {
     await loadUsers();
     await loadExtensionAliases();
+    await refreshServerRestart();
+    setInterval(refreshServerRestart, 4000);
   }
   // Live PBX events → update "כל השיחות" without a manual refresh.
   connectAdminLiveWs();

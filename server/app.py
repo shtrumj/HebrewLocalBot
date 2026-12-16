@@ -139,6 +139,8 @@ def _auth_needs_admin(path: str, method: str) -> bool:
         return True
     if path.startswith("/api/admin/calls") and m != "GET":
         return True
+    if path.startswith("/api/admin/server"):
+        return True
     if m == "POST" and path.startswith("/api/calls/"):
         # retranscribe / corrections / context / eleven / deltas / summarize
         return True
@@ -314,7 +316,10 @@ async def favicon() -> FileResponse:
 
 @app.get("/admin")
 async def admin() -> FileResponse:
-    return FileResponse(STATIC_DIR / "admin.html")
+    return FileResponse(
+        STATIC_DIR / "admin.html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/login")
@@ -855,12 +860,14 @@ async def admin_lexicon_delete(term_id: str) -> dict:
 
 
 class CorrectionRequest(BaseModel):
-    text: str
+    text: str = ""
     speaker: str = "agent"
     t0: float = 0.0
     t1: float = 0.0
     segment_index: Optional[int] = None
     confirm_terms: Optional[list[str]] = None
+    silence: bool = False
+    from_speaker: Optional[str] = None
 
 
 @app.post("/api/calls/{call_id}/corrections")
@@ -875,6 +882,8 @@ async def call_correction(call_id: str, body: CorrectionRequest) -> dict:
             t1=body.t1,
             segment_index=body.segment_index,
             confirm_terms=body.confirm_terms,
+            silence=body.silence,
+            from_speaker=body.from_speaker,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -925,7 +934,7 @@ async def admin_correction_edit(correction_id: str, body: CorrectionEditRequest)
 
 @app.get("/api/admin/asr/train")
 async def admin_asr_train_status() -> dict:
-    from server.asr_score import load_score_report, score_busy
+    from server.asr_score import load_score_report, score_busy, training_history
     from server.asr_train.inference import active_adapter_path
     from server.asr_train.train import training_busy
 
@@ -936,6 +945,7 @@ async def admin_asr_train_status() -> dict:
         "active_adapter": active_adapter_path(),
         "score": load_score_report(),
         "score_busy": score_busy(),
+        "history": training_history(),
     }
 
 
@@ -960,6 +970,29 @@ async def admin_asr_train_start() -> dict:
     except Exception as exc:
         logger.exception("ASR train failed to start")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/server/restart")
+async def admin_server_restart_status() -> dict:
+    from server.server_restart import restart_status
+
+    return await asyncio.to_thread(restart_status)
+
+
+@app.post("/api/admin/server/restart")
+async def admin_server_restart() -> dict:
+    from server.server_restart import RestartRejected, begin_restart, commit_restart_exit
+
+    try:
+        proc = await asyncio.to_thread(begin_restart)
+    except RestartRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _commit_later() -> None:
+        asyncio.get_running_loop().create_task(asyncio.to_thread(commit_restart_exit, proc))
+
+    asyncio.get_running_loop().call_later(0.45, _commit_later)
+    return {"ok": True, "restarting": True, "pid": os.getpid()}
 
 
 @app.post("/api/admin/asr/adapter/clear")
@@ -1605,6 +1638,14 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     creds = load_credentials()
+    if os.getenv("HLB_RESTART_WAIT") == "1":
+        from server.server_restart import wait_for_listen_port
+
+        host = str(creds["host"])
+        port = int(creds["port"])
+        if not wait_for_listen_port(host, port):
+            logger.error("restart child gave up waiting for port %s", port)
+            return
     uvicorn.run(
         "server.app:app",
         host=creds["host"],

@@ -97,6 +97,92 @@ def test_apply_correction_writes_gold_clip(tmp_path: Path, monkeypatch):
     assert rows3[0]["after_text"] == "טרוט שלום אושר"
 
 
+def test_silence_on_a_turn_drops_that_line_and_keeps_the_other(tmp_path: Path, monkeypatch):
+    def isolated(call_id: str, create: bool = True) -> Path:
+        folder = tmp_path / "catalog" / call_id
+        if create:
+            folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    monkeypatch.setattr("server.storage.resolve_call_dir", isolated)
+    monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
+
+    call_id = "call-quiet-turn"
+    base = catalog_dir(call_id)
+    pcm = np.full(16_000 * 30, 800, dtype="<i2").tobytes()
+    write_wav_pcm16(base / "caller.wav", pcm)
+    write_wav_pcm16(base / "agent.wav", pcm)
+    save_manifest(call_id, {"started_at": "2026-12-16T07:29:09+00:00", "channel": "SIP/209"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "agent", "text": "אופק אלבז ואילן בתמיכה מרחוק.", "t0": 23.06, "t1": 25.70, "final": True},
+            {"speaker": "caller", "text": "נדבר עם אילן.", "t0": 23.36, "t1": 24.26, "final": True},
+            {"speaker": "caller", "text": "אוקיי, תודה.", "t0": 25.74, "t1": 27.22, "final": True},
+        ],
+    )
+    from server.corrections import export_training_rows
+
+    result = apply_correction(
+        call_id,
+        text="",
+        speaker="caller",
+        t0=23.36,
+        t1=24.26,
+        silence=True,
+        path=db,
+    )
+    texts = [(seg["speaker"], seg["text"]) for seg in result["segments"]]
+    assert ("caller", "נדבר עם אילן.") not in texts
+    assert ("agent", "אופק אלבז ואילן בתמיכה מרחוק.") in texts
+    assert ("caller", "אוקיי, תודה.") in texts
+    assert result["correction"]["status"] == "silence"
+    assert result["correction"]["after_text"] == ""
+    rows = export_training_rows(path=db)
+    assert rows[0]["silence"] is True
+    assert rows[0]["sentence"] == ""
+
+
+def test_reassigning_a_turn_moves_only_that_speaker(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
+
+    call_id = "call-reassign"
+    base = catalog_dir(call_id)
+    pcm = np.full(16_000 * 60, 700, dtype="<i2").tobytes()
+    write_wav_pcm16(base / "caller.wav", pcm)
+    write_wav_pcm16(base / "agent.wav", pcm)
+    save_manifest(call_id, {"started_at": "2026-12-16T08:49:14+00:00", "channel": "SIP/207"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "caller", "text": "כי התדירות שלהם", "t0": 44.8, "t1": 49.2, "final": True},
+            {"speaker": "agent", "text": "זה רק בבוקר", "t0": 48.2, "t1": 51.1, "final": True},
+        ],
+    )
+    result = apply_correction(
+        call_id,
+        text="כי התדירות שלהם",
+        speaker="agent",
+        from_speaker="caller",
+        t0=44.8,
+        t1=49.2,
+        path=db,
+    )
+    rows = [(seg["speaker"], seg["text"]) for seg in result["segments"]]
+    assert ("caller", "כי התדירות שלהם") not in rows
+    assert ("agent", "כי התדירות שלהם") in rows
+    assert ("agent", "זה רק בבוקר") in rows
+
+
 def test_correction_keeps_the_other_speaker(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
     monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")
@@ -325,3 +411,45 @@ def test_approving_one_fix_closes_the_whole_call(tmp_path: Path, monkeypatch):
     assert stats["approved_calls"] == 1
     visible = list_corrections(path=db, include_approved=False)
     assert [row["id"] for row in visible] == ["b1"]
+
+
+def test_silence_correction_leaves_default_queue(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
+    db = tmp_path / "test.db"
+    call_id = "call-quiet-queue"
+    save_manifest(call_id, {"channel": "SIP/206"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "caller", "text": "אוקיי, אז אין", "t0": 79.2, "t1": 80.1, "final": True},
+            {"speaker": "agent", "text": "אין מה לעשות", "t0": 79.4, "t1": 81.5, "final": True},
+        ],
+    )
+    from server.corrections import ensure_corrections_table, update_correction_text
+    from server.db import connect
+
+    ensure_corrections_table(db)
+    with connect(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES
+              ('quiet', ?, 'caller', 79.2, 80.1, 'אוקיי, אז אין', 'אוקיי, אז אין', '', 'applied', '', '1'),
+              ('keep', 'call-keep', 'agent', 1, 2, 'לפני', 'אחרי', '', 'applied', '', '2')
+            """,
+            (call_id,),
+        )
+    assert correction_stats(path=db)["unverified_corrections"] == 2
+    item = update_correction_text("quiet", "", path=db, silence=True)
+    assert item["status"] == "silence"
+    visible = list_corrections(path=db, include_approved=False)
+    assert [row["id"] for row in visible] == ["keep"]
+    stored = list_corrections(path=db)
+    assert {row["id"] for row in stored} == {"quiet", "keep"}
+    stats = correction_stats(path=db)
+    assert stats["unverified_calls"] == 1
+    assert stats["unverified_corrections"] == 1

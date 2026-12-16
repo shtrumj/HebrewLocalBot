@@ -1,4 +1,4 @@
-import { highlightLoose, mergeLoose } from "./loose-marks.js?v=3";
+import { highlightLoose, mergeLoose } from "./loose-marks.js?v=4";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=5";

@@ -519,8 +519,26 @@ class LiveCallStreamer:
             self.call.segments = retroactive_name_repair(
                 self.call.segments or [], extra_terms=lexicon
             )
+            relisten = None
+            try:
+                from server.call_summary import (
+                    _samples_from_audio_paths,
+                    context_relisten_fn,
+                )
+                from server.config import MODEL, load_credentials
+
+                samples = _samples_from_audio_paths(audio_by)
+                if samples:
+                    creds = load_credentials()
+                    relisten = context_relisten_fn(
+                        samples,
+                        model_id=creds.get("model", MODEL),
+                        language="he",
+                    )
+            except Exception:
+                logger.debug("live context relisten setup failed", exc_info=True)
             self.call.segments = mark_loose_context(
-                self.call.segments, lexicon=lexicon
+                self.call.segments, lexicon=lexicon, relisten_fn=relisten
             )
         except Exception:
             logger.debug("loose context on live call failed", exc_info=True)

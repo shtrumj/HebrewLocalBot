@@ -509,6 +509,40 @@ def mix_residual_ratio(
     return best
 
 
+def leg_omits_other_voice(
+    leg: np.ndarray,
+    other: np.ndarray,
+    mixed: np.ndarray,
+    *,
+    sample_rate: int = 16_000,
+) -> bool:
+    """True when `other` is speaking in the mix and this file is silent there.
+
+    A pasted copy of the mix contains that other voice. A real MixMonitor
+    side does not. The loud customer can still leave a residual under
+    `_MIX_COPY_RESIDUAL`, because the quieter person is only a fraction of
+    the mix energy. Silence during the other person's turns is what shows
+    the file is one side, not the mix.
+    """
+    n = min(int(leg.size), int(other.size), int(mixed.size))
+    step = max(1, int(0.4 * sample_rate))
+    if n < step * 4:
+        return False
+    leg64 = np.asarray(leg[:n], dtype=np.float64)
+    other64 = np.asarray(other[:n], dtype=np.float64)
+    mix64 = np.asarray(mixed[:n], dtype=np.float64)
+    hits = 0
+    for index in range(0, n - step, step):
+        leg_rms = float(np.sqrt(np.mean(np.square(leg64[index : index + step]))))
+        other_rms = float(np.sqrt(np.mean(np.square(other64[index : index + step]))))
+        mix_rms = float(np.sqrt(np.mean(np.square(mix64[index : index + step]))))
+        if other_rms >= 400.0 and leg_rms < 40.0 and mix_rms >= 250.0:
+            hits += 1
+            if hits >= 3:
+                return True
+    return False
+
+
 def _parse_started(value: Any) -> Optional[datetime]:
     if not value or not isinstance(value, str):
         return None
@@ -701,18 +735,35 @@ def partition_legs(
         mixed_samples, mixed_rate = read_wav_f32(mixed_path)
         clean: list[tuple[str, Path]] = []
         demoted: list[tuple[str, Path]] = []
+        mono_audio: dict[str, np.ndarray] = {}
+        prepared: list[tuple[str, Path, np.ndarray]] = []
         for kind, path in keepers:
+            if kind == "mixed":
+                prepared.append((kind, path, np.zeros(0, dtype=np.float32)))
+                continue
+            samples, _rate = read_wav_f32(path)
+            mono_audio[kind] = samples
+            prepared.append((kind, path, samples))
+        for kind, path, samples in prepared:
             if kind == "mixed":
                 clean.append((kind, path))
                 continue
-            samples, _rate = read_wav_f32(path)
             # A loud window of a real side correlates ~1 with the mix, because
             # the mix contains that voice. That is not a copy. Demote only when
-            # subtracting the file leaves the mix almost silent.
+            # subtracting the file leaves the mix almost silent. A dominant
+            # real side also leaves a low residual; keep it when it goes
+            # silent while the other side is the one in the mix.
             residual = mix_residual_ratio(
                 samples, mixed_samples, sample_rate=mixed_rate
             )
-            if residual < _MIX_COPY_RESIDUAL:
+            omits_other = any(
+                leg_omits_other_voice(
+                    samples, other, mixed_samples, sample_rate=mixed_rate
+                )
+                for name, other in mono_audio.items()
+                if name != kind and other.size
+            )
+            if residual < _MIX_COPY_RESIDUAL and not omits_other:
                 demoted.append((kind, path))
             else:
                 clean.append((kind, path))
@@ -960,6 +1011,20 @@ def _reliable_f0(samples: np.ndarray, t0: float, t1: float, sample_rate: int) ->
     return pitched
 
 
+def single_recording_speaker(kind: str, *, desk: bool) -> str | None:
+    """Who spoke when MixMonitor kept only one side.
+
+    A desk file, or the mix that is just that desk, is the agent. An outside
+    file is the caller. An unlabeled mix still needs a pitch split.
+    """
+    side = (kind or "").strip().lower()
+    if side in {"caller", "agent"}:
+        return side
+    if side == "mixed" and desk:
+        return "agent"
+    return None
+
+
 def assign_speakers_by_signature(
     words: list[dict[str, Any]],
     samples: np.ndarray,
@@ -1002,7 +1067,9 @@ def assign_speakers_by_signature(
         for cluster in (0, 1):
             if np.any(labels == cluster):
                 centers[cluster] = float(logf[labels == cluster].mean())
-    if float(np.exp(abs(float(centers[0] - centers[1])))) < 1.22:
+    # One person's question-vs-statement swing stays under this. Two people
+    # sit further apart.
+    if float(np.exp(abs(float(centers[0] - centers[1])))) < 1.45:
         return words
     if int((labels == 0).sum()) < 3 or int((labels == 1).sum()) < 3:
         return words
@@ -1079,26 +1146,32 @@ def assign_speakers_by_signature(
             word["_voice"] = next_voice
         elif word.get("_voice") is not None:
             next_voice = word["_voice"]
-    # Words spoken in one breath stay on one signature when one of them has no
-    # pitch of its own. A confident change of signature is a real turn, even
-    # when the gap is only a fraction of a second.
-    for index in range(len(labeled) - 1):
-        gap = float(labeled[index + 1].get("t0") or 0.0) - float(labeled[index].get("t1") or 0.0)
-        if gap > 0.18:
-            continue
-        left = labeled[index].get("_voice")
-        right = labeled[index + 1].get("_voice")
-        if left is None or right is None or left == right:
-            continue
-        if labeled[index].get("_sure") and labeled[index + 1].get("_sure"):
-            continue
-        left_dur = float(labeled[index].get("t1") or 0.0) - float(labeled[index].get("t0") or 0.0)
-        right_dur = float(labeled[index + 1].get("t1") or 0.0) - float(
-            labeled[index + 1].get("t0") or 0.0
-        )
-        winner = left if left_dur >= right_dur else right
-        labeled[index]["_voice"] = winner
-        labeled[index + 1]["_voice"] = winner
+    # A gap under 0.35s is still one breath. Pitch confidence does not make
+    # "השם" and "משפחה שלך זה מימון?" two people. The longer stretch of the
+    # run keeps its voice.
+    index = 0
+    while index < len(labeled):
+        end = index
+        while end + 1 < len(labeled):
+            gap = float(labeled[end + 1].get("t0") or 0.0) - float(labeled[end].get("t1") or 0.0)
+            if gap >= 0.35:
+                break
+            end += 1
+        if end > index:
+            duration_by_voice: dict[int, float] = {}
+            for word in labeled[index : end + 1]:
+                voice = word.get("_voice")
+                if voice is None:
+                    continue
+                duration_by_voice[voice] = duration_by_voice.get(voice, 0.0) + (
+                    float(word.get("t1") or 0.0) - float(word.get("t0") or 0.0)
+                )
+            if len(duration_by_voice) > 1:
+                winner = max(duration_by_voice, key=duration_by_voice.get)
+                for word in labeled[index : end + 1]:
+                    if word.get("_voice") is not None:
+                        word["_voice"] = winner
+        index = end + 1
 
     # A one-word pitch spike inside a phrase stays with that phrase. A reply
     # after a pause, or after a question, keeps the voice it actually has.

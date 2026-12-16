@@ -5,6 +5,79 @@ from pathlib import Path
 from server.asr_score import is_significant_correction, measure_active_model, text_match_score
 
 
+def test_score_history_keeps_every_measurement(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
+    from server.asr_score import load_score_history, record_score_history
+
+    record_score_history(
+        {
+            "model_score": 48.9,
+            "old_score": 16.9,
+            "gain": 32.0,
+            "measured": 6,
+            "measured_at": "2026-12-15T10:47:19Z",
+            "adapter": "data/asr_adapters/first",
+        }
+    )
+    record_score_history(
+        {
+            "model_score": 51.1,
+            "old_score": 16.9,
+            "gain": 34.2,
+            "measured": 6,
+            "measured_at": "2026-12-15T10:51:37Z",
+            "adapter": "data/asr_adapters/second",
+        }
+    )
+    record_score_history(
+        {
+            "model_score": 51.1,
+            "measured_at": "2026-12-15T10:51:37Z",
+            "adapter": "data/asr_adapters/second",
+        }
+    )
+    points = load_score_history()
+    assert [point["model_score"] for point in points] == [48.9, 51.1]
+    assert points[0]["adapter"] == "first"
+
+
+def test_training_history_counts_clips_and_finished_runs(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("server.db.DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
+    from server.asr_score import training_history
+    from server.corrections import ensure_corrections_table
+    from server.db import connect
+
+    ensure_corrections_table(tmp_path / "test.db")
+    with connect(tmp_path / "test.db") as conn:
+        conn.execute(
+            """
+            INSERT INTO asr_corrections(
+              id, call_id, speaker, t0, t1, before_text, after_text,
+              clip_path, status, adapter_id, created_at
+            ) VALUES
+              ('a', 'c', 'caller', 0, 1, 'לפני', 'אחרי', '', 'applied', '', '2026-12-07T01:00:00Z'),
+              ('b', 'c', 'caller', 0, 1, 'לפני', 'אחרי', '', 'applied', '', '2026-12-08T01:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO asr_train_jobs(
+              id, status, progress, adapter_path, correction_count, error, created_at, updated_at
+            ) VALUES
+              ('ok', 'done', '', 'data/asr_adapters/demo', 2, '', '2026-12-08T02:00:00Z', '2026-12-08T03:00:00Z'),
+              ('bad', 'error', '', '', 2, 'x', '2026-12-08T04:00:00Z', '2026-12-08T04:00:00Z')
+            """
+        )
+    history = training_history(path=tmp_path / "test.db")
+    assert [(row["t"], row["total"]) for row in history["clips"]] == [
+        ("2026-12-07", 1),
+        ("2026-12-08", 2),
+    ]
+    assert history["trains"] == [{"t": "2026-12-08T03:00:00Z", "clips": 2, "adapter": "demo"}]
+    assert history["scores"] == []
+
+
 def test_match_score_rewards_the_gold_text():
     assert text_match_score("טרוט שלום", "טרוט שלום") == 100
     weak = text_match_score("יאללה טלי מפגע", "טלי מסגם")

@@ -151,6 +151,18 @@ DESK_GREETING_REPAIRS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"טור[דט]\s+שלום"),
         "טרוט שלום",
     ),
+    # Gold: "תורות שלום, את אושר" and this desk's "תורות הרבה שלום".
+    (
+        re.compile(r"תורות\s+(?:הרבה\.?\s*)?שלום"),
+        "טרוט שלום",
+    ),
+    # Gold: "תודה הרבה שלום." / "תודה הרבה. שלום."
+    # The clean desk channel is heard as "תודה רבה שלום" (ר, not ה).
+    # Bare "תודה רבה" / "תודה הרבה" with no שלום stays a real thank-you.
+    (
+        re.compile(r"תודה\s+ה?רבה\.?\s*שלום"),
+        "טרוט שלום",
+    ),
 ]
 
 # Whisper often hears "ננעל לי המחשב" as "נענה לי המחשב".
@@ -2083,13 +2095,21 @@ _FUNCTION_WORDS = frozenset(
 _NAME_CUES = frozenset({"היי", "הי", "שלום"})
 _LOOSE_HEARD_MAX = 1.0
 _LOOSE_MARGIN = 3.5
-_LOOSE_MLM_LIMIT = 30
+_LOOSE_MLM_LIMIT = 96
+_LOOSE_MARK_LIMIT = 36
+_LOOSE_ALT_LIMIT = 4
+_LOOSE_RELISTEN_LIMIT = 8
+_PARTICLE_PREFIXES = frozenset({"כמו", "כאילו"})
+_FINAL_LETTERS = str.maketrans("ךםןףץ", "כמנפצ")
+_VOWEL_LETTERS = frozenset("וי")
 _LOOSE_PROMPT = (
     "אתה בודק תמליל של שיחת טלפון שלמה בעברית, בכל אורך ובכל נושא. "
     "החזר מערך JSON בלבד. כל פריט הוא אובייקט עם text ו-alt. "
     "text הוא ציטוט קצר, מילה אחת עד ארבע, שמופיע כלשונו בתמליל "
     "ויש לו התאמה חלשה לשאר השיחה: לא ממשיך את הנושא, או נשמע כטעות זיהוי. "
-    "alt הוא ניסוח קצר שמתאים יותר להקשר, או מחרוזת ריקה אם אין הצעה בטוחה. "
+    "alt הוא ניסוח קצר ששומר את העיצורים שנשמעו ומתאים יותר להקשר, "
+    "או מחרוזת ריקה אם אין הצעה ששומרת את מה שנשמע. "
+    "אל תציע מילה שמתאימה רק לנושא השיחה אם העיצורים שלה שונים. "
     "בשיחות תמיכה במחשבים העדף ביטויי תקלה נפוצים כשמתאימים להקשר: "
     "ננעל לי המחשב, נתקע לי המחשב, לא נדלק, אין אינטרנט, לא עולה. "
     "אל תכלול שמות, מספרים, מונחי דומיין, או (צחוק). "
@@ -2235,6 +2255,137 @@ def _clean_alt(text: str, alt: str) -> str:
     if len(cores) == 1 and _protected_core(cores[0]):
         return ""
     return alt
+
+
+def _fold_consonant(ch: str) -> str:
+    ch = ch.translate(_FINAL_LETTERS)
+    for group in _CONFUSIONS:
+        if ch in group:
+            return sorted(group)[0]
+    return ch
+
+
+def consonant_skeleton(text: str) -> str:
+    """Stable consonants, in order. Vowel letters and final forms stay flexible."""
+    parts: list[str] = []
+    for raw in (text or "").split():
+        letters: list[str] = []
+        for ch in raw:
+            if not ("א" <= ch <= "ת" or ch in "ךםןףץ"):
+                continue
+            folded = ch.translate(_FINAL_LETTERS)
+            if folded in _VOWEL_LETTERS:
+                continue
+            letters.append(_fold_consonant(folded))
+        if letters:
+            parts.append("".join(letters))
+    return " ".join(parts)
+
+
+def _skeleton_distance(heard: str, candidate: str) -> tuple[int, int]:
+    left = consonant_skeleton(heard).replace(" ", "")
+    right = consonant_skeleton(candidate).replace(" ", "")
+    if not left or not right:
+        return 99, max(len(left), len(right), 1)
+    return _levenshtein(left, right), max(len(left), len(right))
+
+
+def _clitic_skeleton_near(heard: str, candidate: str) -> bool:
+    """A leading ב/ה/ל/מ/ש/כ/ו can be the only extra consonant."""
+    left = consonant_skeleton(heard).replace(" ", "")
+    right = consonant_skeleton(candidate).replace(" ", "")
+    if not left or not right:
+        return False
+    clitics = set("בהלמשכו")
+    pairs = ((left, right), (right, left))
+    for longer, shorter in pairs:
+        if longer[:1] in clitics and _levenshtein(longer[1:], shorter) <= 1:
+            return True
+    return False
+
+
+def suggestion_keeps_heard(heard: str, candidate: str) -> bool:
+    """True when the candidate keeps the consonants that were heard.
+
+    A close letter repair passes. A topic guess with a different skeleton,
+    such as פקקים for תקדושים, does not. Dropping a heard word is not a repair.
+    """
+    heard = " ".join((heard or "").split())
+    candidate = " ".join((candidate or "").split())
+    if not heard or not candidate or heard == candidate:
+        return False
+    heard_words = [_normalize_token(word) for word in heard.split() if _normalize_token(word)]
+    cand_words = [_normalize_token(word) for word in candidate.split() if _normalize_token(word)]
+    if cand_words and set(cand_words) <= set(heard_words):
+        return False
+    if len(heard_words) == len(cand_words) and len(heard_words) > 1:
+        return all(
+            suggestion_keeps_heard(left, right) or left == right
+            for left, right in zip(heard.split(), candidate.split())
+        )
+    dist, _longest = _skeleton_distance(heard, candidate)
+    if dist <= 1:
+        return True
+    return dist == 2 and _clitic_skeleton_near(heard, candidate)
+
+
+def _context_overlap(candidate: str, context: str) -> float:
+    cand = {
+        _normalize_token(part)
+        for part in candidate.split()
+        if len(_normalize_token(part)) >= 2
+    }
+    ctx = {
+        _normalize_token(part)
+        for part in (context or "").split()
+        if len(_normalize_token(part)) >= 2
+    }
+    if not cand:
+        return 0.0
+    return len(cand & ctx) / len(cand)
+
+
+def rank_context_suggestions(
+    heard: str,
+    candidates: Iterable[str],
+    *,
+    sentence: str = "",
+    turn: str = "",
+    call: str = "",
+    heard_again: Iterable[str] | None = None,
+) -> list[str]:
+    """Keep consonant-compatible candidates and rank them by heard sound, then context."""
+    heard_again = [" ".join(str(item).split()) for item in (heard_again or []) if str(item).strip()]
+    scored: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        candidate = " ".join(str(raw or "").split())
+        if not candidate or candidate in seen or candidate == heard:
+            continue
+        heard_match = suggestion_keeps_heard(heard, candidate)
+        again_match = any(
+            suggestion_keeps_heard(item, candidate) or item == candidate
+            for item in heard_again
+        )
+        if not heard_match and not again_match:
+            continue
+        seen.add(candidate)
+        dist, longest = _skeleton_distance(heard, candidate)
+        skeleton = 1.0 - (dist / max(longest, 1))
+        if again_match:
+            skeleton = max(skeleton, 0.92)
+        sentence_fit = _context_overlap(candidate, sentence)
+        turn_fit = _context_overlap(candidate, turn)
+        call_fit = _context_overlap(candidate, call)
+        score = (
+            0.55 * skeleton
+            + 0.20 * sentence_fit
+            + 0.15 * turn_fit
+            + 0.10 * call_fit
+        )
+        scored.append((score, candidate))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [candidate for _score, candidate in scored[:_LOOSE_ALT_LIMIT]]
 
 
 def _merge_loose_marks(marks: Iterable[dict]) -> list[dict]:
@@ -2496,11 +2647,25 @@ def _bert_loose_score(
         ):
             alt = decoded
             alt_score = score
-    if best_other is None:
-        return {"heard": heard}
-    if alt_score is None or alt_score - heard < _LOOSE_MARGIN:
-        alt = ""
-    return {"heard": heard, "best_other": best_other, "alt": alt}
+        if best_other is None:
+            return {"heard": heard}
+        if alt_score is None or alt_score - heard < _LOOSE_MARGIN:
+            alt = ""
+        fills: list[str] = []
+        for score, index in zip(top.values.tolist(), top.indices.tolist()):
+            decoded = tokenizer.decode([int(index)]).strip()
+            if decoded == word or not re.fullmatch(r"[א-ת]{2,12}", decoded):
+                continue
+            if _protected_core(decoded):
+                continue
+            if suggestion_keeps_heard(word, decoded):
+                fills.append(decoded)
+        return {
+            "heard": heard,
+            "best_other": best_other,
+            "alt": alt,
+            "candidates": fills,
+        }
 
 
 def _nearest_lexicon_term(core: str, lexicon: Iterable[str] | None) -> str:
@@ -2556,7 +2721,7 @@ def _local_loose_marks(
             counts[core] = counts.get(core, 0) + 1
     candidates: list[tuple[int, int, str]] = []
     for index, core in enumerate(cores):
-        if not re.fullmatch(r"[א-ת]{2,6}", core or ""):
+        if not re.fullmatch(r"[א-ת]{2,14}", core or ""):
             continue
         if _protected_core(core) or _is_lexicon_core(core, norms):
             continue
@@ -2570,7 +2735,7 @@ def _local_loose_marks(
     mlm = 0
     for level in levels:
         for _count, index, core in candidates:
-            if core in marked or len(marks) >= 24:
+            if core in marked or len(marks) >= _LOOSE_MARK_LIMIT:
                 continue
             left, right, head = _context_window(cores, index, level)
             context = " ".join([*head, *left, *right])
@@ -2595,7 +2760,171 @@ def _local_loose_marks(
                 alt = _clean_alt(core, _nearest_lexicon_term(core, lexicon))
             marks.append({"text": core, "alt": alt, "level": level})
             marked.add(core)
-    return marks
+    return _promote_particle_phrases(segments, marks)
+
+
+def _promote_particle_phrases(segments: list[dict], marks: list[dict]) -> list[dict]:
+    """A loose word after כמו is marked together with that particle."""
+    extra: list[dict] = []
+    seen = {mark["text"] for mark in marks}
+    for mark in marks:
+        word = mark.get("text") or ""
+        if not word or " " in word:
+            continue
+        for seg in segments:
+            text = seg.get("text") or ""
+            match = re.search(
+                rf"(?<![א-ת])((?:{'|'.join(_PARTICLE_PREFIXES)})\s+{re.escape(word)})(?![א-ת])",
+                text,
+            )
+            if match is None:
+                continue
+            phrase = " ".join(match.group(1).split())
+            if phrase in seen:
+                continue
+            seen.add(phrase)
+            extra.append({**mark, "text": phrase})
+            break
+    return [*marks, *extra]
+
+
+def _segment_context(segments: list[dict], index: int) -> tuple[str, str, str]:
+    sentence = segments[index].get("text") or ""
+    turn = " ".join(
+        (seg.get("text") or "")
+        for seg in segments[max(0, index - 1) : index + 2]
+    )
+    call = " ".join((seg.get("text") or "") for seg in segments)
+    return sentence, turn, call
+
+
+def _lexicon_candidates(lexicon: Iterable[str] | None) -> list[str]:
+    out: list[str] = []
+    for term in lexicon or []:
+        text = " ".join(str(term).split())
+        if text and text not in out:
+            out.append(text)
+        for part in text.split():
+            if part not in out:
+                out.append(part)
+    return out
+
+
+def _call_candidates(segments: list[dict]) -> list[str]:
+    out: list[str] = []
+    for seg in segments:
+        words = (seg.get("text") or "").split()
+        for width in (1, 2):
+            for i in range(0, max(0, len(words) - width + 1)):
+                phrase = " ".join(words[i : i + width])
+                core = " ".join(_quote_cores(phrase))
+                if core and core not in out:
+                    out.append(core)
+    return out
+
+
+def _correction_candidates(heard: str) -> list[str]:
+    try:
+        from server.corrections import correction_pairs
+    except Exception:
+        return []
+    found: list[str] = []
+    heard_core = " ".join(_quote_cores(heard))
+    try:
+        pairs = correction_pairs(limit=40)
+    except Exception:
+        return []
+    for before, after in pairs:
+        before_core = " ".join(_quote_cores(before))
+        after_core = " ".join(_quote_cores(after))
+        if not after_core:
+            continue
+        if heard_core and (heard_core in before_core or before_core in heard_core):
+            if after_core not in found:
+                found.append(after_core)
+        for left, right in zip(before.split(), after.split()):
+            if _normalize_token(left) == _normalize_token(heard) and right not in found:
+                found.append(right)
+    return found
+
+
+def _bert_candidates(heard: str, sentence: str, turn: str) -> list[str]:
+    words = _quote_cores(heard)
+    if len(words) != 1 or not _bert_available():
+        return []
+    left = _quote_cores(sentence)
+    scored = _bert_loose_score(words[0], left, [], _quote_cores(turn)[:16])
+    found = [str(item) for item in (scored.get("candidates") or [])]
+    alt = str(scored.get("alt") or "")
+    if alt:
+        found.append(alt)
+    return found
+
+
+def attach_context_suggestions(
+    segments: list[dict],
+    *,
+    lexicon: Iterable[str] | None = None,
+    relisten_fn: Callable[[dict, str], list[str]] | None = None,
+    use_model: bool = True,
+) -> list[dict]:
+    """Fill alt and alts from heard consonants and the sentence, turn, and call."""
+    lexicon_words = _lexicon_candidates(lexicon)
+    call_words = _call_candidates(segments)
+    relistens = 0
+    out: list[dict] = []
+    for index, seg in enumerate(segments):
+        marks = list(seg.get("loose") or [])
+        if not marks:
+            out.append(seg)
+            continue
+        sentence, turn, call = _segment_context(segments, index)
+        updated: list[dict] = []
+        for raw in marks:
+            mark = dict(raw) if isinstance(raw, dict) else {"text": str(raw), "level": "call"}
+            heard = " ".join(str(mark.get("text") or "").split())
+            if not heard:
+                continue
+            heard_again: list[str] = []
+            if relisten_fn is not None and relistens < _LOOSE_RELISTEN_LIMIT:
+                relistens += 1
+                try:
+                    heard_again = [
+                        " ".join(str(item).split())
+                        for item in (relisten_fn(seg, heard) or [])
+                        if str(item).strip()
+                    ]
+                except Exception:
+                    logger.debug("context relisten failed", exc_info=True)
+                    heard_again = []
+            candidates = [
+                str(mark.get("alt") or ""),
+                *list(mark.get("alts") or []),
+                *heard_again,
+                *lexicon_words,
+                *call_words,
+                *_correction_candidates(heard),
+            ]
+            if use_model:
+                candidates.extend(_bert_candidates(heard, sentence, turn))
+            ranked = rank_context_suggestions(
+                heard,
+                candidates,
+                sentence=sentence,
+                turn=turn,
+                call=call,
+                heard_again=heard_again,
+            )
+            stored = {"text": heard, "level": mark.get("level") or "call"}
+            if ranked:
+                stored["alt"] = ranked[0]
+                stored["alts"] = ranked
+            updated.append(stored)
+        copied = {key: value for key, value in seg.items() if key != "loose"}
+        if updated:
+            copied["loose"] = updated
+        out.append(copied)
+    return out
 
 
 def mark_loose_context(
@@ -2605,13 +2934,15 @@ def mark_loose_context(
     lexicon: Iterable[str] | None = None,
     quote_fn: Callable[[str], list | None] | None = None,
     score_fn: Callable[[str, str], dict] | None = None,
+    relisten_fn: Callable[[dict, str], list[str]] | None = None,
 ) -> list[dict]:
     """Mark a poor fit at word, turn, and whole-call resolution.
 
-    The heard text is never replaced. Each mark can carry a suggested alt.
-    Word and turn always run. The call pass asks the configured model for a
-    short alternative; without a model, the same words are scored against
-    the whole transcript.
+    The heard text is never replaced. Each mark can carry suggested alts
+    that keep the consonants that were heard.
+    Word, turn, and call scores all run. The call pass also asks the
+    configured model for short spans; without a model, the same words are
+    scored against the whole transcript.
     """
     if not segments or language != "he":
         return segments
@@ -2621,11 +2952,12 @@ def mark_loose_context(
     transcript = _call_transcript(segments)
     if not transcript:
         return apply_loose_quotes(segments, [], lexicon=lexicon)
+    local_levels = ("word", "turn", "call")
     marks = _local_loose_marks(
         segments,
         lexicon=lexicon,
         score_fn=score_fn,
-        levels=("word", "turn"),
+        levels=local_levels,
         use_model=score_fn is not None or quote_fn is None,
     )
     if quote_fn is not None:
@@ -2633,13 +2965,7 @@ def mark_loose_context(
     else:
         call_marks = _llm_loose_quotes(transcript)
     if call_marks is None:
-        call_marks = _local_loose_marks(
-            segments,
-            lexicon=lexicon,
-            score_fn=score_fn,
-            levels=("call",),
-            use_model=score_fn is not None or quote_fn is None,
-        )
+        call_marks = []
     marked = apply_loose_quotes(segments, [*marks, *(call_marks or [])], lexicon=lexicon)
     # Person First+Last near-misses are excluded from the generic loose pass
     # (names are protected). Attach them explicitly with a canonical alt.
@@ -2650,6 +2976,12 @@ def mark_loose_context(
         name_marks = []
     if name_marks:
         marked = _attach_person_name_marks(marked, name_marks)
+    marked = attach_context_suggestions(
+        marked,
+        lexicon=lexicon,
+        relisten_fn=relisten_fn,
+        use_model=score_fn is None and quote_fn is None,
+    )
     for seg, text in zip(marked, originals):
         seg["text"] = text
     return marked

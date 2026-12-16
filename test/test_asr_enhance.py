@@ -15,8 +15,10 @@ from server.asr_enhance import (
     lexicon_correct,
     mark_loose_context,
     maybe_swap_leg_labels,
+    rank_context_suggestions,
     retroactive_name_repair,
     strip_leading_background,
+    suggestion_keeps_heard,
 )
 from server.voice_catalog import (
     catalog_dir,
@@ -167,6 +169,16 @@ def test_tiru_et_shalom_is_trott_greeting():
     assert fixed2.startswith("טרוט שלום")
     assert repair_desk_greeting("תראו את שלום — תראו שלום") == "טרוט שלום"
     assert repair_desk_greeting("תורד שלום") == "טרוט שלום"
+    assert repair_desk_greeting("תורות הרבה שלום. היי, מה נשמע?") == (
+        "טרוט שלום. היי, מה נשמע?"
+    )
+    assert repair_desk_greeting("תורות שלום, את אושר.") == "טרוט שלום, את אושר."
+    assert repair_desk_greeting("תודה הרבה שלום.") == "טרוט שלום."
+    assert repair_desk_greeting("תודה הרבה. שלום.") == "טרוט שלום."
+    assert repair_desk_greeting("תודה רבה שלום.") == "טרוט שלום."
+    assert repair_desk_greeting("תודה רבה. שלום.") == "טרוט שלום."
+    assert repair_desk_greeting("תודה הרבה") == "תודה הרבה"
+    assert repair_desk_greeting("תודה רבה") == "תודה רבה"
     assert enhance_transcript("תורד שלום, מה נשמע?", use_bert=False).startswith(
         "טרוט שלום"
     )
@@ -388,6 +400,114 @@ def test_context_marks_word_and_call_with_alternatives():
     assert found["החור"]["level"] == "word"
     assert found["החור פתוח"]["alt"] == "הכל פתוח"
     assert found["החור פתוח"]["level"] == "call"
+
+
+def test_context_suggestion_keeps_heard_consonants():
+    assert suggestion_keeps_heard("החור", "הכל")
+    assert suggestion_keeps_heard("הרכב שלום", "הרכב שלו")
+    assert not suggestion_keeps_heard("תקדושים", "פקקים")
+    assert not suggestion_keeps_heard("כמו תקדושים", "פקקים")
+    ranked = rank_context_suggestions(
+        "כמו תקדושים",
+        ["פקקים", "כמו תקדישים", "תדירות"],
+        sentence="כי התדירות שלהם בשעות האלה לא רלוונטית. כמו תקדושים.",
+        turn="כן, אני על האוטובוס, אבל זה לא הקווים המהירים של שפיים.",
+        call="אוטובוס שפיים תדירות",
+    )
+    assert "פקקים" not in ranked
+    assert "תדירות" not in ranked
+    assert ranked[0] == "כמו תקדישים"
+
+
+def test_loose_long_word_and_particle_phrase_are_marked():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "כי התדירות שלהם בשעות האלה לא רלוונטית. כמו תקדושים.",
+            "t0": 44.8,
+            "t1": 49.2,
+        }
+    ]
+
+    def score(word: str, _context: str) -> dict:
+        if word == "תקדושים":
+            return {"heard": -2.0, "best_other": 6.0}
+        return {"heard": 5.0, "best_other": 5.2}
+
+    marked = mark_loose_context(
+        segments,
+        lexicon=["תדירות"],
+        quote_fn=lambda _transcript: [],
+        score_fn=score,
+    )
+    assert marked[0]["text"] == segments[0]["text"]
+    texts = [item["text"] for item in marked[0]["loose"]]
+    assert "תקדושים" in texts
+    assert "כמו תקדושים" in texts
+    phrase = next(item for item in marked[0]["loose"] if item["text"] == "כמו תקדושים")
+    assert "פקקים" not in (phrase.get("alts") or [])
+    assert phrase.get("alt") != "פקקים"
+
+
+def test_call_topic_guess_is_not_a_suggestion():
+    segments = [
+        {
+            "speaker": "agent",
+            "text": "אה, למה?",
+            "t0": 42.1,
+            "t1": 42.7,
+        },
+        {
+            "speaker": "caller",
+            "text": "כי התדירות שלהם בשעות האלה לא רלוונטית. כמו תקדושים.",
+            "t0": 44.8,
+            "t1": 49.2,
+        },
+        {
+            "speaker": "agent",
+            "text": "זה רק בבוקר בהרבה כאילו?",
+            "t0": 48.2,
+            "t1": 51.0,
+        },
+    ]
+
+    def quotes(_transcript: str):
+        return [{"text": "כמו תקדושים", "alt": "פקקים"}]
+
+    marked = mark_loose_context(
+        segments,
+        lexicon=["אוטובוס"],
+        quote_fn=quotes,
+        score_fn=lambda _word, _context: {"heard": 6.0, "best_other": 6.0},
+    )
+    assert marked[1]["text"] == segments[1]["text"]
+    found = {item["text"]: item for item in marked[1]["loose"]}
+    assert "כמו תקדושים" in found
+    assert found["כמו תקדושים"].get("alt") in {"", None}
+    assert "פקקים" not in (found["כמו תקדושים"].get("alts") or [])
+
+
+def test_relisten_candidate_can_be_suggested_when_it_keeps_the_heard_span():
+    segments = [
+        {
+            "speaker": "caller",
+            "text": "כמו תקדושים.",
+            "t0": 47.0,
+            "t1": 49.0,
+        }
+    ]
+
+    marked = mark_loose_context(
+        segments,
+        lexicon=[],
+        quote_fn=lambda _transcript: [{"text": "כמו תקדושים", "alt": ""}],
+        score_fn=lambda _word, _context: {},
+        relisten_fn=lambda _seg, _quote: ["כמו תקדישים"],
+    )
+    found = marked[0]["loose"][0]
+    assert marked[0]["text"] == "כמו תקדושים."
+    assert found["alt"] == "כמו תקדישים"
+    assert found["alts"][0] == "כמו תקדישים"
 
 
 def test_is_repetition_hallucination_golden_loop():

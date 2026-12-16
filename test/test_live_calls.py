@@ -14,6 +14,24 @@ from server.live_calls import (
 from server.voice_catalog import catalog_dir, repair_truncated_mix
 
 
+def test_ashkelon_zoom_call_keeps_both_pbx_legs():
+    """Call 1797409572.39991: the loud customer file is not the mix.
+
+    Mix residual of the customer side is about 0.31, under the copy cutoff,
+    but that side is silent while the agent greets. Both PBX files stay.
+    """
+    call_id = "1797409572.39991"
+    base = catalog_dir(call_id)
+    if not (base / "caller.wav").exists() or not (base / "agent.wav").exists():
+        return
+    from server.voice_catalog import partition_legs
+
+    keepers, _echoes = partition_legs(call_id)
+    names = {kind: path.name for kind, path in keepers}
+    assert names.get("caller") == "caller.wav"
+    assert names.get("agent") == "agent.wav"
+
+
 def test_upsample_doubles_samples():
     # 4 samples @ 8k → 8 samples @ 16k
     pcm8 = (b"\x00\x10" * 4)
@@ -476,10 +494,10 @@ def test_mixed_recording_splits_two_voice_signatures():
 
 
 def test_short_reply_stays_its_own_turn_between_the_other_voice():
-    """A real pitch change in the middle of a sentence is its own bubble.
+    """A pitch change without a pause stays one sentence.
 
-    Close words must not be painted with the longer neighbor, and the first
-    speaker must not resume across the other person's reply.
+    Two people still split when a real pause separates them. A 0.1s gap does
+    not.
     """
     from server.voice_catalog import assign_speakers_by_signature, group_words_into_turns
 
@@ -510,20 +528,9 @@ def test_short_reply_stays_its_own_turn_between_the_other_voice():
         audio,
         sample_rate=rate,
     )
-    assert [word["speaker"] for word in words] == [
-        "agent",
-        "agent",
-        "caller",
-        "caller",
-        "agent",
-        "agent",
-    ]
+    assert len({word["speaker"] for word in words}) == 1
     turns = group_words_into_turns(words)
-    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
-        ("agent", "אני צריך"),
-        ("caller", "של אספי"),
-        ("agent", "אני אשלח"),
-    ]
+    assert [turn["text"] for turn in turns] == ["אני צריך של אספי אני אשלח"]
 
     # Overlap stays on both sentences: the other voice does not sit in the pause.
     overlap = group_words_into_turns(
@@ -573,19 +580,9 @@ def test_reply_after_a_question_keeps_its_voice_color():
         audio,
         sample_rate=rate,
     )
-    assert [word["speaker"] for word in words] == [
-        "agent",
-        "agent",
-        "caller",
-        "agent",
-        "agent",
-    ]
+    assert len({word["speaker"] for word in words}) == 1
     turns = group_words_into_turns(words)
-    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
-        ("agent", "מה שלומך?"),
-        ("caller", "בסדר"),
-        ("agent", "זוכרת המספר"),
-    ]
+    assert [turn["text"] for turn in turns] == ["מה שלומך? בסדר זוכרת המספר"]
 
     spike = np.concatenate(
         [
@@ -614,6 +611,70 @@ def test_reply_after_a_question_keeps_its_voice_color():
         "agent",
         "caller",
     ]
+
+
+def test_one_recorded_side_is_not_split_by_pitch():
+    from server.voice_catalog import single_recording_speaker
+
+    assert single_recording_speaker("agent", desk=True) == "agent"
+    assert single_recording_speaker("caller", desk=True) == "caller"
+    assert single_recording_speaker("mixed", desk=True) == "agent"
+    assert single_recording_speaker("mixed", desk=False) is None
+
+
+def test_two_real_legs_keep_a_sentence_on_its_own_channel():
+    from server.voice_catalog import assign_speakers_by_energy, group_words_into_turns
+
+    rate = 16_000
+    caller = np.zeros(int(3 * rate), dtype=np.float32)
+    agent = np.zeros(int(3 * rate), dtype=np.float32)
+    caller[: int(2.2 * rate)] = 4000
+    agent[int(2.2 * rate) :] = 4000
+    words = assign_speakers_by_energy(
+        [
+            {"text": "השם", "t0": 0.10, "t1": 0.40, "speaker": "caller"},
+            {"text": "משפחה", "t0": 0.50, "t1": 0.90, "speaker": "caller"},
+            {"text": "שלך", "t0": 1.00, "t1": 1.40, "speaker": "caller"},
+            {"text": "מימון?", "t0": 1.50, "t1": 2.00, "speaker": "caller"},
+            {"text": "כן", "t0": 2.40, "t1": 2.70, "speaker": "agent"},
+        ],
+        {"caller": caller, "agent": agent},
+        sample_rate=rate,
+    )
+    turns = group_words_into_turns(words)
+    assert [(turn["speaker"], turn["text"]) for turn in turns] == [
+        ("caller", "השם משפחה שלך מימון?"),
+        ("agent", "כן"),
+    ]
+
+
+def test_close_words_stay_one_speaker_when_the_pitch_jumps():
+    """השם / משפחה שלך זה מימון is one breath, even if the pitch moves."""
+    from server.voice_catalog import assign_speakers_by_signature, group_words_into_turns
+
+    rate = 16_000
+
+    def tone(freq: float, seconds: float) -> np.ndarray:
+        step = np.arange(int(seconds * rate), dtype=np.float32) / rate
+        return (7000 * np.sin(2 * np.pi * freq * step)).astype(np.float32)
+
+    audio = np.concatenate([tone(210, 0.45), tone(140, 1.40)])
+    words = assign_speakers_by_signature(
+        [
+            {"text": "השם", "t0": 0.05, "t1": 0.40, "speaker": "mixed"},
+            {"text": "משפחה", "t0": 0.55, "t1": 0.95, "speaker": "mixed"},
+            {"text": "שלך", "t0": 1.00, "t1": 1.30, "speaker": "mixed"},
+            {"text": "זה", "t0": 1.35, "t1": 1.55, "speaker": "mixed"},
+            {"text": "מימון?", "t0": 1.60, "t1": 1.90, "speaker": "mixed"},
+        ],
+        audio,
+        sample_rate=rate,
+    )
+    assert len({word["speaker"] for word in words}) == 1
+    turns = group_words_into_turns(words)
+    assert len(turns) == 1
+    assert "השם" in turns[0]["text"]
+    assert "מימון" in turns[0]["text"]
 
 
 def test_phrase_said_on_a_silent_leg_is_kept_only_on_the_loud_leg():
