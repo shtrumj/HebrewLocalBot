@@ -758,7 +758,29 @@ async def admin_call_detail(call_id: str) -> dict:
         row["share_uuid"] = ensure_call_share_uuid(call_id)
         row["share_path"] = f"/calls/{row['share_uuid']}" if row["share_uuid"] else ""
     row["share_url"] = share_url(str(row.get("share_uuid") or ""))
+    from server.asr_score import call_correction_benchmark
+
+    row["train_eval"] = call_correction_benchmark(call_id)
     return row
+
+
+class TrainEvalRequest(BaseModel):
+    enabled: bool = True
+
+
+@app.get("/api/admin/calls/{call_id}/train-eval")
+async def admin_call_train_eval(call_id: str) -> dict:
+    from server.asr_score import call_correction_benchmark
+
+    return call_correction_benchmark(call_id)
+
+
+@app.post("/api/admin/calls/{call_id}/train-eval")
+async def admin_call_train_eval_set(call_id: str, body: TrainEvalRequest) -> dict:
+    from server.asr_score import call_correction_benchmark, set_eval_call
+
+    set_eval_call(call_id, bool(body.enabled))
+    return call_correction_benchmark(call_id)
 
 
 @app.get("/api/admin/customers")
@@ -946,6 +968,7 @@ async def admin_asr_train_status() -> dict:
         "score": load_score_report(),
         "score_busy": score_busy(),
         "history": training_history(),
+        "eval_calls": __import__("server.asr_score", fromlist=["load_eval_calls"]).load_eval_calls(),
     }
 
 

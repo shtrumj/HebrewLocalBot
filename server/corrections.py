@@ -35,8 +35,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_FORMAT_CHARS = dict.fromkeys(map(ord, "\u200e\u200f\u202a\u202b\u202c\u202d\u202e"))
+
+
 def _norm_text(value: str | None) -> str:
-    return " ".join((value or "").strip().split())
+    cleaned = (value or "").translate(_FORMAT_CHARS)
+    return " ".join(cleaned.strip().split())
 
 
 def _intervals_overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
@@ -689,10 +693,169 @@ def apply_correction_pairs(text: str, path: Path | None = None) -> str:
     return out
 
 
+def _all_correction_rows(path: Path | None = None) -> list[dict[str, Any]]:
+    """Every saved gold row. Training must not drop older corrections."""
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM asr_corrections ORDER BY created_at DESC"
+        ).fetchall()
+    return [row_to_dict(item) or {} for item in rows]
+
+
+def _wav_seconds(path: Path) -> float:
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as handle:
+            rate = handle.getframerate() or 16_000
+            return handle.getnframes() / float(rate or 16_000)
+    except Exception:
+        return 0.0
+
+
+def _token_key(text: str) -> str:
+    return re.sub(r"[^\w\u0590-\u05FF]+", "", _norm_text(text), flags=re.UNICODE)
+
+
+def align_gold_words(
+    audio: Path,
+    sentence: str,
+    *,
+    heard_words: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Place each gold word on the clip timeline.
+
+    Whisper word times are only anchors. The trained sentence stays the gold text.
+    """
+    from difflib import SequenceMatcher
+
+    gold = [part for part in _norm_text(sentence).split() if part]
+    if not gold:
+        return []
+    heard = heard_words
+    if heard is None:
+        heard = _heard_words(audio)
+    if not heard:
+        return []
+    gold_keys = [_token_key(part) for part in gold]
+    heard_keys = [_token_key(str(item.get("text") or "")) for item in heard]
+    matcher = SequenceMatcher(a=gold_keys, b=heard_keys, autojunk=False)
+    timed: list[dict[str, Any] | None] = [None] * len(gold)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            continue
+        for offset in range(i2 - i1):
+            src = heard[j1 + offset]
+            timed[i1 + offset] = {
+                "text": gold[i1 + offset],
+                "t0": float(src.get("t0") or 0.0),
+                "t1": float(src.get("t1") or src.get("t0") or 0.0),
+            }
+    duration = _wav_seconds(audio)
+    known = [index for index, item in enumerate(timed) if item is not None]
+    if not known:
+        return []
+    for index, item in enumerate(timed):
+        if item is not None:
+            continue
+        prev = next((timed[pos] for pos in range(index - 1, -1, -1) if timed[pos]), None)
+        nxt = next((timed[pos] for pos in range(index + 1, len(timed)) if timed[pos]), None)
+        start = float(prev["t1"]) if prev else 0.0
+        end = float(nxt["t0"]) if nxt else duration
+        if end < start:
+            end = start
+        timed[index] = {"text": gold[index], "t0": start, "t1": end}
+    return [item for item in timed if item is not None]
+
+
+def _heard_words(audio: Path) -> list[dict[str, Any]]:
+    try:
+        from server.mlx_gpu import mlx_transcribe
+
+        result = mlx_transcribe(
+            str(audio),
+            language="he",
+            verbose=False,
+            temperature=0.0,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+        )
+    except Exception:
+        logger.debug("gold alignment decode failed for %s", audio, exc_info=True)
+        return []
+    words: list[dict[str, Any]] = []
+    for seg in result.get("segments") or []:
+        for word in seg.get("words") or []:
+            text = str(word.get("word") or "").strip()
+            if not text:
+                continue
+            words.append(
+                {
+                    "text": text,
+                    "t0": float(word.get("start") or 0.0),
+                    "t1": float(word.get("end") or 0.0),
+                }
+            )
+    return words
+
+
+def split_gold_for_whisper(
+    row: dict[str, Any],
+    *,
+    max_seconds: float = 28.0,
+    heard_words: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Cut a gold clip longer than Whisper's window, keeping the gold words."""
+    audio = Path(str(row.get("audio") or ""))
+    sentence = _norm_text(row.get("sentence"))
+    seconds = _wav_seconds(audio)
+    if seconds <= 30.0 or not sentence or not audio.exists():
+        return [row]
+    timed = align_gold_words(audio, sentence, heard_words=heard_words)
+    if not timed:
+        logger.warning("long gold clip was not aligned, skipped %s", audio)
+        return []
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for word in timed:
+        if current and float(word["t1"]) - float(current[0]["t0"]) > max_seconds:
+            groups.append(current)
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        groups.append(current)
+    if len(groups) <= 1 and seconds <= 30.0:
+        return [row]
+    split_dir = gold_dir() / "splits"
+    split_dir.mkdir(parents=True, exist_ok=True)
+    samples, rate = read_wav_f32(audio)
+    out: list[dict[str, Any]] = []
+    for index, group in enumerate(groups):
+        t0 = max(0.0, float(group[0]["t0"]) - 0.05)
+        t1 = min(seconds, float(group[-1]["t1"]) + 0.08)
+        if t1 - t0 < 0.1 or t1 - t0 > 30.0:
+            continue
+        i0 = max(0, int(t0 * rate))
+        i1 = min(int(samples.size), int(t1 * rate))
+        if i1 <= i0:
+            continue
+        dest = split_dir / f"{row.get('id') or audio.stem}-{index}.wav"
+        pcm = np.clip(samples[i0:i1], -32768, 32767).astype("<i2")
+        write_wav_pcm16(dest, pcm.tobytes(), sample_rate=rate)
+        chunk = dict(row)
+        chunk["id"] = f"{row.get('id') or audio.stem}-{index}"
+        chunk["audio"] = str(dest)
+        chunk["sentence"] = " ".join(str(word["text"]) for word in group)
+        out.append(chunk)
+    return out
+
+
 def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str]] = set()
-    for row in list_corrections(limit=5000, path=path):
+    for row in _all_correction_rows(path):
         clip = (row.get("clip_path") or "").strip()
         silence = str(row.get("status") or "") == "silence"
         sentence = "" if silence else _norm_text(row.get("after_text"))
@@ -710,16 +873,15 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
-        rows.append(
-            {
-                "id": row.get("id"),
-                "audio": str(full),
-                "sentence": sentence,
-                "silence": silence,
-                "speaker": row.get("speaker") or "",
-                "call_id": row.get("call_id") or "",
-            }
-        )
+        item = {
+            "id": row.get("id"),
+            "audio": str(full),
+            "sentence": sentence,
+            "silence": silence,
+            "speaker": row.get("speaker") or "",
+            "call_id": row.get("call_id") or "",
+        }
+        rows.extend(split_gold_for_whisper(item) if not silence else [item])
     return rows
 
 

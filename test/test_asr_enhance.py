@@ -409,13 +409,15 @@ def test_context_suggestion_keeps_heard_consonants():
     assert not suggestion_keeps_heard("כמו תקדושים", "פקקים")
     ranked = rank_context_suggestions(
         "כמו תקדושים",
-        ["פקקים", "כמו תקדישים", "תדירות"],
+        ["פקקים", "כמו תקדישים", "תדירות", "בשעות", "תקדושים."],
         sentence="כי התדירות שלהם בשעות האלה לא רלוונטית. כמו תקדושים.",
         turn="כן, אני על האוטובוס, אבל זה לא הקווים המהירים של שפיים.",
         call="אוטובוס שפיים תדירות",
     )
     assert "פקקים" not in ranked
     assert "תדירות" not in ranked
+    assert "בשעות" not in ranked
+    assert "תקדושים" not in ranked
     assert ranked[0] == "כמו תקדישים"
 
 
@@ -474,11 +476,16 @@ def test_call_topic_guess_is_not_a_suggestion():
     def quotes(_transcript: str):
         return [{"text": "כמו תקדושים", "alt": "פקקים"}]
 
+    def score(word: str, _context: str) -> dict:
+        if word in {"תקדושים", "כמו"}:
+            return {"heard": -2.0, "best_other": 6.0}
+        return {"heard": 6.0, "best_other": 6.0}
+
     marked = mark_loose_context(
         segments,
         lexicon=["אוטובוס"],
         quote_fn=quotes,
-        score_fn=lambda _word, _context: {"heard": 6.0, "best_other": 6.0},
+        score_fn=score,
     )
     assert marked[1]["text"] == segments[1]["text"]
     found = {item["text"]: item for item in marked[1]["loose"]}
@@ -501,10 +508,14 @@ def test_relisten_candidate_can_be_suggested_when_it_keeps_the_heard_span():
         segments,
         lexicon=[],
         quote_fn=lambda _transcript: [{"text": "כמו תקדושים", "alt": ""}],
-        score_fn=lambda _word, _context: {},
+        score_fn=lambda word, _context: (
+            {"heard": -2.0, "best_other": 6.0}
+            if word in {"תקדושים", "כמו"}
+            else {"heard": 6.0, "best_other": 6.0}
+        ),
         relisten_fn=lambda _seg, _quote: ["כמו תקדישים"],
     )
-    found = marked[0]["loose"][0]
+    found = next(item for item in marked[0]["loose"] if item["text"] == "כמו תקדושים")
     assert marked[0]["text"] == "כמו תקדושים."
     assert found["alt"] == "כמו תקדישים"
     assert found["alts"][0] == "כמו תקדישים"

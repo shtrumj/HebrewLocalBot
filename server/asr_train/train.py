@@ -96,6 +96,12 @@ def start_train_job() -> dict[str, Any]:
                 progress="הסתיים",
                 adapter_path=rel,
             )
+            try:
+                from server.asr_score import start_score_job
+
+                start_score_job()
+            except Exception:
+                logger.exception("ASR score after training did not start")
         except Exception as exc:
             logger.exception("ASR LoRA train failed")
             update_train_job(

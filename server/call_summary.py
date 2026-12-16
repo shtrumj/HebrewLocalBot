@@ -249,16 +249,8 @@ def transcribe_file(
     }
     if prompt:
         kwargs["initial_prompt"] = prompt[:224]
-    # Offline file ASR must keep Whisper word timestamps so dual-leg
-    # retranscribe can split turns. The LoRA adapter path returns plain text
-    # only — using it here collapsed calls into two giant per-leg blocks.
-    from server.asr_train.inference import active_adapter_path
-
-    if active_adapter_path():
-        logger.info(
-            "skip LoRA adapter for file ASR (need word timestamps): %s",
-            audio_path,
-        )
+    # Keep Whisper word timestamps for turn splits. The adapter then rewrites
+    # each timed window, so the trained model changes the saved transcript.
     result = mlx_transcribe(str(audio_path), **kwargs)
     raw_segments = list(result.get("segments") or [])
     filtered = filter_whisper_segments(raw_segments)
@@ -366,6 +358,17 @@ def transcribe_file(
                 "avg_logprob": float(seg.get("avg_logprob") or 0.0),
             }
         )
+    words_out, segments_out = _apply_adapter_to_file_asr(
+        audio_path, words_out, segments_out, language=lang
+    )
+    if segments_out:
+        joined = " ".join(
+            (seg.get("text") or "").strip()
+            for seg in segments_out
+            if (seg.get("text") or "").strip()
+        ).strip()
+        if joined:
+            text = joined
     if use_bert and segments_out:
         from server.asr_enhance import (
             polish_segments_with_context,
@@ -402,6 +405,88 @@ def transcribe_file(
     }
 
 
+def _adapter_words(
+    clip: Any,
+    t0: float,
+    t1: float,
+    *,
+    language: str,
+) -> list[dict[str, Any]] | None:
+    """Decode one window with the trained adapter. None means use the base model."""
+    from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
+
+    if not active_adapter_path():
+        return None
+    try:
+        decoded = transcribe_with_active_model(clip, language=language)
+    except Exception:
+        logger.debug("adapter window decode failed", exc_info=True)
+        return None
+    text = " ".join(str((decoded or {}).get("text") or "").split())
+    tokens = [part for part in text.split() if part]
+    if not tokens:
+        return []
+    span = max(0.05, float(t1) - float(t0))
+    step = span / len(tokens)
+    return [
+        {
+            "text": token,
+            "t0": float(t0) + index * step,
+            "t1": float(t0) + (index + 1) * step,
+            "probability": 1.0,
+        }
+        for index, token in enumerate(tokens)
+    ]
+
+
+def _apply_adapter_to_file_asr(
+    audio_path: Path,
+    words: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    *,
+    language: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Rewrite timed windows with the active adapter and keep the base times."""
+    import numpy as np
+
+    from server.asr_train.inference import active_adapter_path
+    from server.voice_catalog import read_wav_f32
+
+    if not active_adapter_path() or not segments:
+        return words, segments
+    try:
+        samples, rate = read_wav_f32(Path(audio_path))
+    except Exception:
+        logger.debug("adapter file decode could not read %s", audio_path, exc_info=True)
+        return words, segments
+    if samples.size == 0:
+        return words, segments
+    rewritten_words: list[dict[str, Any]] = []
+    rewritten_segments: list[dict[str, Any]] = []
+    for seg in segments:
+        t0 = float(seg.get("t0") or 0.0)
+        t1 = float(seg.get("t1") or t0)
+        i0 = max(0, int(t0 * rate))
+        i1 = min(int(samples.size), max(i0 + 1, int(t1 * rate)))
+        clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
+        adapted = _adapter_words(clip, t0, t1, language=language)
+        if not adapted:
+            rewritten_segments.append(seg)
+            rewritten_words.extend(
+                word
+                for word in words
+                if t0 - 0.05 <= (float(word.get("t0") or 0.0) + float(word.get("t1") or 0.0)) / 2 <= t1 + 0.05
+            )
+            continue
+        rewritten_words.extend(adapted)
+        copied = dict(seg)
+        copied["text"] = " ".join(str(word.get("text") or "") for word in adapted).strip()
+        rewritten_segments.append(copied)
+    if not rewritten_words:
+        rewritten_words = words
+    return rewritten_words, rewritten_segments
+
+
 def _decode_clip(
     samples: Any,
     t0: float,
@@ -421,6 +506,10 @@ def _decode_clip(
     if i1 - i0 < sample_rate // 2:
         return []
     clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
+    origin = i0 / sample_rate
+    adapted = _adapter_words(clip, origin, origin + (i1 - i0) / sample_rate, language=language)
+    if adapted is not None:
+        return adapted
     result = mlx_transcribe(
         clip,
         path_or_hf_repo=model_id,
@@ -431,7 +520,6 @@ def _decode_clip(
         condition_on_previous_text=False,
         no_speech_threshold=0.65,
     )
-    origin = i0 / sample_rate
     words: list[dict[str, Any]] = []
     for seg in result.get("segments") or []:
         for word in seg.get("words") or []:

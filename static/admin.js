@@ -98,6 +98,7 @@ const summarizeCallBtn = document.getElementById("summarizeCallBtn");
 const callDetailSummary = document.getElementById("callDetailSummary");
 const callDetailTika = document.getElementById("callDetailTika");
 const contextMarksBtn = document.getElementById("contextMarksBtn");
+const trainEvalBtn = document.getElementById("trainEvalBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const tikaContactBtn = document.getElementById("tikaContactBtn");
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
@@ -622,6 +623,7 @@ function renderCallDetail(call, callId) {
       ? "סמן מילים עם קשר רופף לשאר השיחה"
       : "אין תמליל לבדיקת קונטקסט";
   }
+  paintTrainEval(call.train_eval);
   if (tikaContactBtn) {
     const phone = externalPhone(call);
     tikaContactBtn.disabled = !phone;
@@ -2483,7 +2485,7 @@ function renderCorrectionIndicators(stats, train) {
     </div>
     <div class="score-actions">
       <button type="button" class="ghost-btn" data-role="measure-model" ${busy ? "disabled" : ""}>${busy ? "מודד…" : "מדוד שיפור"}</button>
-      <p class="score-note">${escapeHtml(measuredNote)}${stats?.significant_corrections ? ` · ${stats.significant_corrections} תיקונים משמעותיים בארכיון` : ""}</p>
+      <p class="score-note">${escapeHtml(measuredNote)}${stats?.significant_corrections ? ` · ${stats.significant_corrections} תיקונים משמעותיים בארכיון` : ""}${Array.isArray(train?.eval_calls) && train.eval_calls.length ? ` · ${train.eval_calls.length} שיחות לבדיקה אחרי אימון` : ""}</p>
     </div>
     ${sampleHtml ? `<div class="score-samples">${sampleHtml}</div>` : ""}`;
 }
@@ -3208,10 +3210,62 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
   }
 });
 
+function paintTrainEval(info) {
+  if (!trainEvalBtn) return;
+  const enabled = !!info?.enabled;
+  const score = info?.before_score;
+  trainEvalBtn.disabled = !activeCallDetailId;
+  trainEvalBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
+  trainEvalBtn.textContent = enabled ? "בבדיקה אחרי אימון" : "לבדיקה אחרי אימון";
+  const count = Number(info?.corrections || 0);
+  trainEvalBtn.title = count
+    ? `לפני התיקון: ${formatScore(score)} מתוך 100 · ${count} תיקונים`
+    : "אין תיקונים בשיחה הזו עדיין";
+  if (callDetailRetranscribeStatus && count && !callDetailRetranscribeStatus.textContent) {
+    callDetailRetranscribeStatus.textContent = `בנצ׳מרק לפני התיקון: ${formatScore(score)} · ${count} תיקונים`;
+  }
+}
+
+async function toggleTrainEval() {
+  if (!activeCallDetailId || !trainEvalBtn) return;
+  const enabled = trainEvalBtn.getAttribute("aria-pressed") !== "true";
+  trainEvalBtn.disabled = true;
+  try {
+    const res = await apiFetch(
+      `/api/admin/calls/${encodeURIComponent(activeCallDetailId)}/train-eval`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      }
+    );
+    if (!res.ok) throw new Error(await res.text());
+    const info = await res.json();
+    if (activeCallDetail) activeCallDetail.train_eval = info;
+    paintTrainEval(info);
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = info.enabled
+        ? `השיחה תיבדק אחרי האימון. בנצ׳מרק לפני התיקון: ${formatScore(info.before_score)}`
+        : "השיחה הוסרה מהבדיקה שאחרי האימון.";
+    }
+  } catch (_) {
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = "שמירת הבדיקה נכשלה.";
+    }
+  } finally {
+    trainEvalBtn.disabled = false;
+  }
+}
+
 contextMarksBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   markActiveCallContext();
+});
+trainEvalBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  toggleTrainEval();
 });
 compareElevenBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();

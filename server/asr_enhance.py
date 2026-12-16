@@ -2304,6 +2304,37 @@ def _clitic_skeleton_near(heard: str, candidate: str) -> bool:
     return False
 
 
+_WEAK_LETTERS = frozenset("אהוי")
+_CLITIC_PREFIXES = "בהלמשכו"
+
+
+def _stable_letters(text: str) -> str:
+    letters: list[str] = []
+    for ch in text or "":
+        if not ("א" <= ch <= "ת" or ch in "ךםןףץ"):
+            continue
+        folded = ch.translate(_FINAL_LETTERS)
+        if folded in _WEAK_LETTERS:
+            continue
+        letters.append(_fold_consonant(folded))
+    return "".join(letters)
+
+
+def _confusion_lcs(left: str, right: str) -> int:
+    if not left or not right:
+        return 0
+    prev = [0] * (len(right) + 1)
+    for a in left:
+        cur = [0]
+        for j, b in enumerate(right, start=1):
+            if a == b:
+                cur.append(prev[j - 1] + 1)
+            else:
+                cur.append(max(prev[j], cur[j - 1]))
+        prev = cur
+    return prev[-1]
+
+
 def suggestion_keeps_heard(heard: str, candidate: str) -> bool:
     """True when the candidate keeps the consonants that were heard.
 
@@ -2316,17 +2347,57 @@ def suggestion_keeps_heard(heard: str, candidate: str) -> bool:
         return False
     heard_words = [_normalize_token(word) for word in heard.split() if _normalize_token(word)]
     cand_words = [_normalize_token(word) for word in candidate.split() if _normalize_token(word)]
-    if cand_words and set(cand_words) <= set(heard_words):
+    if not heard_words or not cand_words or heard_words == cand_words:
+        return False
+    if set(cand_words) <= set(heard_words):
+        return False
+    if len(cand_words) > len(heard_words):
         return False
     if len(heard_words) == len(cand_words) and len(heard_words) > 1:
         return all(
-            suggestion_keeps_heard(left, right) or left == right
+            suggestion_keeps_heard(left, right) or _normalize_token(left) == _normalize_token(right)
             for left, right in zip(heard.split(), candidate.split())
         )
-    dist, _longest = _skeleton_distance(heard, candidate)
-    if dist <= 1:
+    def _folded_letters(text: str) -> str:
+        letters: list[str] = []
+        for ch in _normalize_token(text):
+            if "א" <= ch <= "ת" or ch in "ךםןףץ":
+                letters.append(_fold_consonant(ch.translate(_FINAL_LETTERS)))
+        return "".join(letters)
+
+    if _levenshtein(_folded_letters(heard), _folded_letters(candidate)) > 2:
+        return False
+    heard_stable = _stable_letters(heard)
+    cand_stable = _stable_letters(candidate)
+    if not heard_stable or not cand_stable:
+        return False
+    shared = _confusion_lcs(heard_stable, cand_stable)
+    ratio = shared / max(len(heard_stable), len(cand_stable))
+    # Short repairs such as החור → הכל keep one confused consonant.
+    if (
+        max(len(heard_stable), len(cand_stable)) <= 2
+        and shared >= 1
+        and heard_stable[0] == cand_stable[0]
+    ):
         return True
-    return dist == 2 and _clitic_skeleton_near(heard, candidate)
+    heard_norm = _normalize_token(heard)
+    if (
+        len(heard_stable) == len(cand_stable) + 1
+        and heard_norm[:1] in _CLITIC_PREFIXES
+        and heard_stable[1:] == cand_stable
+    ):
+        return True
+    if abs(len(heard_stable) - len(cand_stable)) == 1 and (
+        heard_stable.startswith(cand_stable) or cand_stable.startswith(heard_stable)
+    ):
+        return True
+    if ratio < 0.75:
+        return False
+    if abs(len(heard_stable) - len(cand_stable)) > 2:
+        return False
+    start_ok = heard_stable[0] == cand_stable[0]
+    rest_ok = heard_stable[1:] == cand_stable[1:] or cand_stable[1:] == heard_stable[1:]
+    return start_ok or rest_ok or _clitic_skeleton_near(heard, candidate)
 
 
 def _context_overlap(candidate: str, context: str) -> float:
@@ -2359,21 +2430,26 @@ def rank_context_suggestions(
     scored: list[tuple[float, str]] = []
     seen: set[str] = set()
     for raw in candidates:
-        candidate = " ".join(str(raw or "").split())
+        candidate = " ".join(re.findall(r"[A-Za-z0-9'\-]+|[א-ת]+", str(raw or "")))
         if not candidate or candidate in seen or candidate == heard:
             continue
         heard_match = suggestion_keeps_heard(heard, candidate)
-        again_match = any(
-            suggestion_keeps_heard(item, candidate) or item == candidate
+        again_match = heard_match and any(
+            suggestion_keeps_heard(item, candidate)
+            or " ".join(re.findall(r"[א-ת]+", item)) == candidate
             for item in heard_again
         )
-        if not heard_match and not again_match:
+        if not heard_match:
             continue
         seen.add(candidate)
         dist, longest = _skeleton_distance(heard, candidate)
         skeleton = 1.0 - (dist / max(longest, 1))
+        skeleton = max(skeleton, _token_similarity(_normalize_token(heard), _normalize_token(candidate)))
         if again_match:
             skeleton = max(skeleton, 0.92)
+        cores = [_normalize_token(part) for part in candidate.split()]
+        if cores and all(core in _FUNCTION_WORDS or len(core) <= 2 for core in cores):
+            skeleton -= 0.35
         sentence_fit = _context_overlap(candidate, sentence)
         turn_fit = _context_overlap(candidate, turn)
         call_fit = _context_overlap(candidate, call)
@@ -2591,6 +2667,20 @@ def _score_is_loose(core: str, scored: dict, norms: set[str]) -> bool:
     return float(heard) < _LOOSE_HEARD_MAX and float(other) - float(heard) >= _LOOSE_MARGIN
 
 
+def known_hebrew_stem(word: str) -> str:
+    """Surface word, or the stem left after one normal prefix, when BERT knows it."""
+    bare = _normalize_token(word)
+    if not bare:
+        return ""
+    if not _bert_available():
+        return bare
+    if _bert_single_id(bare) >= 0:
+        return bare
+    if len(bare) >= 4 and bare[0] in _CLITIC_PREFIXES and _bert_single_id(bare[1:]) >= 0:
+        return bare[1:]
+    return ""
+
+
 def _bert_loose_score(
     word: str,
     left: list[str],
@@ -2599,8 +2689,10 @@ def _bert_loose_score(
 ) -> dict:
     if not _bert_available():
         return {}
-    if _bert_single_id(word) < 0:
+    scored_word = known_hebrew_stem(word) or word
+    if _bert_single_id(scored_word) < 0:
         return {"unknown": True}
+    word = scored_word
     try:
         import torch
 
@@ -2647,25 +2739,25 @@ def _bert_loose_score(
         ):
             alt = decoded
             alt_score = score
-        if best_other is None:
-            return {"heard": heard}
-        if alt_score is None or alt_score - heard < _LOOSE_MARGIN:
-            alt = ""
-        fills: list[str] = []
-        for score, index in zip(top.values.tolist(), top.indices.tolist()):
-            decoded = tokenizer.decode([int(index)]).strip()
-            if decoded == word or not re.fullmatch(r"[א-ת]{2,12}", decoded):
-                continue
-            if _protected_core(decoded):
-                continue
-            if suggestion_keeps_heard(word, decoded):
-                fills.append(decoded)
-        return {
-            "heard": heard,
-            "best_other": best_other,
-            "alt": alt,
-            "candidates": fills,
-        }
+    if best_other is None:
+        return {"heard": heard}
+    if alt_score is None or alt_score - heard < _LOOSE_MARGIN:
+        alt = ""
+    fills: list[str] = []
+    for score, index in zip(top.values.tolist(), top.indices.tolist()):
+        decoded = tokenizer.decode([int(index)]).strip()
+        if decoded == word or not re.fullmatch(r"[א-ת]{2,12}", decoded):
+            continue
+        if _protected_core(decoded):
+            continue
+        if suggestion_keeps_heard(word, decoded):
+            fills.append(decoded)
+    return {
+        "heard": heard,
+        "best_other": best_other,
+        "alt": alt,
+        "candidates": fills,
+    }
 
 
 def _nearest_lexicon_term(core: str, lexicon: Iterable[str] | None) -> str:
@@ -2746,7 +2838,7 @@ def _local_loose_marks(
             else:
                 if not _bert_available():
                     return marks
-                if _bert_single_id(core) < 0:
+                if not known_hebrew_stem(core):
                     scored = {"unknown": True}
                 elif mlm >= _LOOSE_MLM_LIMIT:
                     continue
@@ -2861,6 +2953,65 @@ def _bert_candidates(heard: str, sentence: str, turn: str) -> list[str]:
     return found
 
 
+def _drop_fitting_marks(
+    segments: list[dict],
+    *,
+    lexicon: Iterable[str] | None,
+    score_fn: Callable[[str, str], dict] | None,
+    use_model: bool,
+) -> list[dict]:
+    """Drop a mark when every content word is known and fits its sentence."""
+    norms = _lexicon_norms(lexicon or ())
+    cores: list[str] = []
+    for seg in segments:
+        for token in (seg.get("text") or "").split():
+            cores.append(_core_hebrew(token)[1])
+    out: list[dict] = []
+    cursor = 0
+    spans: list[tuple[int, int]] = []
+    for seg in segments:
+        count = len((seg.get("text") or "").split())
+        spans.append((cursor, cursor + count))
+        cursor += count
+    for seg, (start, _end) in zip(segments, spans):
+        kept: list[dict] = []
+        for mark in seg.get("loose") or []:
+            words = _quote_cores(str(mark.get("text") or ""))
+            content = [word for word in words if not _protected_core(word)]
+            if not content:
+                kept.append(mark)
+                continue
+            fitting = True
+            for word in content:
+                stem = known_hebrew_stem(word) if use_model and score_fn is None else word
+                if use_model and score_fn is None and not stem:
+                    fitting = False
+                    break
+                index = next(
+                    (start + offset for offset, token in enumerate((seg.get("text") or "").split()) if _core_hebrew(token)[1] == word),
+                    start,
+                )
+                left, right, head = _context_window(cores, index, "word")
+                context = " ".join([*head, *left, *right])
+                if score_fn is not None:
+                    scored = score_fn(word, context) or {}
+                elif use_model:
+                    scored = _bert_loose_score(stem or word, left, right, head)
+                else:
+                    fitting = False
+                    break
+                if _score_is_loose(stem or word, scored, norms) or scored.get("unknown"):
+                    fitting = False
+                    break
+            if not fitting:
+                kept.append(mark)
+        copied = {key: value for key, value in seg.items() if key != "loose"}
+        if kept:
+            copied["loose"] = kept
+        out.append(copied)
+    return out
+
+
 def attach_context_suggestions(
     segments: list[dict],
     *,
@@ -2952,12 +3103,13 @@ def mark_loose_context(
     transcript = _call_transcript(segments)
     if not transcript:
         return apply_loose_quotes(segments, [], lexicon=lexicon)
-    local_levels = ("word", "turn", "call")
+    # Word and turn decide the mark. Call context is applied when ranking suggestions,
+    # and the whole-call model can still add a span the sentence model missed.
     marks = _local_loose_marks(
         segments,
         lexicon=lexicon,
         score_fn=score_fn,
-        levels=local_levels,
+        levels=("word", "turn"),
         use_model=score_fn is not None or quote_fn is None,
     )
     if quote_fn is not None:
@@ -2965,8 +3117,20 @@ def mark_loose_context(
     else:
         call_marks = _llm_loose_quotes(transcript)
     if call_marks is None:
-        call_marks = []
+        call_marks = _local_loose_marks(
+            segments,
+            lexicon=lexicon,
+            score_fn=score_fn,
+            levels=("call",),
+            use_model=score_fn is not None or quote_fn is None,
+        )
     marked = apply_loose_quotes(segments, [*marks, *(call_marks or [])], lexicon=lexicon)
+    marked = _drop_fitting_marks(
+        marked,
+        lexicon=lexicon,
+        score_fn=score_fn,
+        use_model=score_fn is not None or quote_fn is None,
+    )
     # Person First+Last near-misses are excluded from the generic loose pass
     # (names are protected). Attach them explicitly with a canonical alt.
     try:

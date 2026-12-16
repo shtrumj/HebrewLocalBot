@@ -511,6 +511,11 @@ a.tab {
   align-items: flex-start;
   flex-wrap: wrap;
 }
+#trainEvalBtn[aria-pressed="true"] {
+  border-color: #d7b56d;
+  color: #f3e2b8;
+}
+
 .speaker-focus-btn[aria-pressed="true"] {
   border-color: rgba(61, 214, 198, 0.75);
   background: rgba(61, 214, 198, 0.18);

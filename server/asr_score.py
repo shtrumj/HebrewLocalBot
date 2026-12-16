@@ -15,6 +15,7 @@ from server.config import ROOT
 logger = logging.getLogger(__name__)
 
 SCORE_PATH = ROOT / "data" / "asr_model_score.json"
+EVAL_PATH = ROOT / "data" / "asr_eval_calls.json"
 PROBE_LIMIT = 6
 MAX_PROBE_SECONDS = 30.0
 _score_lock = threading.Lock()
@@ -65,6 +66,109 @@ def is_significant_correction(before: str, after: str) -> bool:
 
 def _clip_seconds(row: dict[str, Any]) -> float:
     return max(0.0, float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0))
+
+
+def load_eval_calls() -> list[str]:
+    if not EVAL_PATH.exists():
+        return []
+    try:
+        data = json.loads(EVAL_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("could not read eval calls", exc_info=True)
+        return []
+    calls = data.get("calls") if isinstance(data, dict) else data
+    out: list[str] = []
+    for item in calls or []:
+        call_id = str(item or "").strip()
+        if call_id and call_id not in out:
+            out.append(call_id)
+    return out
+
+
+def save_eval_calls(calls: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for item in calls:
+        call_id = str(item or "").strip()
+        if call_id and call_id not in cleaned:
+            cleaned.append(call_id)
+    EVAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = EVAL_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"calls": cleaned}, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(EVAL_PATH)
+    return cleaned
+
+
+def set_eval_call(call_id: str, enabled: bool) -> list[str]:
+    call_id = str(call_id or "").strip()
+    calls = load_eval_calls()
+    if not call_id:
+        return calls
+    if enabled and call_id not in calls:
+        calls.append(call_id)
+    if not enabled:
+        calls = [item for item in calls if item != call_id]
+    return save_eval_calls(calls)
+
+
+def call_correction_benchmark(call_id: str, path=None) -> dict[str, Any]:
+    """Score the transcript from before the user's correction against the gold text."""
+    from server.corrections import list_corrections
+
+    turns: list[dict[str, Any]] = []
+    before_parts: list[str] = []
+    after_parts: list[str] = []
+    for row in list_corrections(call_id=call_id, limit=1000, path=path):
+        if str(row.get("status") or "") == "silence":
+            before = str(row.get("before_text") or "")
+            after = ""
+        else:
+            before = str(row.get("before_text") or "")
+            after = str(row.get("after_text") or "")
+        if not before and not after:
+            continue
+        before_parts.append(before)
+        after_parts.append(after)
+        turns.append(
+            {
+                "id": row.get("id") or "",
+                "speaker": row.get("speaker") or "",
+                "t0": row.get("t0"),
+                "t1": row.get("t1"),
+                "before": before,
+                "after": after,
+                "before_score": text_match_score(before, after),
+            }
+        )
+    turns.sort(key=lambda item: float(item.get("t0") or 0.0))
+    before_score = text_match_score(" ".join(before_parts), " ".join(after_parts)) if turns else None
+    return {
+        "call_id": call_id,
+        "enabled": call_id in load_eval_calls(),
+        "turns": turns,
+        "before_score": before_score,
+        "corrections": len(turns),
+    }
+
+
+def select_eval_rows(path=None) -> list[dict[str, Any]]:
+    """Gold clips of calls the user added to the check after training."""
+    from server.corrections import _clip_full_path, list_corrections
+
+    wanted = set(load_eval_calls())
+    if not wanted:
+        return []
+    rows: list[dict[str, Any]] = []
+    for call_id in load_eval_calls():
+        for row in list_corrections(call_id=call_id, limit=1000, path=path):
+            if str(row.get("status") or "") == "silence":
+                continue
+            clip = _clip_full_path(str(row.get("clip_path") or ""))
+            if clip is None or not clip.exists():
+                continue
+            if not str(row.get("after_text") or "").strip():
+                continue
+            rows.append(row)
+    return rows
 
 
 def select_probe_rows(limit: int = PROBE_LIMIT, path=None) -> list[dict[str, Any]]:
@@ -246,6 +350,14 @@ def measure_active_model(path=None) -> dict[str, Any]:
     from server.corrections import _clip_full_path
 
     probes = select_probe_rows(path=path)
+    seen = {str(row.get("id") or "") for row in probes}
+    for row in select_eval_rows(path=path):
+        row_id = str(row.get("id") or "")
+        if row_id and row_id in seen:
+            continue
+        probes.append(row)
+        if row_id:
+            seen.add(row_id)
     samples: list[dict[str, Any]] = []
     old_scores: list[float] = []
     model_scores: list[float] = []
@@ -275,6 +387,7 @@ def measure_active_model(path=None) -> dict[str, Any]:
                 "old_score": old_score,
                 "model_score": model_score,
                 "gain": round(model_score - old_score, 1),
+                "eval": str(row.get("call_id") or "") in set(load_eval_calls()),
             }
         )
     old_mean = _mean(old_scores)
@@ -291,6 +404,7 @@ def measure_active_model(path=None) -> dict[str, Any]:
         "improved": improved,
         "regressed": sum(1 for sample in samples if sample["gain"] <= -1),
         "samples": samples,
+        "eval_calls": load_eval_calls(),
         "adapter": active_adapter_path(),
         "measured_at": datetime.now(timezone.utc).isoformat(),
         "message": ""
