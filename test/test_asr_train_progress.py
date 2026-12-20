@@ -1,6 +1,17 @@
 import json
 
-from server.asr_train.progress import parse_training_log, note_train_step, train_progress_snapshot, reset_train_progress
+from server.asr_train.progress import (
+    archive_train_run,
+    list_train_runs,
+    loss_series,
+    note_train_message,
+    note_train_step,
+    parse_step_losses,
+    parse_training_log,
+    pass_loss_summary,
+    reset_train_progress,
+    train_progress_snapshot,
+)
 
 
 SAMPLE = """
@@ -88,3 +99,55 @@ def test_snapshot_restores_early_steps_from_the_server_log(tmp_path, monkeypatch
     assert any(line.startswith("צעד 1 מתוך 6") and "ממוצע 2.000" in line for line in snap["log"])
     assert any("חסרים צעדים 4–4" in line for line in snap["log"])
     assert snap["log"][-1] == "האימון הסתיים והאדפטר נשמר."
+
+
+def test_step_losses_and_pass_averages():
+    log = [
+        "מאמן LoRA · 6 קטעים · 2 מעברים · 4 צעדים.",
+        "צעד 1 מתוך 4 · loss 2.000 · ממוצע 2.000",
+        "loss 2.000 · ממוצע של 4 קליפים, אחד או יותר לא תואם את השמע: call «טקסט»",
+        "צעד 2 מתוך 4 · loss 1.000 · ממוצע 1.500",
+        "צעד 3 מתוך 4 · loss 0.500 · ממוצע 1.167",
+        "צעד 4 מתוך 4 · loss 1.500 · ממוצע 1.250",
+        "צעד 4 מתוך 4 · loss 1.500 · ממוצע 1.250",
+    ]
+    points = parse_step_losses(log)
+    assert [point["step"] for point in points] == [1, 2, 3, 4]
+    summary = pass_loss_summary(points, total=4, passes=2)
+    assert [row["mean"] for row in summary] == [1.5, 1.0]
+    assert [row["high"] for row in summary] == [1, 1]
+    assert summary[0]["start"] == 1 and summary[0]["end"] == 2
+    assert all(row["complete"] for row in summary)
+    series = loss_series({"job_id": "job-loss", "total": 4, "log": log})
+    assert series["training_clips"] == 6
+    assert series["passes"] == 2
+    assert len(series["points"]) == 4
+
+
+def test_finished_run_is_archived(tmp_path, monkeypatch):
+    import server.asr_train.progress as progress
+
+    monkeypatch.setattr(progress, "PROGRESS_PATH", tmp_path / "progress.json")
+    monkeypatch.setattr(progress, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(progress, "LOG_PATH", tmp_path / "server.log")
+    progress._state.clear()
+    reset_train_progress("job-archive", "טוען נתונים…")
+    note_train_message("מאמן LoRA · 8 קטעים · 4 מעברים · 8 צעדים.", job_id="job-archive")
+    for step in range(1, 9):
+        note_train_step(job_id="job-archive", step=step, total=8, loss=2.0 - step * 0.1, avg_loss=1.5)
+    assert list_train_runs() == []
+    note_train_message("האימון הסתיים והאדפטר נשמר.", job_id="job-archive")
+    saved = json.loads((tmp_path / "runs" / "job-archive.json").read_text(encoding="utf-8"))
+    assert saved["finished"] is True
+    assert len(saved["points"]) == 8
+    assert saved["training_clips"] == 8
+    assert [run["job_id"] for run in list_train_runs()] == ["job-archive"]
+    progress._state.clear()
+
+
+def test_archive_ignores_run_without_steps(tmp_path, monkeypatch):
+    import server.asr_train.progress as progress
+
+    monkeypatch.setattr(progress, "RUNS_DIR", tmp_path / "runs")
+    assert archive_train_run({"job_id": "empty", "log": ["טוען נתונים…"]}) is None
+    assert not (tmp_path / "runs").exists()

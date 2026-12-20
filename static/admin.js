@@ -2797,6 +2797,7 @@ function renderTrainingChart(history) {
       t: timeOf(row.t),
       score: Number(row.model_score),
       gain: row.gain,
+      measured: row.measured,
     }))
     .filter((row) => row.t != null && Number.isFinite(row.score))
     .sort((a, b) => a.t - b.t);
@@ -2867,7 +2868,8 @@ function renderTrainingChart(history) {
   const scoreDots = scorePts
     .map((row) => {
       const gain = row.gain == null ? "" : ` · ${formatGain(row.gain)}`;
-      const title = `${stamp(row.t)} · ציון ${formatScore(row.score)}${gain}`;
+      const measured = row.measured ? ` · ${row.measured} קליפים נמדדו` : "";
+      const title = `${stamp(row.t)} · ציון ${formatScore(row.score)}${gain}${measured}`;
       const x = xOf(row.t).toFixed(1);
       const y = yScore(row.score).toFixed(1);
       return `<g><circle cx="${x}" cy="${y}" r="4.5" class="train-dot-score"><title>${escapeHtml(title)}</title></circle><text x="${x}" y="${(Number(y) - 8).toFixed(1)}" class="train-score-label">${escapeHtml(formatScore(row.score))}</text></g>`;
@@ -2886,6 +2888,7 @@ function renderTrainingChart(history) {
         <span><i class="swatch swatch-score"></i> ציון המודל</span>
         <span><i class="swatch swatch-run"></i> אימון שהסתיים</span>
       </figcaption>
+      <p class="loss-axis-note">מספר הקליפים שנמדדו מופיע בתיאור של כל נקודת ציון. נקודות עם מספר קליפים שונה נמדדו על קבוצות שונות.</p>
       <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="נקודות אימון וציון לאורך זמן" dir="ltr">
         ${grid}${clipLine}${trainDots}${clipDots}${scoreLine}${scoreDots}${scoreAxis}${clipAxis}${dateLabels}
       </svg>
@@ -2928,6 +2931,417 @@ function trainStepFromLog(train) {
     return { step: Number(match[1]), total };
   }
   return null;
+}
+
+const LOSS_REVIEW_LEVEL = 1.5;
+
+function lossPointsFromLog(log) {
+  const points = new Map();
+  for (const line of log || []) {
+    const match = String(line || "").trim().match(/^צעד\s+(\d+)\s+מתוך\s+(\d+)\s+·\s+loss\s+([-+0-9.]+)/);
+    if (!match) continue;
+    points.set(Number(match[1]), {
+      step: Number(match[1]),
+      total: Number(match[2]),
+      loss: Number(match[3]),
+    });
+  }
+  return [...points.values()].sort((a, b) => a.step - b.step);
+}
+
+function trainingRunShape(log, points) {
+  let clips = null;
+  let passes = 4;
+  let total = points.length ? points[points.length - 1].total : 0;
+  for (const line of log || []) {
+    const match = String(line || "").match(/מאמן LoRA · (\d+) קטעים · (\d+) מעברים · (\d+) צעדים/);
+    if (!match) continue;
+    clips = Number(match[1]);
+    passes = Math.max(1, Number(match[2]));
+    total = Number(match[3]) || total;
+  }
+  return { clips, passes, total };
+}
+
+function summarizeLossPasses(points, total, passes) {
+  if (!total || !points.length) return [];
+  const span = Math.max(1, Math.ceil(total / passes));
+  const rows = [];
+  for (let index = 0; index < passes; index += 1) {
+    const start = index * span + 1;
+    const end = Math.min(total, (index + 1) * span);
+    if (start > total) break;
+    const inside = points.filter((point) => point.step >= start && point.step <= end);
+    const values = inside.map((point) => point.loss);
+    let mean = null;
+    let stdev = null;
+    if (values.length) {
+      mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+      stdev = Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length);
+    }
+    rows.push({
+      pass: index + 1,
+      start,
+      end,
+      steps: values.length,
+      complete: inside.length > 0 && inside[inside.length - 1].step >= end,
+      mean,
+      stdev,
+      high: values.filter((value) => value >= LOSS_REVIEW_LEVEL).length,
+    });
+  }
+  return rows;
+}
+
+function currentLossSeries(train) {
+  const progress = train?.progress || {};
+  const log = Array.isArray(progress.log) ? progress.log : [];
+  const served = train?.loss_series;
+  const points = Array.isArray(served?.points) && served.points.length && served.job_id === progress.job_id
+    ? served.points
+    : lossPointsFromLog(log);
+  const shape = trainingRunShape(log, points);
+  const total = Number(served?.total) || shape.total;
+  const passes = Number(served?.passes) || shape.passes;
+  return {
+    jobId: progress.job_id || "",
+    points,
+    total,
+    passes,
+    clips: served?.training_clips ?? shape.clips,
+    summary: summarizeLossPasses(points, total, passes),
+  };
+}
+
+function passOfStep(step, total, passes) {
+  const span = Math.max(1, Math.ceil((total || step) / Math.max(1, passes)));
+  return Math.min(passes, Math.max(1, Math.ceil(step / span)));
+}
+
+function fmtLoss(value) {
+  return value == null || !Number.isFinite(Number(value)) ? "—" : Number(value).toFixed(3);
+}
+
+function renderLossMetrics(series, train) {
+  const points = series.points;
+  if (!points.length) return "";
+  const latest = points[points.length - 1];
+  const reached = series.summary.filter((row) => row.steps > 0);
+  const current = reached[reached.length - 1];
+  const previous = reached.length > 1 ? reached[reached.length - 2] : null;
+  const delta = current && previous && current.mean != null && previous.mean != null
+    ? current.mean - previous.mean
+    : null;
+  const score = train?.score || {};
+  const adapterName = String(train?.active_adapter || "").split("/").pop();
+  const scoredName = String(score.adapter || "").split("/").pop();
+  const scoreMatches = score.model_score != null && (!adapterName || !scoredName || adapterName === scoredName);
+  const cards = [
+    {
+      value: fmtLoss(latest.loss),
+      label: `loss בצעד ${latest.step}`,
+      hint: "ממוצע של 4 קליפים בצעד הזה",
+    },
+    {
+      value: fmtLoss(current?.mean),
+      label: current ? `ממוצע מעבר ${current.pass}` : "ממוצע המעבר",
+      hint: current ? `צעדים ${current.start}–${Math.min(current.end, latest.step)}${current.complete ? "" : " · המעבר עדיין רץ"}` : "",
+    },
+    {
+      value: delta == null ? "—" : `${delta > 0 ? "+" : ""}${delta.toFixed(3)}`,
+      label: previous && current ? `שינוי ממעבר ${previous.pass} למעבר ${current.pass}` : "שינוי בין מעברים",
+      hint: delta == null ? "יופיע אחרי המעבר השני" : delta < 0 ? "ה־loss ירד, ההתאמה לקליפי האימון השתפרה" : "ה־loss עלה לעומת המעבר הקודם",
+      tone: delta == null ? "" : delta < 0 ? "is-good" : delta > 0.02 ? "is-warn" : "",
+    },
+    {
+      value: scoreMatches ? Number(score.model_score).toFixed(1) : "—",
+      label: "ציון מול תקן זהב",
+      hint: scoreMatches
+        ? `${score.measured || 0} קליפים שנשמרו מחוץ לאימון · מקור ${Number(score.old_score).toFixed(1)}`
+        : train?.score_busy ? "המדידה רצה עכשיו" : "המדידה תופיע בסיום האימון",
+    },
+  ];
+  return `
+    <div class="loss-metrics">
+      ${cards.map((card) => `
+        <div class="loss-metric ${card.tone || ""}">
+          <strong dir="ltr">${escapeHtml(card.value)}</strong>
+          <span>${escapeHtml(card.label)}</span>
+          ${card.hint ? `<small>${escapeHtml(card.hint)}</small>` : ""}
+        </div>`).join("")}
+    </div>`;
+}
+
+function renderLossChart(series, train) {
+  const points = series.points;
+  if (points.length < 2) return "";
+  const total = Math.max(series.total || 0, points[points.length - 1].step);
+  const passes = series.passes || 4;
+  const width = 720;
+  const height = 260;
+  const left = 42;
+  const right = 16;
+  const top = 22;
+  const bottom = 34;
+  const plotW = width - left - right;
+  const plotH = height - top - bottom;
+  const span = Math.max(1, Math.ceil(total / passes));
+  const window = span;
+  const smooth = points.map((point, index) => {
+    const from = Math.max(0, index - window + 1);
+    const slice = points.slice(from, index + 1);
+    return { step: point.step, loss: slice.reduce((sum, item) => sum + item.loss, 0) / slice.length };
+  });
+  const maxLoss = Math.max(LOSS_REVIEW_LEVEL + 0.5, ...points.map((point) => point.loss));
+  const yMax = Math.ceil(maxLoss * 2) / 2;
+  const xOf = (step) => left + ((step - 1) / Math.max(1, total - 1)) * plotW;
+  const yOf = (loss) => top + plotH - (Math.max(0, Math.min(yMax, loss)) / yMax) * plotH;
+  const line = (rows) => rows.map((row) => `${xOf(row.step).toFixed(1)},${yOf(row.loss).toFixed(1)}`).join(" ");
+
+  const yTicks = [];
+  for (let value = 0; value <= yMax + 1e-9; value += 0.5) yTicks.push(value);
+  const grid = yTicks.map((value) => {
+    const y = yOf(value).toFixed(1);
+    return `<line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}" class="train-grid" />
+      <text x="${left - 6}" y="${(Number(y) + 4).toFixed(1)}" class="train-axis score-axis">${value.toFixed(1)}</text>`;
+  }).join("");
+
+  const bands = [];
+  for (let index = 0; index < passes; index += 1) {
+    const start = index * span + 1;
+    const end = Math.min(total, (index + 1) * span);
+    if (start > total) break;
+    const x1 = index === 0 ? left : xOf(start - 0.5);
+    const x2 = index === passes - 1 ? width - right : xOf(end + 0.5);
+    if (index % 2 === 1) {
+      bands.push(`<rect x="${x1.toFixed(1)}" y="${top}" width="${Math.max(0, x2 - x1).toFixed(1)}" height="${plotH}" class="loss-pass-band" />`);
+    }
+    if (index > 0) {
+      bands.push(`<line x1="${x1.toFixed(1)}" y1="${top}" x2="${x1.toFixed(1)}" y2="${top + plotH}" class="loss-pass-line" />`);
+    }
+    bands.push(`<text x="${((x1 + x2) / 2).toFixed(1)}" y="${top + 14}" class="train-axis loss-pass-label">מעבר ${index + 1}</text>`);
+  }
+
+  const previousRuns = (Array.isArray(train?.loss_runs) ? train.loss_runs : [])
+    .filter((run) => run.job_id && run.job_id !== series.jobId && Array.isArray(run.points) && run.points.length > 1)
+    .slice(0, 1);
+  const previousLines = previousRuns.map((run) => {
+    const runTotal = Number(run.total) || run.points[run.points.length - 1].step;
+    const mapped = run.points.map((point) => ({
+      step: 1 + ((point.step - 1) / Math.max(1, runTotal - 1)) * (total - 1),
+      loss: Number(point.loss),
+    }));
+    const runSpan = Math.max(1, Math.ceil(runTotal / (Number(run.passes) || 4)));
+    const smoothed = mapped.map((point, index) => {
+      const slice = mapped.slice(Math.max(0, index - runSpan + 1), index + 1);
+      return { step: point.step, loss: slice.reduce((sum, item) => sum + item.loss, 0) / slice.length };
+    });
+    return `<polyline points="${line(smoothed)}" class="loss-line-previous"><title>ריצה קודמת ${escapeHtml(run.job_id)}</title></polyline>`;
+  }).join("");
+
+  const thresholdY = yOf(LOSS_REVIEW_LEVEL).toFixed(1);
+  const dots = points.map((point) => {
+    const pass = passOfStep(point.step, total, passes);
+    const high = point.loss >= LOSS_REVIEW_LEVEL && pass > 1;
+    return `<circle cx="${xOf(point.step).toFixed(1)}" cy="${yOf(point.loss).toFixed(1)}" r="${high ? 3.4 : 2}" class="${high ? "loss-dot-high" : "loss-dot"}"><title>צעד ${point.step} · מעבר ${pass} · loss ${point.loss.toFixed(3)}</title></circle>`;
+  }).join("");
+
+  const xLabels = [1];
+  for (let index = 1; index <= passes; index += 1) xLabels.push(Math.min(total, index * span));
+  const xAxis = [...new Set(xLabels)].map((step) =>
+    `<text x="${xOf(step).toFixed(1)}" y="${height - 10}" class="train-axis train-date">${step}</text>`
+  ).join("");
+
+  const summaryText = series.summary
+    .filter((row) => row.mean != null)
+    .map((row) => `מעבר ${row.pass}: ממוצע ${row.mean.toFixed(3)}`)
+    .join(", ");
+
+  return `
+    <figure class="train-chart loss-chart">
+      <figcaption class="train-chart-legend">
+        <span><i class="swatch loss-swatch-raw"></i> loss בכל צעד</span>
+        <span><i class="swatch loss-swatch-smooth"></i> ממוצע נע על פני מעבר</span>
+        <span><i class="swatch loss-swatch-high"></i> צעד מעל ${LOSS_REVIEW_LEVEL} אחרי המעבר הראשון</span>
+        <span><i class="swatch loss-swatch-threshold"></i> סף ${LOSS_REVIEW_LEVEL} לרישום קליפים לבדיקה</span>
+        ${previousRuns.length ? `<span><i class="swatch loss-swatch-previous"></i> ממוצע נע של הריצה הקודמת</span>` : ""}
+      </figcaption>
+      <svg viewBox="0 0 ${width} ${height}" role="img" dir="ltr" aria-label="${escapeHtml(`loss לפי צעד לאורך ${total} צעדים. ${summaryText}`)}">
+        ${bands}
+        ${grid}
+        <line x1="${left}" y1="${thresholdY}" x2="${width - right}" y2="${thresholdY}" class="loss-threshold" />
+        <text x="${width - right - 4}" y="${(Number(thresholdY) - 5).toFixed(1)}" class="train-axis loss-threshold-label">1.5</text>
+        ${previousLines}
+        <polyline points="${line(points)}" class="loss-line-raw" />
+        ${dots}
+        <polyline points="${line(smooth)}" class="loss-line-smooth" />
+        ${xAxis}
+      </svg>
+      <p class="loss-axis-note">ציר אופקי: מספר הצעד · ציר אנכי: loss</p>
+    </figure>`;
+}
+
+function renderPassComparison(series) {
+  const rows = series.summary.filter((row) => row.mean != null);
+  if (!rows.length) return "";
+  const maxMean = Math.max(...rows.map((row) => row.mean), 0.1);
+  return `
+    <div class="loss-passes" role="group" aria-label="ממוצע loss בכל מעבר">
+      <h4>ממוצע loss בכל מעבר</h4>
+      ${rows.map((row) => `
+        <div class="loss-pass-row">
+          <span class="loss-pass-name">מעבר ${row.pass}${row.complete ? "" : " · רץ"}</span>
+          <span class="loss-pass-track" aria-hidden="true"><span class="loss-pass-fill" style="width:${Math.max(2, (row.mean / maxMean) * 100).toFixed(1)}%"></span></span>
+          <strong dir="ltr">${row.mean.toFixed(3)}</strong>
+          <span class="loss-pass-detail">פיזור ${fmtLoss(row.stdev)} · ${row.high} צעדים מעל ${LOSS_REVIEW_LEVEL}</span>
+        </div>`).join("")}
+      <p class="loss-axis-note">פיזור הוא סטיית התקן של ה־loss בין הצעדים במעבר. פיזור קטן יותר פירושו שהצעדים קרובים יותר זה לזה.</p>
+    </div>`;
+}
+
+function goldScoresByCall(score) {
+  const groups = new Map();
+  for (const sample of Array.isArray(score?.samples) ? score.samples : []) {
+    const id = String(sample.call_id || "");
+    if (!id) continue;
+    const group = groups.get(id) || { call_id: id, count: 0, model: 0, source: 0, worse: 0 };
+    group.count += 1;
+    group.model += Number(sample.model_score) || 0;
+    group.source += Number(sample.old_score) || 0;
+    if (Number(sample.gain) <= -1) group.worse += 1;
+    groups.set(id, group);
+  }
+  return [...groups.values()].map((group) => ({
+    ...group,
+    model: group.model / group.count,
+    source: group.source / group.count,
+  }));
+}
+
+function renderGoldCallScores(train) {
+  const score = train?.score || {};
+  if (score.model_score == null) return "";
+  const groups = goldScoresByCall(score);
+  if (!groups.length) return "";
+  const adapterName = String(train?.active_adapter || "").split("/").pop();
+  const scoredName = String(score.adapter || "").split("/").pop();
+  const stale = adapterName && scoredName && adapterName !== scoredName;
+  return `
+    <div class="loss-gold">
+      <h4>ציון מול תקן הזהב לפי שיחה</h4>
+      <p class="loss-axis-note">הציון הכללי ${Number(score.model_score).toFixed(1)} הוא ממוצע של ${score.measured || 0} קליפים. כל קליפ מקבל משקל שווה.${stale ? ` המדידה שייכת לאדפטר ${escapeHtml(scoredName)}.` : ""}</p>
+      <div class="loss-gold-grid">
+        ${groups.map((group) => `
+          <div class="loss-gold-call ${group.model < 80 ? "is-warn" : ""}">
+            <span class="loss-gold-id" dir="ltr">${escapeHtml(group.call_id)}</span>
+            <strong dir="ltr">${group.model.toFixed(1)}</strong>
+            <span>${group.count} קליפים · מקור ${group.source.toFixed(1)} · ${group.worse} ירדו</span>
+          </div>`).join("")}
+      </div>
+    </div>`;
+}
+
+function repeatedHardClips(log) {
+  const lines = (log || []).map((line) => String(line || ""));
+  let start = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index].startsWith("קליפים שחזרו עם loss גבוה")) {
+      start = index;
+      break;
+    }
+  }
+  if (start < 0) return [];
+  const clips = [];
+  for (const line of lines.slice(start + 1)) {
+    const match = line.match(/^(\S+) · (\d+) פעמים · loss ([0-9.]+) · «(.*)»$/);
+    if (!match) {
+      if (clips.length) break;
+      continue;
+    }
+    clips.push({ call_id: match[1], hits: Number(match[2]), loss: Number(match[3]), text: match[4] });
+  }
+  return clips;
+}
+
+function renderHardClips(log) {
+  const clips = repeatedHardClips(log);
+  if (!clips.length) return "";
+  return `
+    <div class="loss-hard">
+      <div class="loss-hard-head">
+        <h4>קליפים שחזרו עם loss גבוה</h4>
+        <button type="button" class="ghost-btn" data-role="open-review-from-loss">פתח את אשף בדיקת הקליפים</button>
+      </div>
+      <ul>
+        ${clips.map((clip) => `
+          <li>
+            <button type="button" class="loss-hard-item" data-role="open-review-from-loss">
+              <span dir="ltr">${escapeHtml(clip.call_id)} · ${clip.hits} פעמים · loss ${clip.loss.toFixed(2)}</span>
+              <span dir="auto">«${escapeHtml(clip.text)}»</span>
+            </button>
+          </li>`).join("")}
+      </ul>
+    </div>`;
+}
+
+function lossRecommendation(series, train) {
+  const done = series.summary.filter((row) => row.complete && row.mean != null);
+  const hard = repeatedHardClips(train?.progress?.log || []);
+  const parts = [];
+  if (done.length >= 2) {
+    const last = done[done.length - 1];
+    const before = done[done.length - 2];
+    const change = before.mean - last.mean;
+    if (Math.abs(change) < 0.1) {
+      parts.push(`ממוצע ה־loss ירד מ־${before.mean.toFixed(3)} במעבר ${before.pass} ל־${last.mean.toFixed(3)} במעבר ${last.pass}, שינוי של ${Math.abs(change).toFixed(3)} בלבד. מעברים נוספים על אותם קליפים צפויים לשנות מעט.`);
+    } else if (change > 0) {
+      parts.push(`ממוצע ה־loss ירד מ־${before.mean.toFixed(3)} במעבר ${before.pass} ל־${last.mean.toFixed(3)} במעבר ${last.pass}. ההתאמה לקליפי האימון עדיין משתפרת.`);
+    } else {
+      parts.push(`ממוצע ה־loss עלה מ־${before.mean.toFixed(3)} במעבר ${before.pass} ל־${last.mean.toFixed(3)} במעבר ${last.pass}.`);
+    }
+  }
+  if (hard.length && !train?.busy) {
+    parts.push(`${hard.length} קליפים חזרו עם loss גבוה. כדאי לבדוק באשף בדיקת הקליפים שהטקסט שלהם תואם לשמע לפני אימון נוסף.`);
+  }
+  const score = train?.score || {};
+  const groups = goldScoresByCall(score).filter((group) => group.model < 80);
+  for (const group of groups) {
+    parts.push(`שיחת תקן הזהב ${group.call_id} קיבלה ציון ${group.model.toFixed(1)} על ${group.count} קליפים, ו־${group.worse} מהם ירדו לעומת המקור. בדקו את הטקסט השמור שלה.`);
+  }
+  const scores = Array.isArray(train?.history?.scores) ? train.history.scores : [];
+  if (scores.length >= 2 && score.model_score != null) {
+    const latest = scores[scores.length - 1];
+    const previous = scores[scores.length - 2];
+    if (Number(latest.measured) !== Number(previous.measured)) {
+      parts.push(`המדידה הקודמת, ${Number(previous.model_score).toFixed(1)}, נעשתה על ${previous.measured} קליפים, והנוכחית, ${Number(latest.model_score).toFixed(1)}, על ${latest.measured} קליפים. השוו לפי הציון של כל שיחה.`);
+    } else if (Number(latest.model_score) < Number(previous.model_score) - 0.5) {
+      parts.push(`הציון מול תקן הזהב ירד מ־${Number(previous.model_score).toFixed(1)} ל־${Number(latest.model_score).toFixed(1)} על אותו מספר קליפים.`);
+    }
+  }
+  if (!parts.length) return "";
+  return `<div class="loss-advice"><h4>מה כדאי לעשות בהמשך</h4>${parts.map((part) => `<p>${escapeHtml(part)}</p>`).join("")}</div>`;
+}
+
+function renderLossPanel(train) {
+  const series = currentLossSeries(train);
+  if (!series.points.length) return "";
+  const log = Array.isArray(train?.progress?.log) ? train.progress.log : [];
+  return `
+    <section class="loss-panel" aria-label="ניתוח loss באימון">
+      ${renderLossMetrics(series, train)}
+      ${renderLossChart(series, train)}
+      ${renderPassComparison(series)}
+      <div class="loss-explain">
+        <h4>מה המשמעות של loss</h4>
+        <p>ה־loss מודד עד כמה המודל מתאים לטקסט השמור של קליפי האימון. כל ערך בצעד הוא ממוצע של 4 קליפים. ערך נמוך יותר פירושו שהמודל נתן הסתברות גבוהה יותר לטקסט השמור.</p>
+        <p>אין ערך loss אחד שנחשב טוב בכל אימון. מה שחשוב הוא שממוצע המעבר יורד ממעבר למעבר, ושהפיזור בין הצעדים מצטמצם. צעד בודד קופץ כי בכל צעד נכנסים 4 קליפים אחרים.</p>
+        <p>קו 1.5 הוא הסף שממנו, אחרי המעבר הראשון, הלוג רושם את ארבעת הקליפים של הצעד לבדיקה. loss גבוה שחוזר באותם קליפים מצביע על טקסט שכדאי להשוות לשמע.</p>
+        <p>הדיוק של התמלול נמדד בציון מול שיחות תקן הזהב, שנשמרות מחוץ לאימון. הציון הוא מ־0 עד 100, ו־100 פירושו התאמה מלאה לטקסט המתוקן.</p>
+      </div>
+      ${lossRecommendation(series, train)}
+      ${renderGoldCallScores(train)}
+      ${renderHardClips(log)}
+    </section>`;
 }
 
 function renderTrainProgress(train) {
@@ -2989,6 +3403,7 @@ function renderTrainProgress(train) {
       </div>
       ${details.length ? `<p class="train-progress-meta">${escapeHtml(details.join(" · "))}</p>` : ""}
       ${measureLine ? `<p class="train-progress-meta">${escapeHtml(measureLine)}</p>` : ""}
+      ${renderLossPanel(train)}
       <pre class="train-log" dir="rtl">${escapeHtml(lines.join("\n"))}</pre>
       <div class="train-log-actions">
         <button type="button" class="ghost-btn" data-role="copy-train-log">העתק את כל לוג האימון</button>
@@ -3010,7 +3425,8 @@ function trainLogReport(train) {
     progress.avg_loss != null ? `ממוצע loss: ${Number(progress.avg_loss).toFixed(3)}` : "",
     "הציון הוא מדידת המודל מול תיקונים ושיחת הבדיקה.",
     train?.active_adapter ? `אדפטר: ${train.active_adapter}` : "",
-    job.correction_count ? `קליפים באימון: ${job.correction_count}` : "",
+    job.correction_count ? `תיקונים שמורים: ${job.correction_count}` : "",
+    trainingRunShape(log, []).clips != null ? `קליפים שנכנסו לאימון: ${trainingRunShape(log, []).clips}` : "",
     "",
     "לוג מלא",
     ...(log.length ? log : [progress.message || job.progress || "אין שורות לוג."]),
@@ -3686,6 +4102,10 @@ serverRestartBtn?.addEventListener("click", async () => {
 });
 
 asrTrainStatus?.addEventListener("click", (event) => {
+  if (event.target?.closest?.("[data-role='open-review-from-loss']")) {
+    openReviewWizard();
+    return;
+  }
   const button = event.target?.closest?.("[data-role='copy-train-log']");
   if (!button) return;
   event.preventDefault();
@@ -4851,3 +5271,412 @@ if (await ensureSession()) {
     }
   }
 }
+
+const reviewWizard = document.getElementById("reviewWizard");
+const reviewWizardBody = document.getElementById("reviewWizardBody");
+const reviewWizardFoot = document.getElementById("reviewWizardFoot");
+const reviewWizardMsg = document.getElementById("reviewWizardMsg");
+const reviewWizardSteps = document.getElementById("reviewWizardSteps");
+const reviewState = {
+  stage: "start",
+  clips: [],
+  index: 0,
+  meta: {},
+  busy: false,
+};
+
+const REVIEW_KIND_LABELS = {
+  gold: "ציון נמוך בתקן זהב",
+  training: "loss גבוה באימון",
+  long: "קליפ ארוך",
+  short: "קליפ קצר",
+};
+
+function wizardMessage(text, kind = "") {
+  if (!reviewWizardMsg) return;
+  reviewWizardMsg.textContent = text || "";
+  reviewWizardMsg.dataset.kind = kind;
+}
+
+function wizardStepMarks() {
+  reviewWizardSteps?.querySelectorAll("li").forEach((item) => {
+    const active = item.dataset.step === reviewState.stage;
+    item.classList.toggle("is-active", active);
+    if (active) item.setAttribute("aria-current", "step");
+    else item.removeAttribute("aria-current");
+  });
+}
+
+function wizardCounts() {
+  const clips = reviewState.clips;
+  const checked = clips.filter((clip) => clip.review === "checked").length;
+  const skipped = clips.filter((clip) => clip.review === "skipped").length;
+  return { checked, skipped, pending: clips.length - checked - skipped, total: clips.length };
+}
+
+function wizardCallLine(clip) {
+  const parts = [];
+  if (clip.started_at) parts.push(formatDateTime(clip.started_at));
+  if (clip.extension) parts.push(`שלוחה ${clip.extension}`);
+  if (clip.source_phone) parts.push(clip.source_phone);
+  parts.push(`${Number(clip.t0 || 0).toFixed(1)}–${Number(clip.t1 || 0).toFixed(1)}s`);
+  if (clip.gold) parts.push("תקן זהב");
+  return parts.join(" · ");
+}
+
+function wizardReviewLabel(status) {
+  if (status === "checked") return "נבדק";
+  if (status === "skipped") return "דולג";
+  return "ממתין";
+}
+
+function renderWizardStart() {
+  const counts = wizardCounts();
+  const kinds = {};
+  for (const clip of reviewState.clips) {
+    for (const kind of clip.kinds || []) kinds[kind] = (kinds[kind] || 0) + 1;
+  }
+  const kindHtml = Object.entries(kinds)
+    .map(
+      ([kind, count]) =>
+        `<li><strong>${count}</strong> ${escapeHtml(REVIEW_KIND_LABELS[kind] || kind)}</li>`
+    )
+    .join("");
+  const list = reviewState.clips
+    .map((clip, index) => {
+      const tags = (clip.kinds || [])
+        .map((kind) => `<span class="review-tag">${escapeHtml(REVIEW_KIND_LABELS[kind] || kind)}</span>`)
+        .join("");
+      return `
+        <button type="button" class="review-queue-item is-${escapeHtml(clip.review)}" data-role="wizard-jump" data-index="${index}">
+          <span class="review-queue-top">
+            <span dir="ltr">${index + 1}. ${escapeHtml(clip.call_id)}</span>
+            <span class="review-state">${wizardReviewLabel(clip.review)}</span>
+          </span>
+          <span class="review-queue-where">${escapeHtml(wizardCallLine(clip))}</span>
+          <span dir="auto">${escapeHtml(clip.after_text || "(שקט)")}</span>
+          <span class="review-tags">${tags}</span>
+        </button>`;
+    })
+    .join("");
+  const score = reviewState.meta.model_score;
+  reviewWizardBody.innerHTML = `
+    <p class="review-intro">
+      האשף בוחר את הקליפים שהכי משפיעים על הדיוק: קליפים של תקן הזהב שהמודל עדיין טועה בהם,
+      קליפים שנשארו עם loss גבוה באימון, קליפים ארוכים מ־30 שניות וקליפים קצרים משנייה.
+    </p>
+    <div class="review-summary">
+      <div><strong>${counts.total}</strong><span>קליפים לבדיקה</span></div>
+      <div><strong>${counts.pending}</strong><span>ממתינים</span></div>
+      <div><strong>${counts.checked}</strong><span>נבדקו</span></div>
+      <div><strong>${score == null ? "—" : Number(score).toFixed(1)}</strong><span>ציון המודל הנוכחי</span></div>
+    </div>
+    ${kindHtml ? `<ul class="review-kinds">${kindHtml}</ul>` : ""}
+    <ol class="review-howto">
+      <li>השמע את הקליפ.</li>
+      <li>השווה את מה שנשמע לטקסט הזהב ולמה שהמודל כתב.</li>
+      <li>תקן את הטקסט כך שיכיל רק את המילים שנשמעות בקליפ, ושמור.</li>
+    </ol>
+    ${list ? `<div class="review-queue">${list}</div>` : reviewState.loadFailed ? "" : `<p class="live-empty">אין כרגע קליפים שדורשים בדיקה.</p>`}
+  `;
+  reviewWizardFoot.innerHTML = `
+    <button type="button" class="ghost-btn" data-role="wizard-close">סגור</button>
+    <button type="button" class="primary-btn" data-role="wizard-begin" ${counts.total && !reviewState.loadFailed ? "" : "disabled"}>
+      ${counts.pending ? "התחל בדיקה" : "עבור לסיכום"}
+    </button>
+  `;
+}
+
+function renderWizardClip() {
+  const clip = reviewState.clips[reviewState.index];
+  if (!clip) {
+    reviewState.stage = "done";
+    renderWizard();
+    return;
+  }
+  const counts = wizardCounts();
+  const audio = clip.has_audio
+    ? callPlayerMarkup(
+        "השמע את הקליפ",
+        `/api/admin/corrections/${encodeURIComponent(clip.id)}/audio`,
+        { preload: "none", deck: "slim" }
+      )
+    : `<p class="live-empty">אין קובץ שמע לקליפ הזה.</p>`;
+  const reasons = (clip.reasons || [])
+    .map((reason) => `<li>${escapeHtml(reason)}</li>`)
+    .join("");
+  const model = clip.model_text
+    ? `<div class="review-compare" dir="auto"><span class="correction-tag">המודל כתב</span> ${escapeHtml(clip.model_text)}
+        ${clip.model_score == null ? "" : `<span class="review-score">ציון ${Number(clip.model_score).toFixed(0)}</span>`}</div>`
+    : "";
+  const before = (clip.before_text || "").trim();
+  const beforeLine =
+    before && before !== (clip.after_text || "").trim()
+      ? `<div class="review-compare" dir="auto"><span class="correction-tag">לפני</span> ${escapeHtml(before)}</div>`
+      : "";
+  const tip =
+    (clip.kinds || []).includes("long")
+      ? "קליפ ארוך: פתח את השיחה ופצל את הטקסט לתורים קצרים שתואמים לשמע."
+      : (clip.kinds || []).includes("short")
+        ? "קליפ קצר: ודא שהשמע כולל את המילה המלאה, ושהטקסט הוא בדיוק מה שנאמר."
+        : "כתוב בטקסט הזהב רק את מה שנשמע בתוך הקליפ. מילים מהתור שלפני או אחרי מורידות את הציון.";
+  reviewWizardBody.innerHTML = `
+    <div class="review-progress">
+      <span>קליפ ${reviewState.index + 1} מתוך ${counts.total}</span>
+      <span>נבדקו ${counts.checked} · דולגו ${counts.skipped} · נשארו ${counts.pending}</span>
+    </div>
+    <progress class="review-bar" max="${Math.max(1, counts.total)}" value="${counts.checked + counts.skipped}"></progress>
+    <div class="review-clip-head">
+      <strong dir="ltr">${escapeHtml(clip.call_id)}</strong>
+      <span>${escapeHtml(wizardCallLine(clip))}</span>
+      <span class="review-state">${wizardReviewLabel(clip.review)}</span>
+    </div>
+    <ul class="review-reasons">${reasons}</ul>
+    ${audio}
+    ${beforeLine}
+    ${model}
+    <label class="correction-edit review-edit">
+      <span class="correction-tag">טקסט הזהב</span>
+      <textarea id="reviewWizardText" dir="auto" rows="4">${escapeHtml(clip.status === "silence" ? "" : clip.after_text || "")}</textarea>
+    </label>
+    <p class="review-tip">${escapeHtml(tip)}</p>
+  `;
+  bindCallPlayers(reviewWizardBody);
+  reviewWizardFoot.innerHTML = `
+    <button type="button" class="ghost-btn" data-role="wizard-prev" ${reviewState.index === 0 ? "disabled" : ""}>הקודם</button>
+    <button type="button" class="ghost-btn" data-role="wizard-call">פתח את השיחה</button>
+    <button type="button" class="ghost-btn" data-role="wizard-silence">שקט</button>
+    <button type="button" class="ghost-btn" data-role="wizard-skip">דלג</button>
+    <button type="button" class="ghost-btn" data-role="wizard-ok">הטקסט תקין, הבא</button>
+    <button type="button" class="primary-btn" data-role="wizard-save">שמור תיקון והבא</button>
+  `;
+}
+
+function renderWizardDone() {
+  const counts = wizardCounts();
+  const changed = reviewState.clips.filter((clip) => clip.changed).length;
+  reviewWizardBody.innerHTML = `
+    <div class="review-summary">
+      <div><strong>${counts.checked}</strong><span>קליפים נבדקו</span></div>
+      <div><strong>${changed}</strong><span>טקסטים שונו</span></div>
+      <div><strong>${counts.skipped}</strong><span>דולגו</span></div>
+      <div><strong>${counts.pending}</strong><span>עדיין ממתינים</span></div>
+    </div>
+    <ol class="review-howto">
+      <li>אם שינית טקסטים, לחץ על «שפר מודל» כדי לאמן שוב.</li>
+      <li>בסיום האימון המודל נמדד מול שיחות תקן הזהב.</li>
+      <li>אפשר להריץ שוב את האשף ולראות אילו קליפים עדיין חלשים.</li>
+    </ol>
+    ${counts.pending ? `<p>נשארו ${counts.pending} קליפים שלא נבדקו. אפשר לחזור אליהם מהרשימה.</p>` : "<p>כל הקליפים שנבחרו עברו בדיקה.</p>"}
+  `;
+  reviewWizardFoot.innerHTML = `
+    <button type="button" class="ghost-btn" data-role="wizard-list">חזרה לרשימה</button>
+    ${counts.pending ? `<button type="button" class="ghost-btn" data-role="wizard-begin">המשך בדיקה</button>` : ""}
+    <button type="button" class="ghost-btn" data-role="wizard-measure">מדוד שיפור</button>
+    <button type="button" class="primary-btn" data-role="wizard-train">שפר מודל</button>
+  `;
+}
+
+function renderWizard() {
+  wizardStepMarks();
+  if (reviewState.stage === "review") renderWizardClip();
+  else if (reviewState.stage === "done") renderWizardDone();
+  else renderWizardStart();
+}
+
+async function loadReviewWizard() {
+  wizardMessage("טוען את הקליפים לבדיקה…");
+  const res = await apiFetch("/api/admin/asr/review-wizard");
+  if (!res.ok) {
+    reviewState.loadFailed = true;
+    reviewState.clips = [];
+    wizardMessage(
+      res.status === 404
+        ? "האשף ייטען אחרי הפעלה מחדש של השרת, כשאין שיחה חיה."
+        : "טעינת הקליפים נכשלה.",
+      "error"
+    );
+    return false;
+  }
+  const data = await res.json();
+  const changed = new Map(reviewState.clips.filter((clip) => clip.changed).map((clip) => [clip.id, true]));
+  reviewState.clips = (data.clips || []).map((clip) => ({ ...clip, changed: changed.has(clip.id) }));
+  reviewState.meta = data;
+  reviewState.loadFailed = false;
+  wizardMessage("");
+  return true;
+}
+
+async function openReviewWizard() {
+  if (!reviewWizard) return;
+  reviewState.stage = "start";
+  reviewState.index = 0;
+  if (!reviewWizard.open) reviewWizard.showModal();
+  reviewWizardBody.innerHTML = `<p class="live-empty">טוען…</p>`;
+  reviewWizardFoot.innerHTML = "";
+  await loadReviewWizard();
+  renderWizard();
+}
+
+function firstPendingIndex(from = 0) {
+  const clips = reviewState.clips;
+  for (let i = from; i < clips.length; i += 1) {
+    if (clips[i].review === "pending") return i;
+  }
+  for (let i = 0; i < from; i += 1) {
+    if (clips[i].review === "pending") return i;
+  }
+  return -1;
+}
+
+async function markReview(clip, status) {
+  const res = await apiFetch(`/api/admin/asr/review-wizard/${encodeURIComponent(clip.id)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  clip.review = status;
+}
+
+async function saveWizardText(clip, { silence = false } = {}) {
+  const field = document.getElementById("reviewWizardText");
+  const text = field ? field.value : clip.after_text || "";
+  const unchanged = !silence && text.trim() === String(clip.after_text || "").trim() && clip.status !== "silence";
+  if (unchanged) return false;
+  const res = await apiFetch(`/api/admin/corrections/${encodeURIComponent(clip.id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, silence }),
+  });
+  if (!res.ok) {
+    let detail = "שמירת התיקון נכשלה.";
+    try {
+      const payload = await res.json();
+      detail = apiDetailText(payload.detail, detail);
+    } catch (_) {
+      /* keep default */
+    }
+    throw new Error(detail);
+  }
+  clip.after_text = silence ? "" : text.trim();
+  if (silence) clip.status = "silence";
+  clip.changed = true;
+  return true;
+}
+
+function advanceWizard() {
+  const next = firstPendingIndex(reviewState.index + 1);
+  if (next < 0) {
+    reviewState.stage = "done";
+  } else {
+    reviewState.index = next;
+  }
+  renderWizard();
+}
+
+async function wizardAction(role, target) {
+  if (reviewState.busy) return;
+  if (role === "wizard-close") {
+    reviewWizard?.close();
+    return;
+  }
+  if (role === "wizard-list") {
+    reviewState.stage = "start";
+    wizardMessage("");
+    renderWizard();
+    return;
+  }
+  if (role === "wizard-jump") {
+    reviewState.index = Number(target.dataset.index || 0);
+    reviewState.stage = "review";
+    wizardMessage("");
+    renderWizard();
+    return;
+  }
+  if (role === "wizard-begin") {
+    const next = firstPendingIndex(0);
+    if (next < 0) reviewState.stage = "done";
+    else {
+      reviewState.index = next;
+      reviewState.stage = "review";
+    }
+    wizardMessage("");
+    renderWizard();
+    return;
+  }
+  if (role === "wizard-prev") {
+    reviewState.index = Math.max(0, reviewState.index - 1);
+    wizardMessage("");
+    renderWizard();
+    return;
+  }
+  if (role === "wizard-measure") {
+    reviewWizard?.close();
+    document.querySelector("[data-role='measure-model']")?.click();
+    return;
+  }
+  if (role === "wizard-train") {
+    reviewWizard?.close();
+    if (asrTrainBtn && !asrTrainBtn.disabled) asrTrainBtn.click();
+    else setCorrectionsMsg("האימון לא זמין כרגע.");
+    return;
+  }
+
+  const clip = reviewState.clips[reviewState.index];
+  if (!clip) return;
+  if (role === "wizard-call") {
+    reviewWizard?.close();
+    await openCallDetail(clip.call_id);
+    return;
+  }
+
+  reviewState.busy = true;
+  reviewWizardFoot?.querySelectorAll("button").forEach((button) => {
+    button.disabled = true;
+  });
+  try {
+    if (role === "wizard-skip") {
+      await markReview(clip, "skipped");
+      wizardMessage("הקליפ דולג.");
+    } else if (role === "wizard-ok") {
+      await markReview(clip, "checked");
+      wizardMessage("הקליפ סומן כנבדק.");
+    } else if (role === "wizard-save" || role === "wizard-silence") {
+      const silence = role === "wizard-silence";
+      wizardMessage("שומר…");
+      const changed = await saveWizardText(clip, { silence });
+      await markReview(clip, "checked");
+      wizardMessage(silence ? "הקליפ סומן כשקט." : changed ? "התיקון נשמר." : "הטקסט נשאר כמו שהוא וסומן כנבדק.");
+    } else {
+      return;
+    }
+    advanceWizard();
+  } catch (err) {
+    wizardMessage(err?.message || "הפעולה נכשלה.", "error");
+  } finally {
+    reviewState.busy = false;
+    reviewWizardFoot?.querySelectorAll("button").forEach((button) => {
+      if (button.dataset.role === "wizard-prev") button.disabled = reviewState.index === 0;
+      else button.disabled = false;
+    });
+  }
+}
+
+document.getElementById("asrReviewWizardBtn")?.addEventListener("click", () => {
+  openReviewWizard();
+});
+
+reviewWizard?.addEventListener("click", (event) => {
+  const target = event.target.closest("[data-role]");
+  if (!target) return;
+  const role = target.dataset.role || "";
+  if (!role.startsWith("wizard-")) return;
+  event.preventDefault();
+  wizardAction(role, target);
+});
+
+reviewWizard?.addEventListener("close", () => {
+  reviewWizardBody?.querySelectorAll("audio").forEach((audio) => audio.pause());
+  loadCorrections().catch(() => {});
+});

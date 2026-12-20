@@ -1009,10 +1009,67 @@ def _proportional_gold_groups(
     return groups
 
 
+def _word_span(word: dict[str, Any]) -> tuple[float, float]:
+    """A word timestamp stretched across a silence is limited to the word itself."""
+    t0 = float(word.get("t0") or 0.0)
+    t1 = float(word.get("t1") or t0)
+    if t1 < t0:
+        t1 = t0
+    if t1 - t0 > 1.5:
+        t1 = t0 + 0.6
+    return t0, t1
+
+
+def pause_gold_groups(
+    timed: list[dict[str, Any]],
+    *,
+    max_seconds: float = 18.0,
+    pause_seconds: float = 0.8,
+) -> list[list[dict[str, Any]]]:
+    """Group aligned gold words into short turns, cutting at pauses and sentence ends."""
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for word in timed:
+        start, _end = _word_span(word)
+        if current:
+            prev_start, prev_end = _word_span(current[-1])
+            group_start = _word_span(current[0])[0]
+            gap = start - prev_end
+            ends_sentence = str(current[-1].get("text") or "").rstrip().endswith((".", "?", "!"))
+            group_seconds = max(prev_end, start) - group_start
+            too_long = _word_span(word)[1] - group_start > max_seconds
+            pause = gap >= pause_seconds
+            sentence_break = ends_sentence and group_seconds >= 8.0
+            if pause or too_long or sentence_break:
+                groups.append(current)
+                current = [word]
+                continue
+        current.append(word)
+    if current:
+        groups.append(current)
+
+    # Join neighbouring short pieces when the pause between them is small,
+    # so a spoken number or a short reply stays in one clip.
+    merged: list[list[dict[str, Any]]] = []
+    for group in groups:
+        if merged:
+            start = _word_span(merged[-1][0])[0]
+            end = _word_span(group[-1])[1]
+            gap = _word_span(group[0])[0] - _word_span(merged[-1][-1])[1]
+            previous_seconds = _word_span(merged[-1][-1])[1] - start
+            short = previous_seconds < 6.0 or (end - _word_span(group[0])[0]) < 3.0
+            fragment = len(group) <= 2 or len(merged[-1]) <= 2
+            if short and end - start <= max_seconds and gap < (2.5 if fragment else 1.6):
+                merged[-1].extend(group)
+                continue
+        merged.append(group)
+    return merged
+
+
 def split_gold_for_whisper(
     row: dict[str, Any],
     *,
-    max_seconds: float = 28.0,
+    max_seconds: float = 18.0,
     heard_words: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Cut a gold clip longer than Whisper's window, keeping the gold words."""
@@ -1022,10 +1079,10 @@ def split_gold_for_whisper(
     if seconds <= 30.0 or not sentence or not audio.exists():
         return [row]
     timed = align_gold_words(audio, sentence, heard_words=heard_words)
-    groups = _gold_groups(timed, max_seconds) if timed else []
-    if not _groups_fit_whisper(groups, seconds):
-        groups = _proportional_gold_groups(sentence, seconds, max_seconds)
+    groups = pause_gold_groups(timed, max_seconds=max_seconds) if timed else []
     if not groups:
+        # Equal time slices put the wrong words on the audio, so an
+        # unaligned long clip stays out of training.
         logger.warning("long gold clip was not aligned, skipped %s", audio)
         return []
     split_dir = gold_dir() / "splits"
@@ -1033,8 +1090,8 @@ def split_gold_for_whisper(
     samples, rate = read_wav_f32(audio)
     out: list[dict[str, Any]] = []
     for index, group in enumerate(groups):
-        t0 = max(0.0, float(group[0]["t0"]) - 0.05)
-        t1 = min(seconds, float(group[-1]["t1"]) + 0.08)
+        t0 = max(0.0, _word_span(group[0])[0] - 0.15)
+        t1 = min(seconds, max(_word_span(word)[1] for word in group) + 0.2)
         if t1 - t0 < 0.1 or t1 - t0 > 30.0:
             continue
         i0 = max(0, int(t0 * rate))
@@ -1048,8 +1105,107 @@ def split_gold_for_whisper(
         chunk["id"] = f"{row.get('id') or audio.stem}-{index}"
         chunk["audio"] = str(dest)
         chunk["sentence"] = " ".join(str(word["text"]) for word in group)
+        chunk["split_t0"] = round(t0, 3)
+        chunk["split_t1"] = round(t1, 3)
         out.append(chunk)
     return out
+
+
+def split_stored_long_corrections(
+    path: Path | None = None,
+    *,
+    correction_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Replace saved corrections longer than 30 seconds with short turn clips.
+
+    The original row is copied to ``data/asr_gold/split_sources`` before it is
+    replaced, and its audio file stays on disk.
+    """
+    ensure_corrections_table(path)
+    with connect(path) as conn:
+        rows = [
+            row_to_dict(row) or {}
+            for row in conn.execute("SELECT * FROM asr_corrections ORDER BY created_at").fetchall()
+        ]
+    report: list[dict[str, Any]] = []
+    backup_dir = gold_dir() / "split_sources"
+    for row in rows:
+        cid = str(row.get("id") or "")
+        if correction_ids is not None and cid not in correction_ids:
+            continue
+        if str(row.get("status") or "") == "silence":
+            continue
+        seconds = float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0)
+        sentence = canonical_gold_text(row.get("after_text"))
+        clip = _clip_full_path(str(row.get("clip_path") or ""))
+        if seconds <= 30.0 or not sentence or clip is None or not clip.exists():
+            continue
+        chunks = split_gold_for_whisper(
+            {
+                "id": cid,
+                "audio": str(clip),
+                "sentence": sentence,
+                "call_id": row.get("call_id") or "",
+            }
+        )
+        if len(chunks) < 2 or any("split_t0" not in chunk for chunk in chunks):
+            report.append({"id": cid, "pieces": 0, "skipped": True})
+            continue
+        kept = " ".join(str(chunk["sentence"]) for chunk in chunks).split()
+        if kept != sentence.split():
+            report.append({"id": cid, "pieces": 0, "skipped": True, "reason": "words missing"})
+            continue
+
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / f"{cid}.json").write_text(
+            json.dumps(row, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        base_t0 = float(row.get("t0") or 0.0)
+        new_rows = []
+        for index, chunk in enumerate(chunks):
+            piece_id = str(uuid.uuid4())
+            dest = gold_dir() / f"{piece_id}.wav"
+            dest.write_bytes(Path(str(chunk["audio"])).read_bytes())
+            try:
+                rel = str(dest.relative_to(ROOT))
+            except ValueError:
+                rel = str(dest)
+            new_rows.append(
+                (
+                    piece_id,
+                    row.get("call_id") or "",
+                    row.get("speaker") or "mixed",
+                    round(base_t0 + float(chunk["split_t0"]), 3),
+                    round(base_t0 + float(chunk["split_t1"]), 3),
+                    "",
+                    chunk["sentence"],
+                    rel,
+                    row.get("status") or "approved",
+                    row.get("adapter_id") or "",
+                    row.get("created_at") or _now(),
+                )
+            )
+        with connect(path) as conn:
+            conn.execute("DELETE FROM asr_corrections WHERE id = ?", (cid,))
+            conn.executemany(
+                """
+                INSERT INTO asr_corrections(
+                  id, call_id, speaker, t0, t1, before_text, after_text,
+                  clip_path, status, adapter_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                new_rows,
+            )
+        report.append(
+            {
+                "id": cid,
+                "call_id": row.get("call_id") or "",
+                "seconds": round(seconds, 1),
+                "pieces": len(new_rows),
+                "longest": round(max(item[4] - item[3] for item in new_rows), 1),
+            }
+        )
+    return report
 
 
 def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:

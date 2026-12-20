@@ -12,8 +12,18 @@ from typing import Any
 from server.config import ROOT
 
 PROGRESS_PATH = ROOT / "data" / "asr_train_progress.json"
+RUNS_DIR = ROOT / "data" / "asr_train_runs"
 LOG_PATH = ROOT / "data" / "logs" / "server.log"
 LOG_LIMIT = 4000
+TRAIN_PASSES = 4
+HIGH_STEP_LOSS = 1.5
+FINISHED_MESSAGE = "האימון הסתיים והאדפטר נשמר."
+
+_STEP_LOSS = re.compile(
+    r"^צעד\s+(\d+)\s+מתוך\s+(\d+)\s+·\s+loss\s+([-+0-9.]+)(?:\s+·\s+ממוצע\s+([-+0-9.]+))?"
+)
+_TRAIN_CLIPS = re.compile(r"מאמן LoRA · (\d+) קטעים · (\d+) מעברים · (\d+) צעדים")
+_SAFE_JOB = re.compile(r"[^A-Za-z0-9._-]+")
 
 _lock = threading.Lock()
 _state: dict[str, Any] = {}
@@ -73,6 +83,8 @@ def note_train_message(message: str, *, job_id: str = "") -> None:
         snapshot = dict(_state)
         snapshot["log"] = list(_state["log"])
     _save(snapshot)
+    if text == FINISHED_MESSAGE or text.startswith("האימון נכשל"):
+        archive_train_run(snapshot)
 
 
 def note_train_step(
@@ -278,6 +290,151 @@ def _save(snapshot: dict[str, Any]) -> None:
         tmp.replace(PROGRESS_PATH)
     except Exception:
         pass
+
+
+def parse_step_losses(log: list[Any]) -> list[dict[str, Any]]:
+    """One loss point per training step, taken from the progress log lines."""
+    points: dict[int, dict[str, Any]] = {}
+    for line in log or []:
+        match = _STEP_LOSS.match(str(line or "").strip())
+        if not match:
+            continue
+        step = int(match.group(1))
+        point: dict[str, Any] = {
+            "step": step,
+            "total": int(match.group(2)),
+            "loss": float(match.group(3)),
+        }
+        if match.group(4) is not None:
+            point["avg_loss"] = float(match.group(4))
+        points[step] = point
+    return [points[step] for step in sorted(points)]
+
+
+def training_clip_count(log: list[Any]) -> int | None:
+    for line in log or []:
+        match = _TRAIN_CLIPS.search(str(line or ""))
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def training_passes(log: list[Any]) -> int:
+    for line in log or []:
+        match = _TRAIN_CLIPS.search(str(line or ""))
+        if match:
+            return max(1, int(match.group(2)))
+    return TRAIN_PASSES
+
+
+def pass_loss_summary(
+    points: list[dict[str, Any]],
+    *,
+    total: int,
+    passes: int = TRAIN_PASSES,
+) -> list[dict[str, Any]]:
+    """Average loss and spread for each pass over the training clips."""
+    passes = max(1, int(passes or TRAIN_PASSES))
+    total = int(total or 0)
+    if total <= 0 and points:
+        total = max(int(point.get("total") or point["step"]) for point in points)
+    if total <= 0:
+        return []
+    span = max(1, -(-total // passes))
+    summary: list[dict[str, Any]] = []
+    for index in range(passes):
+        start = index * span + 1
+        end = min(total, (index + 1) * span)
+        if start > total:
+            break
+        values = [
+            float(point["loss"])
+            for point in points
+            if start <= int(point["step"]) <= end
+        ]
+        row: dict[str, Any] = {
+            "pass": index + 1,
+            "start": start,
+            "end": end,
+            "steps": len(values),
+            "complete": bool(values) and max(
+                int(point["step"]) for point in points if start <= int(point["step"]) <= end
+            ) >= end,
+            "mean": None,
+            "stdev": None,
+            "high": 0,
+        }
+        if values:
+            mean = sum(values) / len(values)
+            variance = sum((value - mean) ** 2 for value in values) / len(values)
+            row["mean"] = round(mean, 3)
+            row["stdev"] = round(variance ** 0.5, 3)
+            row["high"] = sum(1 for value in values if value >= HIGH_STEP_LOSS)
+        summary.append(row)
+    return summary
+
+
+def loss_series(snapshot: dict[str, Any]) -> dict[str, Any]:
+    log = list(snapshot.get("log") or [])
+    points = parse_step_losses(log)
+    total = int(snapshot.get("total") or 0)
+    if not total and points:
+        total = int(points[-1].get("total") or 0)
+    passes = training_passes(log)
+    return {
+        "job_id": str(snapshot.get("job_id") or ""),
+        "total": total,
+        "passes": passes,
+        "training_clips": training_clip_count(log),
+        "points": points,
+        "pass_summary": pass_loss_summary(points, total=total, passes=passes),
+        "updated_at": snapshot.get("updated_at") or 0,
+    }
+
+
+def _run_path(job_id: str) -> Path:
+    name = _SAFE_JOB.sub("_", str(job_id or "").strip()) or "unknown"
+    return RUNS_DIR / f"{name}.json"
+
+
+def archive_train_run(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the step losses of a finished run so later runs can be compared."""
+    series = loss_series(snapshot)
+    if not series["job_id"] or not series["points"]:
+        return None
+    series["finished"] = str(snapshot.get("message") or "") == FINISHED_MESSAGE
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        path = _run_path(series["job_id"])
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(series, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        return None
+    return series
+
+
+def list_train_runs(limit: int = 8) -> list[dict[str, Any]]:
+    """Archived runs, newest first. Import the latest saved progress if it is missing."""
+    current = train_progress_snapshot()
+    if (
+        current.get("job_id")
+        and str(current.get("message") or "") == FINISHED_MESSAGE
+        and int(current.get("step") or 0) >= int(current.get("total") or 0) > 0
+        and not _run_path(str(current["job_id"])).exists()
+    ):
+        archive_train_run(current)
+    runs: list[dict[str, Any]] = []
+    if RUNS_DIR.is_dir():
+        for path in RUNS_DIR.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("points"):
+                runs.append(data)
+    runs.sort(key=lambda row: float(row.get("updated_at") or 0), reverse=True)
+    return runs[: max(1, int(limit))]
 
 
 def _read_saved() -> dict[str, Any]:

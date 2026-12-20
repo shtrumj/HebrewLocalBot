@@ -1028,6 +1028,9 @@ async def admin_asr_train_status() -> dict:
 
     job = latest_train_job()
     busy = training_busy()
+    progress_snapshot = __import__(
+        "server.asr_train.progress", fromlist=["train_progress_snapshot"]
+    ).train_progress_snapshot()
     if job and job.get("status") in {"running", "queued"} and not busy:
         job = update_train_job(
             job["id"],
@@ -1045,10 +1048,36 @@ async def admin_asr_train_status() -> dict:
         "history": training_history(),
         "eval_calls": __import__("server.asr_score", fromlist=["load_eval_calls"]).load_eval_calls(),
         "gold_calls": __import__("server.asr_score", fromlist=["load_gold_calls"]).load_gold_calls(),
-        "progress": __import__(
-            "server.asr_train.progress", fromlist=["train_progress_snapshot"]
-        ).train_progress_snapshot(),
+        "progress": progress_snapshot,
+        "loss_series": __import__(
+            "server.asr_train.progress", fromlist=["loss_series"]
+        ).loss_series(progress_snapshot),
+        "loss_runs": __import__(
+            "server.asr_train.progress", fromlist=["list_train_runs"]
+        ).list_train_runs(),
     }
+
+
+@app.get("/api/admin/asr/review-wizard")
+async def admin_asr_review_wizard() -> dict:
+    from server.asr_review import build_review_queue
+
+    return await asyncio.to_thread(build_review_queue)
+
+
+class ReviewDecisionRequest(BaseModel):
+    status: str = "checked"
+
+
+@app.post("/api/admin/asr/review-wizard/{correction_id}")
+async def admin_asr_review_decision(correction_id: str, body: ReviewDecisionRequest) -> dict:
+    from server.asr_review import save_review_decision
+
+    try:
+        save_review_decision(correction_id, body.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "id": correction_id, "status": body.status}
 
 
 @app.post("/api/admin/asr/score")

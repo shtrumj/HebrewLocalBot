@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=58" />
+    <link rel="stylesheet" href="/static/admin.css?v=62" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -188,7 +188,8 @@
               «שקט» מסמן קליפ בלי דיבור, מוריד אותו מהרשימה, והאימון הבא לומד אותו בלי מילים.
             </p>
           </div>
-          <div class="call-dialog-actions">
+          <div class="call-dialog-actions corrections-actions">
+            <button id="asrReviewWizardBtn" class="primary-btn" type="button">אשף בדיקת קליפים</button>
             <button id="asrTrainBtn" class="primary-btn" type="button">שפר מודל</button>
             <button id="asrAdapterClearBtn" class="ghost-btn" type="button">חזרה למודל בסיס</button>
             <button id="serverRestartBtn" class="ghost-btn admin-write" type="button" disabled>הפעל מחדש כשאין עומס</button>
@@ -354,6 +355,26 @@
       </form>
     </dialog>
 
+    <dialog id="reviewWizard" class="review-wizard" aria-labelledby="reviewWizardTitle">
+      <div class="review-wizard-sheet">
+        <header class="call-dialog-head">
+          <div>
+            <p class="panel-label">שיפור דיוק התמלול</p>
+            <h2 id="reviewWizardTitle">אשף בדיקת קליפים</h2>
+          </div>
+          <button type="button" class="ghost-btn" data-role="wizard-close">סגור</button>
+        </header>
+        <ol class="review-steps" id="reviewWizardSteps" aria-label="שלבי האשף">
+          <li data-step="start">1. בחירת הקליפים</li>
+          <li data-step="review">2. בדיקה ותיקון</li>
+          <li data-step="done">3. סיכום</li>
+        </ol>
+        <div id="reviewWizardBody" class="review-wizard-body"></div>
+        <p id="reviewWizardMsg" class="form-msg" aria-live="polite"></p>
+        <footer id="reviewWizardFoot" class="review-wizard-foot"></footer>
+      </div>
+    </dialog>
+
     <dialog id="correctionStudio" class="correction-studio" aria-labelledby="correctionStudioTitle">
       <div class="correction-studio-sheet">
         <header class="call-dialog-head">
@@ -393,6 +414,6 @@
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=91" type="module"></script>
+    <script src="/static/admin.js?v=95" type="module"></script>
   </body>
 </html>

@@ -531,10 +531,9 @@ def test_long_gold_clip_is_split_into_whisper_windows(tmp_path: Path, monkeypatc
         {"id": "long", "audio": str(clip), "sentence": "שלום נאוה תודה", "call_id": "c"},
         heard_words=heard,
     )
-    assert len(chunks) == 2
-    assert chunks[0]["sentence"].startswith("שלום")
-    assert "תודה" in chunks[-1]["sentence"]
+    assert [chunk["sentence"] for chunk in chunks] == ["שלום", "נאוה", "תודה"]
     assert all(Path(item["audio"]).exists() for item in chunks)
+    assert all(item["split_t1"] - item["split_t0"] <= 30 for item in chunks)
 
     short = tmp_path / "short.wav"
     write_wav_pcm16(short, b"\x00\x10" * 16_000)
