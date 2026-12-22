@@ -3085,6 +3085,15 @@ def attach_context_suggestions(
             ]
             if use_model:
                 candidates.extend(_bert_candidates(heard, sentence, turn))
+            # A laughter token is not a spelling suggestion for a spoken word.
+            candidates = [
+                candidate
+                for candidate in candidates
+                if not re.fullmatch(
+                    r"[\s.,!?]*(?:\(צחוק\)|ח{2,}|(?:חה\s*){1,}|(?:הה\s*){2,})[\s.,!?]*",
+                    str(candidate or ""),
+                )
+            ]
             ranked = rank_context_suggestions(
                 heard,
                 candidates,

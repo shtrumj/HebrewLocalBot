@@ -405,6 +405,125 @@ def transcribe_file(
     }
 
 
+def _alignment_key(text: str) -> str:
+    return re.sub(r"[^\u0590-\u05FF0-9A-Za-z]", "", str(text or "")).lower()
+
+
+def _spread_words(
+    words: list[dict[str, Any]], t0: float, t1: float
+) -> list[dict[str, Any]]:
+    if not words:
+        return []
+    span = max(0.05, float(t1) - float(t0))
+    step = span / len(words)
+    return [
+        {
+            **word,
+            "t0": float(t0) + index * step,
+            "t1": float(t0) + (index + 1) * step,
+        }
+        for index, word in enumerate(words)
+    ]
+
+
+def align_adapter_words(
+    adapted: list[dict[str, Any]],
+    original: list[dict[str, Any]],
+    t0: float,
+    t1: float,
+) -> list[dict[str, Any]]:
+    """Give adapter text the word times Whisper measured on this channel.
+
+    The adapter returns text without word times. Spreading its words evenly
+    across the whole segment puts them inside pauses and over the other
+    speaker, and speaker assignment then moves them onto that speaker.
+    """
+    from difflib import SequenceMatcher
+
+    if not adapted:
+        return []
+    if not original:
+        return _spread_words(adapted, t0, t1)
+
+    source = sorted(original, key=lambda word: float(word.get("t0") or 0.0))
+    matcher = SequenceMatcher(
+        None,
+        [_alignment_key(word.get("text") or "") for word in source],
+        [_alignment_key(word.get("text") or "") for word in adapted],
+        autojunk=False,
+    )
+    placed: list[dict[str, Any] | None] = [None] * len(adapted)
+    pending: list[tuple[int, int]] = []
+
+    def copy_time(target: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any]:
+        copied = {
+            **target,
+            "t0": float(origin.get("t0") or 0.0),
+            "t1": float(origin.get("t1") or origin.get("t0") or 0.0),
+        }
+        if origin.get("probability") is not None:
+            copied["probability"] = float(origin.get("probability") or 0.0)
+        return copied
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
+            for offset in range(j2 - j1):
+                placed[j1 + offset] = copy_time(adapted[j1 + offset], source[i1 + offset])
+        elif tag == "replace" and i2 > i1:
+            start = float(source[i1].get("t0") or 0.0)
+            end = float(source[i2 - 1].get("t1") or start)
+            for offset, word in enumerate(
+                _spread_words(adapted[j1:j2], start, max(end, start + 0.05))
+            ):
+                placed[j1 + offset] = word
+        elif tag == "insert":
+            pending.append((j1, j2))
+
+    for j1, j2 in pending:
+        left = next(
+            (placed[index] for index in range(j1 - 1, -1, -1) if placed[index] is not None),
+            None,
+        )
+        right = next(
+            (placed[index] for index in range(j2, len(placed)) if placed[index] is not None),
+            None,
+        )
+        count = j2 - j1
+        if left is not None and right is not None:
+            gap0 = float(left["t1"])
+            gap1 = float(right["t0"])
+            if gap1 - gap0 >= 0.08 * count:
+                start, end = gap0, gap1
+            else:
+                start = float(left["t1"])
+                end = start + 0.12 * count
+                end = min(end, max(float(right["t1"]), start + 0.05))
+        elif left is not None:
+            start = float(left["t1"])
+            end = start + 0.2 * count
+        elif right is not None:
+            end = float(right["t0"])
+            start = max(float(t0), end - 0.2 * count)
+        else:
+            start, end = float(t0), float(t1)
+        for offset, word in enumerate(_spread_words(adapted[j1:j2], start, max(end, start + 0.05))):
+            placed[j1 + offset] = word
+
+    result = [
+        word if word is not None else dict(adapted[index])
+        for index, word in enumerate(placed)
+    ]
+    # Keep the order monotonic so a later word cannot start before an earlier one.
+    cursor = float(t0)
+    for word in result:
+        start = max(float(word.get("t0") or 0.0), cursor)
+        end = max(float(word.get("t1") or start), start + 0.02)
+        word["t0"] = start
+        word["t1"] = end
+        cursor = start
+    return result
+
+
 def _adapter_words(
     clip: Any,
     t0: float,
@@ -470,15 +589,18 @@ def _apply_adapter_to_file_asr(
         i1 = min(int(samples.size), max(i0 + 1, int(t1 * rate)))
         clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
         adapted = _adapter_words(clip, t0, t1, language=language)
+        original = [
+            word
+            for word in words
+            if t0 - 0.05
+            <= (float(word.get("t0") or 0.0) + float(word.get("t1") or 0.0)) / 2
+            <= t1 + 0.05
+        ]
         if not adapted:
             rewritten_segments.append(seg)
-            rewritten_words.extend(
-                word
-                for word in words
-                if t0 - 0.05 <= (float(word.get("t0") or 0.0) + float(word.get("t1") or 0.0)) / 2 <= t1 + 0.05
-            )
+            rewritten_words.extend(original)
             continue
-        rewritten_words.extend(adapted)
+        rewritten_words.extend(align_adapter_words(adapted, original, t0, t1))
         copied = dict(seg)
         copied["text"] = " ".join(str(word.get("text") or "") for word in adapted).strip()
         rewritten_segments.append(copied)
@@ -508,8 +630,6 @@ def _decode_clip(
     clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
     origin = i0 / sample_rate
     adapted = _adapter_words(clip, origin, origin + (i1 - i0) / sample_rate, language=language)
-    if adapted is not None:
-        return adapted
     result = mlx_transcribe(
         clip,
         path_or_hf_repo=model_id,
@@ -534,6 +654,14 @@ def _decode_clip(
                     "probability": float(word.get("probability") or 0.0),
                 }
             )
+    if adapted is not None:
+        if not adapted:
+            return []
+        # Adapter text has no word times. Even spacing across the clip moves
+        # recovered words into the other speaker's turn and duplicates them.
+        return align_adapter_words(
+            adapted, words, origin, origin + (i1 - i0) / sample_rate
+        )
     return words
 
 
@@ -667,11 +795,17 @@ def recover_dropped_openings(
         if not prefix:
             index = anchor_at + 1
             continue
+        # A short re-decode can pull a word later onto its speech. Moving it
+        # earlier puts it inside the other speaker's greeting, so keep the
+        # time from the full recording in that case.
         for item, original in zip(heard[match_at:], ordered[anchor_at:]):
             if _bare_word(str(item.get("text") or "")) != _bare_word(str(original.get("text") or "")):
                 break
-            original["t0"] = float(item.get("t0") or original.get("t0") or 0.0)
-            original["t1"] = float(item.get("t1") or original.get("t1") or 0.0)
+            new_t0 = float(item.get("t0") or original.get("t0") or 0.0)
+            if new_t0 + 0.05 < float(original.get("t0") or 0.0):
+                continue
+            original["t0"] = new_t0
+            original["t1"] = float(item.get("t1") or original.get("t1") or new_t0)
         if anchor_at != index:
             del ordered[index:anchor_at]
             anchor_at = index
@@ -723,6 +857,14 @@ def _recover_uncovered_words(
                 continue
             text = str(word.get("text") or "").strip()
             if not text:
+                continue
+            # The same word already recognized nearby is a second decode of it.
+            bare = _bare_word(text)
+            if bare and any(
+                _bare_word(str(prev.get("text") or "")) == bare
+                and abs(float(prev.get("t0") or 0.0) - float(word.get("t0") or 0.0)) < 1.0
+                for prev in [*words, *extra]
+            ):
                 continue
             probability = float(word.get("probability") or 0.0)
             # Crosstalk clicks decode as confident-looking gibberish (חככה).
@@ -1201,12 +1343,29 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
 
+    from server.voice_catalog import drop_unvoiced_laughter
+
+    laugh_audio: dict[str, Any] = {}
+    for source in sources:
+        spk = str(source.get("speaker") or "mixed")
+        if relabel:
+            spk = relabel.get(spk, spk)
+        laugh_audio[spk] = source["samples"]
+
     segments: list[dict[str, Any]] = []
     for turn in turns:
         turn_text = repair_known_intro(
             collapse_laughter((turn.get("text") or "").strip()),
             name=party_name,
             company=party_company,
+        )
+        turn_speaker = str(turn.get("speaker") or "mixed")
+        turn_text = drop_unvoiced_laughter(
+            turn_text,
+            laugh_audio.get(turn_speaker, laugh_audio.get("mixed")),
+            float(turn.get("t0") or 0.0),
+            float(turn.get("t1") or 0.0),
+            sample_rate=sample_rate,
         )
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
@@ -1271,6 +1430,31 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     except Exception:
         logger.debug("noise hallucination filter failed", exc_info=True)
     try:
+        segments = recheck_laughter_turns(
+            segments,
+            samples_by,
+            model_id=model_id or MODEL,
+            language=language,
+            sample_rate=sample_rate,
+        )
+    except Exception:
+        logger.debug("laughter recheck failed", exc_info=True)
+    try:
+        mixed_samples = samples_by.get("mixed")
+        if mixed_samples is None:
+            mixed_path = audio_path(call_id, "mixed")
+            if mixed_path is not None and mixed_path.exists():
+                mixed_samples, _mixed_rate = read_wav_f32(mixed_path)
+        segments = repair_opening_name_from_mix(
+            segments,
+            mixed_samples,
+            model_id=model_id or MODEL,
+            language=language,
+            sample_rate=sample_rate,
+        )
+    except Exception:
+        logger.debug("opening name recheck failed", exc_info=True)
+    try:
         from server.asr_enhance import mark_loose_context
 
         set_retranscribe_progress(call_id, percent=92, message="בודק קונטקסט…")
@@ -1292,6 +1476,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
     except Exception:
         logger.debug("loose context marks failed", exc_info=True)
+    segments.sort(key=lambda seg: (float(seg.get("t0") or 0.0), float(seg.get("t1") or 0.0)))
     labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
     text = "\n".join(
         f"{labels.get(seg.get('speaker') or '', seg.get('speaker') or '')}: {seg.get('text') or ''}".strip()
@@ -1304,6 +1489,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     from server.voice_catalog import split_long_segments
 
     segments = split_long_segments(segments)
+    segments.sort(key=lambda seg: (float(seg.get("t0") or 0.0), float(seg.get("t1") or 0.0)))
     save_segments(call_id, segments)
     speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
     # Re-read so a concurrent collapse_saved_bridge `duplicate_of` is preserved.
@@ -1430,6 +1616,286 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     }
 
 
+def _base_text(
+    samples: Any,
+    t0: float,
+    t1: float,
+    *,
+    model_id: str,
+    language: str,
+    sample_rate: int = 16_000,
+) -> str:
+    """Decode a window with the base model, without word timestamps.
+
+    Word timestamps on a short clip can return no text even when the clip
+    contains speech, so this reads the plain transcript.
+    """
+    import numpy as np
+
+    from server.mlx_gpu import mlx_transcribe
+
+    audio = np.asarray(samples)
+    i0 = max(0, int(float(t0) * sample_rate))
+    i1 = min(int(audio.shape[0]), int(float(t1) * sample_rate))
+    if i1 - i0 < sample_rate // 4:
+        return ""
+    clip = audio[i0:i1].astype("float32") / 32768.0
+    result = mlx_transcribe(
+        clip,
+        path_or_hf_repo=model_id,
+        language=language if language != "auto" else None,
+        verbose=False,
+        condition_on_previous_text=False,
+    )
+    text = str((result or {}).get("text") or "")
+    text = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+    return " ".join(text.split())
+
+
+def _has_laughter(text: str) -> bool:
+    from server.voice_catalog import _LAUGH_RUN, _LAUGH_TOKEN
+
+    raw = text or ""
+    if "(צחוק)" in raw or _LAUGH_RUN.search(raw) or _LAUGH_TOKEN.search(raw):
+        return True
+    return bool(re.search(r"(?<![\u0590-\u05FF])ח{3,}(?![\u0590-\u05FF])", raw))
+
+
+def recheck_laughter_turns(
+    segments: list[dict[str, Any]],
+    samples_by_speaker: dict[str, Any],
+    *,
+    model_id: str,
+    language: str = "he",
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Replace a short turn written as laughter when a second listen hears words.
+
+    A voiced phrase such as "תודה רבה" can be written as "חיכנך. חחח".
+    Pitch alone keeps that text, because the phrase has a voice. Listening
+    again with the base model, over a window that includes the whole phrase,
+    recovers the words. Laughter that the second listen also hears as laughter
+    stays.
+    """
+    from server.voice_catalog import _median_f0
+
+    out: list[dict[str, Any]] = []
+    ordered = list(segments)
+    for index, seg in enumerate(ordered):
+        text = str(seg.get("text") or "")
+        t0 = float(seg.get("t0") or 0.0)
+        t1 = float(seg.get("t1") or t0)
+        speaker = str(seg.get("speaker") or "mixed")
+        samples = samples_by_speaker.get(speaker)
+        if samples is None:
+            samples = samples_by_speaker.get("mixed")
+        if (
+            not _has_laughter(text)
+            and samples is not None
+            and 0 < t1 - t0 <= 1.0
+            and len(text.split()) <= 2
+        ):
+            # A short burst with no voice can be written as a word such as "כן".
+            # If listening to that burst hears laughter, and the burst has no
+            # pitch, the word was not spoken.
+            import numpy as np
+
+            unvoiced = _median_f0(np.asarray(samples), t0, t1, sample_rate) is None
+            if unvoiced:
+                try:
+                    burst = _base_text(
+                        samples,
+                        max(0.0, t0 - 0.6),
+                        t1 + 0.6,
+                        model_id=model_id,
+                        language=language,
+                        sample_rate=sample_rate,
+                    )
+                except Exception:
+                    burst = ""
+                if burst and _has_laughter(burst):
+                    logger.info("unvoiced burst %.2f-%.2f %r dropped; second listen %r", t0, t1, text, burst)
+                    continue
+        if _has_laughter(text) and t1 - t0 > 3.0 and samples is not None:
+            # A longer turn can carry "חחח" between real words. Keep the words
+            # and remove the laughter token when listening again does not hear laughter.
+            try:
+                again = _base_text(
+                    samples,
+                    t0,
+                    t1,
+                    model_id=model_id,
+                    language=language,
+                    sample_rate=sample_rate,
+                )
+            except Exception:
+                again = ""
+            if not _has_laughter(again):
+                from server.voice_catalog import _LAUGH_RUN, _LAUGH_TOKEN
+
+                cleaned = text.replace("(צחוק)", " ")
+                cleaned = _LAUGH_RUN.sub(" ", cleaned)
+                cleaned = _LAUGH_TOKEN.sub(" ", cleaned)
+                cleaned = re.sub(r"(?<![\u0590-\u05FF])ח{3,}(?![\u0590-\u05FF])", " ", cleaned)
+                cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+                cleaned = re.sub(r"([.,!?;:])(?:\s*[.,!?;:])+", r"\1", cleaned)
+                cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+                if any("א" <= char <= "ת" or char.isalnum() for char in cleaned):
+                    copied = {key: value for key, value in seg.items() if key != "loose"}
+                    copied["text"] = cleaned
+                    out.append(copied)
+                    continue
+        if not _has_laughter(text) or t1 - t0 > 3.0:
+            out.append(seg)
+            continue
+        if samples is None:
+            out.append(seg)
+            continue
+        window0 = max(0.0, t0 - 3.0)
+        window1 = t1 + 3.0
+        for other in ordered:
+            if other is seg or str(other.get("speaker") or "mixed") != speaker:
+                continue
+            other_t0 = float(other.get("t0") or 0.0)
+            other_t1 = float(other.get("t1") or other_t0)
+            if other_t1 <= t0:
+                window0 = max(window0, other_t1)
+            elif other_t0 >= t1:
+                window1 = min(window1, other_t0)
+        # Listen over more than one window and keep the reading they agree on,
+        # so one unstable decode cannot replace the turn with another guess.
+        readings: list[str] = []
+        windows = [
+            (window0, window1),
+            (max(window0, t0 - 1.0), min(window1, t1 + 1.0)),
+            (max(window0, t0 - 0.6), min(window1, t1 + 1.6)),
+        ]
+        try:
+            for start, stop in windows:
+                reading = _base_text(
+                    samples,
+                    start,
+                    stop,
+                    model_id=model_id,
+                    language=language,
+                    sample_rate=sample_rate,
+                )
+                if reading:
+                    readings.append(reading)
+        except Exception:
+            logger.debug("laughter recheck failed", exc_info=True)
+            out.append(seg)
+            continue
+        heard = ""
+        if readings:
+            from collections import Counter
+
+            counts = Counter(readings)
+            best, votes = counts.most_common(1)[0]
+            if votes >= 2 or len(readings) == 1:
+                heard = best
+        if (
+            heard
+            and not _has_laughter(heard)
+            and any("א" <= char <= "ת" for char in heard)
+            and heard.strip(" .,!?") not in {"...", "…"}
+        ):
+            logger.info("laughter recheck %.2f-%.2f %r -> %r", t0, t1, text, heard)
+            copied = {key: value for key, value in seg.items() if key != "loose"}
+            copied["text"] = heard
+            out.append(copied)
+            continue
+        out.append(seg)
+    return out
+
+
+def _name_key(text: str) -> str:
+    return re.sub(r"[^\u0590-\u05FF]", "", text or "")
+
+
+def repair_opening_name_from_mix(
+    segments: list[dict[str, Any]],
+    mixed_samples: Any,
+    *,
+    model_id: str,
+    language: str = "he",
+    sample_rate: int = 16_000,
+) -> list[dict[str, Any]]:
+    """Correct a misheard name in the opening when the mixed recording and the rest of the call agree.
+
+    "אופק זה שוב וידאו" was the caller channel's reading. The mixed recording
+    from the start of the call reads "אופק זה שוב עידו", and עידו is said again
+    later in the same call.
+    """
+    from difflib import SequenceMatcher
+
+    if mixed_samples is None or not segments:
+        return segments
+    opening = [seg for seg in segments if float(seg.get("t0") or 0.0) < 6.0]
+    if not opening:
+        return segments
+    later_counts: dict[str, int] = {}
+    for seg in segments:
+        if float(seg.get("t0") or 0.0) < 10.0:
+            continue
+        for token in str(seg.get("text") or "").split():
+            key = _name_key(token)
+            if len(key) >= 3:
+                later_counts[key] = later_counts.get(key, 0) + 1
+    if not later_counts:
+        return segments
+    # Stay inside the opening phrase. Including the burst a little later makes
+    # the mixed decode join "שוב עידו" into "שובידו".
+    phrase_end = max(
+        (float(seg.get("t1") or 0.0) for seg in opening if float(seg.get("t1") or 0.0) <= 3.5),
+        default=3.0,
+    )
+    try:
+        heard = _base_text(
+            mixed_samples,
+            0.0,
+            min(max(phrase_end + 0.6, 3.0), 3.5),
+            model_id=model_id,
+            language=language,
+            sample_rate=sample_rate,
+        )
+    except Exception:
+        logger.debug("opening name recheck failed", exc_info=True)
+        return segments
+    heard_tokens = [_name_key(token) for token in heard.split()]
+    heard_tokens = [token for token in heard_tokens if token]
+    if not heard_tokens:
+        return segments
+
+    changed: dict[int, dict[str, Any]] = {}
+    for seg in opening:
+        tokens = str(seg.get("text") or "").split()
+        keys = [_name_key(token) for token in tokens]
+        matcher = SequenceMatcher(None, keys, heard_tokens, autojunk=False)
+        new_tokens = list(tokens)
+        replaced = False
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag != "replace" or i2 - i1 != 1 or j2 - j1 != 1:
+                continue
+            source = keys[i1]
+            target = heard_tokens[j1]
+            if not source or source == target or len(target) < 3:
+                continue
+            if later_counts.get(target, 0) < 2:
+                continue
+            if SequenceMatcher(None, source, target).ratio() < 0.6:
+                continue
+            trail = re.search(r"[.,!?;:]+$", tokens[i1])
+            new_tokens[i1] = target + (trail.group(0) if trail else "")
+            replaced = True
+        if replaced:
+            copied = {key: value for key, value in seg.items() if key != "loose"}
+            copied["text"] = " ".join(new_tokens)
+            changed[id(seg)] = copied
+            logger.info("opening name %r -> %r", seg.get("text"), copied["text"])
+    return [changed.get(id(seg), seg) for seg in segments]
+
+
 def context_relisten_fn(
     samples_by_speaker: dict[str, Any] | None,
     *,
@@ -1550,6 +2016,9 @@ def mark_call_loose_context(
     )
     for seg, text in zip(marked, originals):
         seg["text"] = text
+    from server.voice_catalog import without_reviewed_loose
+
+    marked = without_reviewed_loose(marked)
     save_segments(call_id, marked)
     loose_count = sum(len(seg.get("loose") or []) for seg in marked)
     return {"call_id": call_id, "segments": marked, "loose_count": loose_count}

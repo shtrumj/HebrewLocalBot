@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=62" />
+    <link rel="stylesheet" href="/static/admin.css?v=64" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -98,10 +98,12 @@
               <input id="summarizeOnlyMissing" type="checkbox" checked />
               רק בלי סיכום
             </label>
-            <button id="summarizeAllBtn" class="primary-btn admin-write" type="button" title="Qwen4 via OpenRouter · 3 שורות · נפילה ל-Gemini">
-              סכם הכל (Qwen)
-            </button>
-            <button id="callIntakeBtn" class="ghost-btn call-intake-btn admin-write" type="button">אל תקבל שיחות חדשות</button>
+            <div class="call-action-buttons admin-write">
+              <button id="summarizeAllBtn" class="primary-btn" type="button" title="Qwen4 via OpenRouter · 3 שורות · נפילה ל-Gemini">
+                סכם הכל (Qwen)
+              </button>
+              <button id="callIntakeBtn" class="ghost-btn call-intake-btn" type="button">אל תקבל שיחות חדשות</button>
+            </div>
           </div>
         </header>
         <p id="callIntakeStatus" class="call-intake-status admin-write" role="status" aria-live="polite" hidden></p>
@@ -414,6 +416,7 @@
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=95" type="module"></script>
+    <script src="/static/admin.js?v=98" type="module"></script>
+    <script src="/static/system-status.js?v=1" type="module"></script>
   </body>
 </html>

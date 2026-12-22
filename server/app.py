@@ -85,6 +85,7 @@ def _auth_is_public(path: str) -> bool:
         "/api/auth/login",
         "/api/auth/logout",
         "/api/auth/me",
+        "/api/system-status",
     }:
         return True
     if path.startswith("/static/"):
@@ -1214,6 +1215,23 @@ async def admin_correction_audio(correction_id: str) -> FileResponse:
 async def admin_problems(limit: int = 50) -> dict:
     rows = list_problems(limit=limit)
     return {"count": len(rows), "items": rows}
+
+
+@app.get("/api/system-status")
+async def system_status() -> dict:
+    """Lamp state for every screen: up, accepting new calls, and connected to the PBX."""
+    from server.call_intake import accept_new_calls
+
+    pbx = call_summary_service.snapshot()
+    accepting = accept_new_calls()
+    pbx_enabled = bool(pbx.get("enabled"))
+    processing = (not pbx_enabled) or bool(pbx.get("connected"))
+    return {
+        "up": True,
+        "accept_new_calls": accepting,
+        "processing": processing,
+        "ready": accepting and processing,
+    }
 
 
 @app.get("/api/health")

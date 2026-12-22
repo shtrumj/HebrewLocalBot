@@ -19,6 +19,54 @@ from server.voice_catalog import (
 )
 
 
+def test_global_correction_pairs_do_not_rewrite_unrelated_words(monkeypatch):
+    from server import corrections
+
+    monkeypatch.setattr(
+        corrections,
+        "correction_pairs",
+        lambda limit=60, path=None: [
+            ("אני", "אני אחזור אליך בעוד דקה, שירן"),
+            ("מה", "אוקיי."),
+            ("לא", "כן"),
+            ("לא, סלקו.", "לא, סלקום."),
+        ],
+    )
+    assert corrections.apply_correction_pairs("אני עובר מחשב.") == "אני עובר מחשב."
+    assert corrections.apply_correction_pairs("תהיה אותו סיסמה אבל.") == "תהיה אותו סיסמה אבל."
+    assert corrections.apply_correction_pairs("אתה מבין מה אני אומר?") == "אתה מבין מה אני אומר?"
+    assert corrections.apply_correction_pairs("הוא לא עובד") == "הוא לא עובד"
+    assert corrections.apply_correction_pairs("לא, סלקו.") == "לא, סלקום."
+
+    from server.asr_enhance import enhance_transcript
+
+    long_turn = (
+        "הוא לא, הוא עדיין לוחץ עליי. אבל היה לי רעיון. "
+        "אני בכל מקרה עובר מחשב פה במשרד שלי. אני עובר מחשב. "
+        "אז אולי כבר תתקינו את זה מחדש. אני לא חוזר על המחשב הקודם. "
+        "אתה מבין מה אני אומר?"
+    )
+    enhanced = enhance_transcript(long_turn, language="he", use_bert=False)
+    assert "עובר" in enhanced and "מחשב" in enhanced
+    assert "אני אחזור אליך בעוד דקה" not in enhanced
+
+
+def test_unvoiced_burst_is_not_marked_as_laughter():
+    import numpy as np
+
+    from server.voice_catalog import drop_unvoiced_laughter
+
+    rate = 16_000
+    rng = np.random.default_rng(3)
+    noise = rng.normal(0, 6000, int(0.5 * rate)).astype(np.float32)
+    assert drop_unvoiced_laughter("(צחוק).", noise, 0.0, 0.45, sample_rate=rate) == ""
+
+    t = np.arange(int(0.8 * rate), dtype=np.float32) / rate
+    voiced = (5000 * np.sin(2 * np.pi * 180 * t)).astype(np.float32)
+    assert drop_unvoiced_laughter("(צחוק)", voiced, 0.0, 0.7, sample_rate=rate) == "(צחוק)"
+    assert drop_unvoiced_laughter("הלו.", noise, 0.0, 0.45, sample_rate=rate) == "הלו."
+
+
 def test_collapse_stutter_drops_adjacent_and_fragment():
     assert collapse_stutter_text("מה נשמע? נשמע?") == "מה נשמע?"
     assert collapse_stutter_text("ניסיתי ניסיתי לחזור לחזור") == "ניסיתי לחזור"
@@ -308,7 +356,7 @@ def test_approved_suggestion_drops_only_that_mark(tmp_path: Path, monkeypatch):
         path=db,
     )
     loose = result["segments"][0].get("loose") or []
-    assert [mark["text"] for mark in loose] == ["אצלכם"]
+    assert loose == []
     assert result["segments"][0]["text"] == "עשית לי את היום. אצלכם."
 
 

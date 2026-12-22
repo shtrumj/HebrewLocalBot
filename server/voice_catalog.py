@@ -174,13 +174,25 @@ def split_long_segments(segments: list[dict[str, Any]] | None) -> list[dict[str,
     return out
 
 
+def without_reviewed_loose(segments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """A turn saved from the editor has been reviewed, so it keeps no spelling suggestions."""
+    out: list[dict[str, Any]] = []
+    for seg in segments or []:
+        if str(seg.get("source") or "") == "correction" and seg.get("loose"):
+            copied = {key: value for key, value in seg.items() if key != "loose"}
+            out.append(copied)
+        else:
+            out.append(seg)
+    return out
+
+
 def ensure_split_segments(call_id: str) -> list[dict[str, Any]]:
     """Persist a split when a saved call still has a long segment."""
     segments = load_segments(call_id)
     split = split_long_segments(segments)
     if _segment_split_key(split) != _segment_split_key(segments):
         save_segments(call_id, split)
-    return split
+    return without_reviewed_loose(split)
 
 
 def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1561,9 +1573,20 @@ def drop_background_voices(
         under_other = (not both_speaking) and theirs > 280 and mine < theirs * 0.72
         pitched = _median_f0(legs[speaker], t0, t1, sample_rate)
         ref = primary_f0.get(speaker)
+        # The pitch tracker sometimes locks onto the octave above the voice.
+        # That harmonic is the same speaker, so compare it after folding.
+        if pitched and ref and pitched > ref * 1.6:
+            folded = pitched / 2.0
+            if ref * 0.72 <= folded <= ref * 1.40:
+                pitched = folded
         different_voice = bool(
             pitched and ref and (pitched < ref * 0.72 or pitched > ref * 1.40)
         )
+        # A word that is loud on its own channel, and louder than the other
+        # channel, is this speaker. Pitch alone must not delete it.
+        own_channel_dominates = mine >= 700 and mine > theirs * 2.2
+        if own_channel_dominates:
+            different_voice = False
         if under_other or different_voice:
             flagged.add(index)
 
@@ -1604,6 +1627,41 @@ def collapse_laughter(text: str) -> str:
     out = _LAUGH_TOKEN.sub("(צחוק)", out)
     out = re.sub(r"(?:\(צחוק\)[\s,.;:]*){2,}", "(צחוק) ", out)
     return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+
+def drop_unvoiced_laughter(
+    text: str,
+    samples: Any,
+    t0: float,
+    t1: float,
+    *,
+    sample_rate: int = 16_000,
+) -> str:
+    """Remove a laughter label when that stretch of audio has no voiced sound.
+
+    Whisper writes a short burst of noise as "חחח", and that text is then
+    shown as (צחוק). A burst with no pitch is not a laugh, so the label is
+    removed. Laughter that has a voice pitch stays.
+    """
+    raw = text or ""
+    if "(צחוק)" not in raw and not _LAUGH_RUN.search(raw) and not _LAUGH_TOKEN.search(raw):
+        return raw
+    if samples is None:
+        return raw
+    audio = np.asarray(samples)
+    if audio.size == 0:
+        return raw
+    if _median_f0(audio, float(t0), float(t1), sample_rate) is not None:
+        return raw
+    cleaned = raw.replace("(צחוק)", " ")
+    cleaned = _LAUGH_RUN.sub(" ", cleaned)
+    cleaned = _LAUGH_TOKEN.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    cleaned = cleaned.strip(" .,;:")
+    if not any("א" <= char <= "ת" or char.isalnum() for char in cleaned):
+        return ""
+    return cleaned
 
 
 def collapse_stutter_text(text: str) -> str:

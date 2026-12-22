@@ -305,7 +305,11 @@ def apply_correction(
         if " ".join(str(term or "").split())
     }
 
-    from server.voice_catalog import ensure_split_segments, split_long_segments
+    from server.voice_catalog import (
+        ensure_split_segments,
+        split_long_segments,
+        without_reviewed_loose,
+    )
 
     segments = ensure_split_segments(call_id)
     before = ""
@@ -323,12 +327,8 @@ def apply_correction(
             "final": True,
             "source": "correction",
         }
+        # Saving an edited turn reviews every spelling mark and suggestion in it.
         updated.pop("loose", None)
-        remaining = _drop_confirmed_loose(
-            _loose_still_in_text([target], after), confirmed
-        )
-        if remaining:
-            updated["loose"] = remaining
         if silence:
             segments.pop(segment_index)
         else:
@@ -364,11 +364,7 @@ def apply_correction(
             "final": True,
             "source": "correction",
         }
-        remaining = _drop_confirmed_loose(
-            _loose_still_in_text(same_speaker, after), confirmed
-        )
-        if remaining:
-            replacement["loose"] = remaining
+        # Saving an edited turn reviews every spelling mark and suggestion in it.
         if not silence:
             kept.append(replacement)
         kept.sort(key=lambda s: (float(s.get("t0") or 0.0), str(s.get("speaker") or "")))
@@ -434,7 +430,7 @@ def apply_correction(
         if before == after and confirmed:
             return {
                 "correction": {},
-                "segments": split_long_segments(segments),
+                "segments": without_reviewed_loose(split_long_segments(segments)),
                 "text": text_out,
                 "speakers": speakers,
                 "audio": man.get("audio") or {},
@@ -448,7 +444,7 @@ def apply_correction(
                 if _norm_text(item.get("after_text")) == after:
                     return {
                         "correction": item,
-                        "segments": split_long_segments(segments),
+                        "segments": without_reviewed_loose(split_long_segments(segments)),
                         "text": text_out,
                         "speakers": speakers,
                         "audio": man.get("audio") or {},
@@ -492,7 +488,7 @@ def apply_correction(
 
     return {
         "correction": row_to_dict(row) or {},
-        "segments": split_long_segments(segments),
+        "segments": without_reviewed_loose(split_long_segments(segments)),
         "text": text_out,
         "speakers": speakers,
         "audio": man.get("audio") or {},
@@ -784,12 +780,47 @@ def correction_lexicon_terms(path: Path | None = None) -> list[str]:
     return terms
 
 
+def _correction_key(text: str) -> str:
+    return re.sub(r"[^\u0590-\u05FF0-9A-Za-z]+", "", text or "").lower()
+
+
+def _safe_global_pair(before: str, after: str) -> bool:
+    """Allow a saved correction to rewrite other transcripts only as a spelling fix.
+
+    A correction belongs to the turn where it was made. Reusing it everywhere
+    is safe only when the new text is a close spelling of the old text.
+    Expanding "אני" into a sentence, or replacing "מה" with "אוקיי", changes
+    words that were spoken, and the inserted phrase can make a real turn look
+    like a repetition loop that is then discarded.
+    """
+    from difflib import SequenceMatcher
+
+    source = _correction_key(before)
+    target = _correction_key(after)
+    if not source or not target:
+        return False
+    if SequenceMatcher(None, source, target).ratio() < 0.8:
+        return False
+    source_words = len(before.split())
+    target_words = len(after.split())
+    # A spelling fix keeps roughly the same number of words.
+    if abs(target_words - source_words) > 1:
+        return False
+    return True
+
+
 def apply_correction_pairs(text: str, path: Path | None = None) -> str:
-    """Replace an exact before-span with its gold after when the user taught that pair."""
+    """Replace a whole-word span with its gold spelling when the change is a spelling fix."""
     out = text or ""
     for before, after in correction_pairs(limit=60, path=path):
-        if before and before in out:
-            out = out.replace(before, after)
+        if not before or not _safe_global_pair(before, after):
+            continue
+        pattern = (
+            r"(?<![\w\u0590-\u05FF])"
+            + re.escape(before)
+            + r"(?![\w\u0590-\u05FF])"
+        )
+        out = re.sub(pattern, lambda _match, replacement=after: replacement, out)
     return out
 
 

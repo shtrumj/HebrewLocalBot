@@ -622,6 +622,30 @@ def test_one_recorded_side_is_not_split_by_pitch():
     assert single_recording_speaker("mixed", desk=False) is None
 
 
+def test_loud_word_on_its_own_channel_survives_an_octave_pitch_reading():
+    from server.voice_catalog import drop_background_voices
+
+    rate = 16_000
+    seconds = 4.0
+    t = np.arange(int(seconds * rate), dtype=np.float32) / rate
+    caller = np.zeros_like(t)
+    agent = np.zeros_like(t)
+    # The caller's usual voice.
+    body = (t >= 2.2) & (t < 3.8)
+    caller[body] = 5000 * np.sin(2 * np.pi * 150 * t[body])
+    # Opening name on the same channel, where the tracker reads the octave.
+    opening = (t >= 1.30) & (t < 1.75)
+    caller[opening] = 4000 * np.sin(2 * np.pi * 276 * t[opening])
+    agent[(t >= 0.2) & (t < 1.1)] = 4000 * np.sin(2 * np.pi * 175 * t[(t >= 0.2) & (t < 1.1)])
+    words = [
+        {"text": "אופק", "t0": 1.34, "t1": 1.74, "speaker": "caller", "probability": 0.98},
+        {"text": "שלום", "t0": 2.4, "t1": 3.4, "speaker": "caller", "probability": 0.98},
+        {"text": "הלו", "t0": 0.3, "t1": 1.0, "speaker": "agent", "probability": 0.98},
+    ]
+    kept = drop_background_voices(words, {"caller": caller, "agent": agent}, sample_rate=rate)
+    assert any(word["text"] == "אופק" and word["speaker"] == "caller" for word in kept)
+
+
 def test_two_real_legs_keep_a_sentence_on_its_own_channel():
     from server.voice_catalog import assign_speakers_by_energy, group_words_into_turns
 

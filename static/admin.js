@@ -1157,7 +1157,19 @@ function paintTurnSeek(article, time) {
 function turnSeekStart(article, turn) {
   const seek = article?.querySelector?.("[data-role='turn-seek']");
   if (!seek || Number(seek.value) <= 0) return null;
+  // A segment that played through to its end leaves the slider there.
+  // Playing it again should start from the beginning of the segment.
+  if (article?.dataset?.turnFinished === "1" || Number(seek.value) >= 990) return null;
   return seekTimeFromControl(article, seek, turn);
+}
+
+function finishTurnPlayback(article) {
+  if (article) {
+    article.dataset.turnFinished = "1";
+    const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
+    paintTurnSeek(article, turnBounds(article, turn).t0);
+  }
+  stopTurnPlayback();
 }
 
 function stopKaraokeSync() {
@@ -1185,6 +1197,7 @@ function stopTurnPlayback() {
   turnPlayToken += 1;
   turnPlayPreviewSpeaker = "";
   if (turnPlayTimer) {
+    clearInterval(turnPlayTimer);
     clearTimeout(turnPlayTimer);
     turnPlayTimer = null;
   }
@@ -1349,6 +1362,7 @@ function playTurnSegment(
     : Math.max(0, start - 0.05);
   const playEnd = end + 0.15;
   turnPlayArticle = button?.closest?.("article.speaker-turn") || null;
+  if (turnPlayArticle) delete turnPlayArticle.dataset.turnFinished;
   paintTurnSeek(turnPlayArticle, playStart);
   if (button) {
     if (preferLeg) button.dataset.speaker = speaker || "mixed";
@@ -1378,19 +1392,27 @@ function playTurnSegment(
       });
     }
     if (untilEnd) {
-      turnPlayEndedHandler = () => stopTurnPlayback();
+      turnPlayEndedHandler = () => finishTurnPlayback(turnPlayArticle);
       audio.addEventListener("ended", turnPlayEndedHandler);
       return;
     }
-    const ms = Math.max(250, (playEnd - playStart) * 1000);
-    turnPlayTimer = setTimeout(() => {
+    // Stop from the media clock. A wall-clock timeout can expire while the
+    // audio is still seeking or buffering, which cuts the segment off early.
+    const stopAtSegmentEnd = () => {
+      if (token !== turnPlayToken) return;
+      if (audio.seeking) return;
+      const reachedEnd = audio.ended || audio.currentTime >= playEnd;
+      if (!reachedEnd) return;
       try {
         audio.pause();
       } catch (_) {
         /* ignore */
       }
-      stopTurnPlayback();
-    }, ms);
+      finishTurnPlayback(turnPlayArticle);
+    };
+    turnPlayTimer = setInterval(stopAtSegmentEnd, 40);
+    turnPlayEndedHandler = stopAtSegmentEnd;
+    audio.addEventListener("ended", turnPlayEndedHandler);
   };
   if (audio.readyState >= 1) startPlayback();
   else audio.addEventListener("loadedmetadata", startPlayback, { once: true });
@@ -1722,6 +1744,7 @@ function seekTurnFromEvent(event) {
   if (!article) return;
   const turn = activeCallDetail?._turns?.[Number(article.dataset.turnIndex)];
   const time = seekTimeFromControl(article, seek, turn);
+  delete article.dataset.turnFinished;
   paintTurnSeek(article, time);
   const playing = article.querySelector(".turn-play.is-playing");
   if (playing) {
@@ -4019,6 +4042,7 @@ callIntakeBtn?.addEventListener("click", async () => {
       return;
     }
     paintCallIntake(data.accept_new_calls !== false);
+    window.dispatchEvent(new Event("linenote:intake-changed"));
   } catch (_) {
     if (callIntakeStatus) {
       callIntakeStatus.hidden = false;

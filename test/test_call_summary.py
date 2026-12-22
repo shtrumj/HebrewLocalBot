@@ -265,6 +265,30 @@ def test_uncovered_recovery_skips_crosstalk_gibberish(monkeypatch):
     assert not any("חככה" in str(w.get("text") or "") for w in recovered)
 
 
+def test_adapter_text_keeps_whisper_word_times():
+    from server.call_summary import align_adapter_words
+
+    original = [
+        {"text": "אופק", "t0": 1.20, "t1": 1.74, "probability": 0.99},
+        {"text": "זה", "t0": 1.74, "t1": 1.90, "probability": 0.97},
+        {"text": "שוב", "t0": 1.90, "t1": 2.18, "probability": 0.97},
+        {"text": "עידו.", "t0": 2.18, "t1": 2.48, "probability": 0.92},
+    ]
+    adapted = [
+        {"text": text, "t0": 0.0, "t1": 0.1, "probability": 1.0}
+        for text in ("אופק", "זה", "שוב", "וידאו.")
+    ]
+    aligned = align_adapter_words(adapted, original, 0.0, 4.9)
+    assert [word["text"] for word in aligned] == ["אופק", "זה", "שוב", "וידאו."]
+    assert [(word["t0"], word["t1"]) for word in aligned] == [
+        (1.20, 1.74),
+        (1.74, 1.90),
+        (1.90, 2.18),
+        (2.18, 2.48),
+    ]
+    assert aligned[0]["probability"] == 0.99
+
+
 def test_opening_words_come_back_in_front_of_the_sentence():
     words = [
         {"text": "!", "t0": 0.0, "t1": 0.1, "speaker": "caller"},
@@ -292,3 +316,89 @@ def test_opening_words_come_back_in_front_of_the_sentence():
     assert [word["text"] for word in caller] == ["אני", "רוצה..."]
     assert [word["text"] for word in agent] == ["יאללה", "סגי,", "מה", "נשמע?"]
     assert agent[2]["t0"] == 1.1
+
+
+def test_voiced_thank_you_written_as_laughter_is_rechecked(monkeypatch):
+    import numpy as np
+
+    from server import call_summary
+
+    seen = []
+
+    def fake_base(samples, t0, t1, **_kwargs):
+        seen.append((t0, t1))
+        return "תודה רבה."
+
+    monkeypatch.setattr(call_summary, "_base_text", fake_base)
+    audio = np.zeros(16_000 * 10, dtype=np.float32)
+    segments = [
+        {"speaker": "caller", "text": "תודה.", "t0": 1.0, "t1": 1.6},
+        {
+            "speaker": "caller",
+            "text": "חיכנך. חחח.",
+            "t0": 5.0,
+            "t1": 5.56,
+            "loose": [{"text": "חיכנך", "level": "call", "alt": "חחח"}],
+        },
+    ]
+    fixed = call_summary.recheck_laughter_turns(
+        segments, {"caller": audio}, model_id="base", language="he"
+    )
+    assert fixed[1]["text"] == "תודה רבה."
+    assert "loose" not in fixed[1]
+    assert (2.0, 8.56) in [(round(a, 2), round(b, 2)) for a, b in seen]
+
+
+def test_unvoiced_burst_written_as_a_word_is_dropped(monkeypatch):
+    import numpy as np
+
+    from server import call_summary
+
+    monkeypatch.setattr(call_summary, "_base_text", lambda *a, **k: "חחחח")
+    rng = np.random.default_rng(4)
+    noise = rng.normal(0, 6000, 16_000 * 6).astype(np.float32)
+    segments = [{"speaker": "caller", "text": "כן,", "t0": 4.05, "t1": 4.33}]
+    fixed = call_summary.recheck_laughter_turns(
+        segments, {"caller": noise}, model_id="base", language="he"
+    )
+    assert fixed == []
+
+
+def test_laughter_confirmed_by_second_listen_stays(monkeypatch):
+    import numpy as np
+
+    from server import call_summary
+
+    monkeypatch.setattr(call_summary, "_base_text", lambda *a, **k: "חחח.")
+    segments = [{"speaker": "agent", "text": "(צחוק)", "t0": 2.0, "t1": 2.6}]
+    fixed = call_summary.recheck_laughter_turns(
+        segments, {"agent": np.zeros(16_000 * 5, dtype=np.float32)}, model_id="base"
+    )
+    assert fixed[0]["text"] == "(צחוק)"
+
+
+def test_opening_name_follows_mixed_recording_and_later_mentions(monkeypatch):
+    import numpy as np
+
+    from server import call_summary
+
+    monkeypatch.setattr(
+        call_summary, "_base_text", lambda *a, **k: "אהלו. אופק זה שוב עידו."
+    )
+    segments = [
+        {"speaker": "agent", "text": "הלו.", "t0": 0.0, "t1": 1.16},
+        {"speaker": "caller", "text": "אופק זה שוב וידאו.", "t0": 1.44, "t1": 2.48},
+        {"speaker": "caller", "text": "אופק.", "t0": 7.26, "t1": 7.65},
+        {"speaker": "caller", "text": "עידו?", "t0": 780.5, "t1": 781.0},
+        {"speaker": "caller", "text": "הרגע, עידו, מה הסיסמה שלך?", "t0": 814.3, "t1": 816.3},
+    ]
+    fixed = call_summary.repair_opening_name_from_mix(
+        segments, np.zeros(16_000 * 4, dtype=np.float32), model_id="base"
+    )
+    assert [seg["text"] for seg in fixed] == [
+        "הלו.",
+        "אופק זה שוב עידו.",
+        "אופק.",
+        "עידו?",
+        "הרגע, עידו, מה הסיסמה שלך?",
+    ]
