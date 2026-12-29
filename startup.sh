@@ -219,5 +219,15 @@ if [[ "$SKIP_SERVER" -eq 1 ]]; then
   exit 0
 fi
 
-log "starting HebrewLocalBot server"
+PORT_TO_BIND="${PORT:-8000}"
+HOST_TO_BIND="${HOST:-0.0.0.0}"
+if python -c "from server.server_restart import port_is_open; import os, sys; sys.exit(0 if port_is_open(os.environ.get('HOST', '0.0.0.0'), int(os.environ.get('PORT', '8000'))) else 1)"; then
+  holder="$(lsof -nP -iTCP:"${PORT_TO_BIND}" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$holder" ]]; then
+    fail "port ${PORT_TO_BIND} is already in use by pid ${holder}. HebrewLocalBot is already running."
+  fi
+  fail "port ${PORT_TO_BIND} is already in use. HebrewLocalBot is already running."
+fi
+
+log "starting HebrewLocalBot server on ${HOST_TO_BIND}:${PORT_TO_BIND}"
 exec python -m server.app

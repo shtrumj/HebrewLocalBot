@@ -284,6 +284,12 @@ class StreamingSession:
         self.busy = True
         try:
             text, elapsed_ms = self._run_whisper(commit_audio)
+            # A loud window that comes back empty is a missed sentence, not silence.
+            if not (text or "").strip() and rms >= 0.02:
+                retry, retry_ms = self._run_whisper(commit_audio)
+                elapsed_ms += retry_ms
+                if (retry or "").strip():
+                    text = retry
         finally:
             self.busy = False
             self._samples_since_pass = 0

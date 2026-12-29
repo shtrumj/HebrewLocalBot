@@ -229,10 +229,18 @@ def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
             piece["loose"] = marks
         else:
             piece.pop("loose", None)
+        from server.sentence_scores import refresh_segment_asr
+
+        piece = refresh_segment_asr(piece)
+        if piece.get("consistency") is not None and marks:
+            piece["consistency"] = min(float(piece.get("consistency") or 1.0), 0.48)
         pieces.append(piece)
         cursor = float(piece["t1"])
     if pieces:
         pieces[-1]["t1"] = round(t1, 2)
+        from server.sentence_scores import refresh_segment_asr
+
+        pieces[-1] = refresh_segment_asr(pieces[-1])
     return pieces
 
 
@@ -1908,6 +1916,12 @@ def group_words_into_turns(
             if inside > 0.2 and inside >= other_dur * 0.6:
                 other_took_the_pause = True
                 break
+        asr_word = {
+            "text": text,
+            "probability": float(word.get("probability") or 0.0),
+            "t0": t0,
+            "t1": t1,
+        }
         if (
             prev_same is not None
             and t0 - gap_start <= gap_s
@@ -1915,6 +1929,7 @@ def group_words_into_turns(
         ):
             prev_same["text"] = collapse_stutter_text(f"{prev_same['text']} {text}")
             prev_same["t1"] = max(float(prev_same["t1"]), t1)
+            prev_same.setdefault("asr_words", []).append(asr_word)
             continue
         turns.append(
             {
@@ -1922,6 +1937,11 @@ def group_words_into_turns(
                 "text": collapse_stutter_text(text),
                 "t0": t0,
                 "t1": t1,
+                "asr_words": [asr_word],
             }
         )
+    from server.sentence_scores import asr_fields_from_words
+
+    for turn in turns:
+        turn.update(asr_fields_from_words(turn.get("asr_words")))
     return turns

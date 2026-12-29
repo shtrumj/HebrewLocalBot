@@ -245,11 +245,12 @@ async def on_startup() -> None:
     except Exception:
         logger.exception("share uuid backfill failed")
     try:
-        from server.storage import backfill_storage_paths, ensure_storage_tables
+        from server.storage import backfill_storage_paths, ensure_storage_tables, start_storage_watch
 
         ensure_storage_tables()
         filled = backfill_storage_paths()
         logger.info("storage path backfill updated=%s", filled)
+        start_storage_watch()
     except Exception:
         logger.exception("storage path backfill failed")
     await call_summary_service.start()
@@ -565,7 +566,12 @@ async def admin_storage_migrate(body: StorageMigrateRequest) -> dict:
         dest = str(get_default_root())
     if not dest:
         raise HTTPException(status_code=400, detail="no destination")
-    start_migrate_all_async(dest, target_id=tid)
+    try:
+        start_migrate_all_async(dest, target_id=tid)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "migrate": migrate_progress()}
 
 
@@ -730,11 +736,11 @@ async def admin_call_intake_set(body: CallIntakeRequest) -> dict:
 async def admin_call_detail(call_id: str) -> dict:
     from server.share_ids import ensure_call_share_uuid
 
-    from server.voice_catalog import ensure_split_segments
+    from server.sentence_scores import ensure_sentence_scores
 
     row = get_call(call_id)
     if row is None:
-        segs = ensure_split_segments(call_id)
+        segs = await asyncio.to_thread(ensure_sentence_scores, call_id)
         man = load_manifest(call_id)
         if not segs and not man:
             raise HTTPException(status_code=404, detail="call not found")
@@ -789,7 +795,7 @@ async def admin_call_detail(call_id: str) -> dict:
     from server.asr_score import call_correction_benchmark
 
     row["train_eval"] = call_correction_benchmark(call_id)
-    row["segments"] = ensure_split_segments(call_id)
+    row["segments"] = await asyncio.to_thread(ensure_sentence_scores, call_id)
     return row
 
 
@@ -1391,6 +1397,37 @@ async def call_context_marks(call_id: str) -> dict:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+class SentenceScoreRequest(BaseModel):
+    text: str = ""
+    speaker: str = "mixed"
+    t0: float = 0.0
+    t1: float = 0.0
+    segment_index: Optional[int] = None
+
+
+@app.post("/api/calls/{call_id}/sentence-scores")
+async def call_sentence_scores(call_id: str, body: SentenceScoreRequest) -> dict:
+    """Score a draft sentence. Does not save a correction or rewrite text."""
+    from server.sentence_scores import score_draft_sentence
+    from server.voice_catalog import load_segments
+
+    if not load_segments(call_id):
+        raise HTTPException(status_code=404, detail="call not found")
+    try:
+        return await asyncio.to_thread(
+            score_draft_sentence,
+            call_id,
+            text=body.text,
+            speaker=body.speaker,
+            t0=body.t0,
+            t1=body.t1,
+            segment_index=body.segment_index,
+        )
+    except Exception as exc:
+        logger.exception("sentence scores failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.get("/api/voice-catalog")
 async def voice_catalog(limit: int = 100) -> dict:
     rows = list_catalog_calls(limit=max(1, min(limit, 500)))
@@ -1791,18 +1828,29 @@ async def ws_transcribe(websocket: WebSocket) -> None:
 
 
 def main() -> None:
+    import sys
+
     import uvicorn
+
+    from server.server_restart import port_is_open
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     creds = load_credentials()
+    host = str(creds["host"])
+    port = int(creds["port"])
     if os.getenv("HLB_RESTART_WAIT") == "1":
         from server.server_restart import wait_for_listen_port
 
-        host = str(creds["host"])
-        port = int(creds["port"])
         if not wait_for_listen_port(host, port):
             logger.error("restart child gave up waiting for port %s", port)
             return
+    elif port_is_open(host, port):
+        logger.error(
+            "port %s is already in use. HebrewLocalBot is probably already running. "
+            "Stop that process before starting another.",
+            port,
+        )
+        sys.exit(1)
     uvicorn.run(
         "server.app:app",
         host=creds["host"],

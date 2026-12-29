@@ -704,6 +704,49 @@ def test_drop_noise_hallucinations_low_energy(tmp_path: Path):
     assert kept[0]["t0"] == 0.0
 
 
+def test_drop_noise_keeps_speech_heard_on_the_other_leg(tmp_path: Path):
+    import array
+    import math
+    import wave
+
+    rate = 16000
+    speech = array.array(
+        "h",
+        [int(8000 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(rate * 3)],
+    )
+    quiet = array.array("h", [40] * (rate * 3))
+    agent = tmp_path / "agent.wav"
+    caller = tmp_path / "caller.wav"
+    mixed = tmp_path / "mixed.wav"
+    for path, frames in (
+        (agent, quiet.tobytes()),
+        (caller, speech.tobytes()),
+        (mixed, speech.tobytes()),
+    ):
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(rate)
+            handle.writeframes(frames)
+
+    segments = [
+        {
+            "speaker": "agent",
+            "text": "ועכשיו את הכל הוא פותח לי ככה גם תמונות",
+            "t0": 0.2,
+            "t1": 2.6,
+        }
+    ]
+    kept = drop_noise_hallucinations(
+        segments,
+        audio_by_speaker={"agent": agent, "caller": caller, "mixed": mixed},
+        sample_rate=rate,
+    )
+    assert len(kept) == 1
+    assert kept[0]["speaker"] == "caller"
+    assert "פותח" in kept[0]["text"]
+
+
 def test_anydesk_hebrew_alias_when_in_lexicon():
     heard = (
         "כן, העניין שהחיבור בין הידך קורס, אני יכולה להתחיל את ההורדות"

@@ -105,6 +105,56 @@ def test_ami_client_login_success():
     asyncio.run(_run())
 
 
+def test_ami_close_swallows_reader_cancellation():
+    """Shutdown cancels the AMI reader. That must not fail the process exit."""
+
+    async def _run() -> None:
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.write(b"Asterisk Call Manager/5.0\r\n")
+            await writer.drain()
+            action_id = "1"
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                text = line.decode().rstrip("\r\n")
+                if text.lower().startswith("actionid:"):
+                    action_id = text.split(":", 1)[1].strip() or action_id
+                if line in (b"\r\n", b"\n"):
+                    writer.write(
+                        (
+                            "Response: Success\r\n"
+                            f"ActionID: {action_id}\r\n"
+                            "Message: OK\r\n"
+                            "\r\n"
+                        ).encode()
+                    )
+                    await writer.drain()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        host, port = server.sockets[0].getsockname()[:2]
+        client = AsteriskAmiClient(host, port, "hebrewbot", "secret")
+        try:
+            await client.connect()
+            assert client.status.connected is True
+            await client.close()
+            assert client.status.connected is False
+            assert client._read_task is not None
+            assert client._read_task.done()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+
 def test_call_summary_service_snapshot(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ASTERISK_ENABLED", "0")
     monkeypatch.setenv("ASTERISK_HOST", "15.21.17.199")

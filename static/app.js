@@ -1226,27 +1226,40 @@ function renderCallDetail(call, callId) {
       if (!text) continue;
       const last = turns[turns.length - 1];
       const isFinal = !!seg.final;
-      const loose = Array.isArray(seg.loose) ? seg.loose : [];
+      const reviewed = seg.source === "correction";
+      const loose = reviewed || !Array.isArray(seg.loose) ? [] : seg.loose;
+      const reviewedText = reviewed ? text : "";
       if (last && last.speaker === speaker) {
         if (!isFinal && !last.final) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.reviewedText = reviewedText;
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
           last.t1 = seg.t1 ?? last.t1;
           last.loose = mergeLoose(last.loose, loose);
+          last.reviewedText = [last.reviewedText, reviewedText].filter(Boolean).join(" ");
         } else if (isFinal && !last.final) {
           last.text = text;
           last.final = true;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.reviewedText = reviewedText;
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText });
       }
+    }
+    for (const turn of turns) {
+      const reviewedText = String(turn.reviewedText || "");
+      if (!reviewedText || !Array.isArray(turn.loose)) continue;
+      turn.loose = turn.loose.filter((mark) => {
+        const token = String(typeof mark === "string" ? mark : mark?.text || "").trim();
+        return token && !reviewedText.includes(token);
+      });
     }
     activeCallDetailTurns = turns;
     callDetailSpeakers.innerHTML = turns

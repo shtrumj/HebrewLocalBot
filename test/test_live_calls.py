@@ -9,6 +9,7 @@ from server.live_calls import (
     LiveCallHub,
     LiveCallState,
     is_monitorable_channel,
+    speaker_for_span,
     upsample_8k_to_16k,
 )
 from server.voice_catalog import catalog_dir, repair_truncated_mix
@@ -754,3 +755,17 @@ def test_phrase_said_on_a_silent_leg_is_kept_only_on_the_loud_leg():
         "כן מיכאל שבאקדמיה",
         "מיכאל שבאקדמיה",
     ]
+
+
+def test_speaker_for_span_follows_the_loud_leg(tmp_path: Path):
+    rate = 16_000
+    caller = tmp_path / "caller.pcm"
+    agent = tmp_path / "agent.pcm"
+    loud = (np.full(rate * 2, 3000, dtype="<i2")).tobytes()
+    quiet = (np.full(rate * 2, 20, dtype="<i2")).tobytes()
+    caller.write_bytes(loud)
+    agent.write_bytes(quiet)
+    assert (
+        speaker_for_span({"caller": caller, "agent": agent}, 0.0, 1.5, "agent")
+        == "caller"
+    )

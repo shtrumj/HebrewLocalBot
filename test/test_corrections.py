@@ -200,6 +200,51 @@ def test_silence_on_a_turn_drops_that_line_and_keeps_the_other(tmp_path: Path, m
     assert rows[0]["sentence"] == ""
 
 
+def test_silence_drops_a_fifty_millisecond_hello(tmp_path: Path, monkeypatch):
+    def isolated(call_id: str, create: bool = True) -> Path:
+        folder = tmp_path / "catalog" / call_id
+        if create:
+            folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    monkeypatch.setattr("server.storage.resolve_call_dir", isolated)
+    monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")
+    monkeypatch.setattr("server.corrections.ROOT", tmp_path)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
+
+    call_id = "call-short-hello"
+    base = catalog_dir(call_id)
+    pcm = np.full(16_000 * 4, 200, dtype="<i2").tobytes()
+    write_wav_pcm16(base / "caller.wav", pcm)
+    write_wav_pcm16(base / "agent.wav", pcm)
+    save_manifest(call_id, {"started_at": "2026-12-27T08:26:14+00:00", "channel": "SIP/206"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "caller", "text": "הלו.", "t0": 0.0, "t1": 0.05, "final": True},
+            {"speaker": "agent", "text": "בוקר טוב.", "t0": 1.74, "t1": 2.5, "final": True},
+        ],
+    )
+
+    result = apply_correction(
+        call_id,
+        text="",
+        speaker="caller",
+        from_speaker="caller",
+        t0=0.0,
+        t1=0.1,
+        silence=True,
+        path=db,
+    )
+    texts = [(seg["speaker"], seg["text"]) for seg in result["segments"]]
+    assert ("caller", "הלו.") not in texts
+    assert ("agent", "בוקר טוב.") in texts
+    assert result["correction"]["status"] == "silence"
+    assert result["correction"]["before_text"] == "הלו."
+
+
 def test_reassigning_a_turn_moves_only_that_speaker(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
     monkeypatch.setattr("server.corrections.GOLD_ROOT", tmp_path / "gold")

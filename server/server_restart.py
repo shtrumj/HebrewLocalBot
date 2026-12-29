@@ -29,6 +29,12 @@ PORT_WAIT_TIMEOUT_S = 45.0
 _pending = False
 _pending_lock = threading.Lock()
 _pcm_sizes: dict[str, int] = {}
+_scan_lock = threading.Lock()
+_scan_running = False
+_last_growing = False
+_last_scan_at = 0.0
+SCAN_CACHE_S = 2.0
+SCAN_WAIT_S = 0.25
 
 
 class RestartRejected(RuntimeError):
@@ -88,18 +94,18 @@ def restart_pcm_roots() -> list[Path]:
 
     roots: list[Path] = [CATALOG_ROOT, Path("/Volumes/PBX_CALL")]
     try:
-        from server.storage import get_default_root
+        from server.storage import get_default_target
 
-        roots.append(Path(get_default_root()))
+        target = get_default_target()
+        mount = str((target or {}).get("mount_path") or "").strip()
+        if mount:
+            roots.append(Path(mount))
     except Exception:
         logger.debug("default storage root unavailable for restart gate", exc_info=True)
     unique: list[Path] = []
     seen: set[str] = set()
     for root in roots:
-        try:
-            key = str(Path(root).resolve())
-        except Exception:
-            key = str(root)
+        key = str(root)
         if key in seen:
             continue
         seen.add(key)
@@ -168,9 +174,58 @@ def growing_mixed_pcm(
     return growing
 
 
+def _scan_growing_pcm() -> None:
+    global _scan_running, _last_growing, _last_scan_at
+    try:
+        growing = growing_mixed_pcm()
+        with _scan_lock:
+            _last_growing = growing
+            _last_scan_at = time.time()
+    except Exception:
+        logger.exception("mixed.pcm scan failed; blocking restart")
+        with _scan_lock:
+            _last_growing = True
+            _last_scan_at = time.time()
+    finally:
+        with _scan_lock:
+            _scan_running = False
+
+
+def growing_mixed_pcm_cached(*, wait_s: float = SCAN_WAIT_S) -> bool:
+    """Return the last PCM scan without waiting on a stuck archive stat.
+
+    The admin page polls restart status every few seconds. A full walk of the
+    call archive can block in stat() while file ASR is writing, and overlapping
+    polls then stall the UI. One background scan updates the cache; callers
+    wait briefly and otherwise keep the previous answer.
+    """
+    global _scan_running
+    now = time.time()
+    with _scan_lock:
+        fresh = _last_scan_at > 0 and (now - _last_scan_at) <= SCAN_CACHE_S
+        if fresh:
+            return _last_growing
+        if not _scan_running:
+            _scan_running = True
+            threading.Thread(
+                target=_scan_growing_pcm, name="restart-pcm-scan", daemon=True
+            ).start()
+    deadline = time.time() + max(0.0, float(wait_s))
+    while time.time() < deadline:
+        with _scan_lock:
+            if not _scan_running and _last_scan_at > 0:
+                return _last_growing
+        time.sleep(0.01)
+    with _scan_lock:
+        if _last_scan_at > 0:
+            return _last_growing
+    # No scan has finished yet. Refuse restart rather than guess the archive is idle.
+    return True
+
+
 def restart_block_reasons() -> list[str]:
     reasons: list[str] = []
-    if live_call_busy() or growing_mixed_pcm():
+    if live_call_busy() or growing_mixed_pcm_cached():
         reasons.append(REASON_LIVE)
     if file_asr_busy():
         reasons.append(REASON_DECODE)

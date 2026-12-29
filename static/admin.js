@@ -155,6 +155,10 @@ const summarizeCallBtn = document.getElementById("summarizeCallBtn");
 const callDetailSummary = document.getElementById("callDetailSummary");
 const callDetailTika = document.getElementById("callDetailTika");
 const contextMarksBtn = document.getElementById("contextMarksBtn");
+const weakSentencesBtn = document.getElementById("weakSentencesBtn");
+let weakSentencesFirst = false;
+let draftScoreTimer = null;
+let draftScoreToken = 0;
 const trainEvalBtn = document.getElementById("trainEvalBtn");
 const goldStandardBtn = document.getElementById("goldStandardBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
@@ -623,6 +627,147 @@ function resolveCallTitle(call, fallbackId) {
   );
 }
 
+function alignScoreToken(text) {
+  return String(text || "")
+    .replace(/[^\u0590-\u05FF0-9A-Za-z]+/g, "")
+    .toLowerCase();
+}
+
+function scoreTokensMatch(left, right) {
+  const a = alignScoreToken(left);
+  const b = alignScoreToken(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) >= 3 && (a.includes(b) || b.includes(a))) return true;
+  if (Math.abs(a.length - b.length) > 2) return false;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    const curr = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    for (let j = 0; j < curr.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length] <= 1;
+}
+
+function scoreNumber(value) {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function turnScoreFields(seg) {
+  return {
+    consistency: scoreNumber(seg?.consistency),
+    asr_confidence: scoreNumber(seg?.asr_confidence),
+    asr_confidence_mean: scoreNumber(seg?.asr_confidence_mean),
+    asr_words: Array.isArray(seg?.asr_words) ? seg.asr_words : [],
+    asr_manual: Boolean(seg?.asr_manual),
+  };
+}
+
+function mergeTurnScores(target, seg, { replace = false } = {}) {
+  const next = turnScoreFields(seg);
+  if (replace) {
+    Object.assign(target, next);
+    return target;
+  }
+  if (next.consistency != null) {
+    target.consistency =
+      target.consistency == null ? next.consistency : Math.min(target.consistency, next.consistency);
+  }
+  if (next.asr_confidence != null) {
+    target.asr_confidence =
+      target.asr_confidence == null
+        ? next.asr_confidence
+        : Math.min(target.asr_confidence, next.asr_confidence);
+  }
+  if (next.asr_confidence_mean != null) {
+    target.asr_confidence_mean =
+      target.asr_confidence_mean == null
+        ? next.asr_confidence_mean
+        : (Number(target.asr_confidence_mean) + next.asr_confidence_mean) / 2;
+  }
+  target.asr_words = [...(target.asr_words || []), ...(next.asr_words || [])];
+  target.asr_manual = Boolean(target.asr_manual || next.asr_manual);
+  return target;
+}
+
+function asrFromChunk(turn, chunk) {
+  const words = Array.isArray(turn?.asr_words) ? turn.asr_words : [];
+  if (!words.length) return turnScoreFields(turn);
+  const keys = String(chunk || "")
+    .split(/\s+/)
+    .map(alignScoreToken)
+    .filter(Boolean);
+  const unused = words.slice();
+  const kept = [];
+  for (const key of keys) {
+    const index = unused.findIndex((word) => scoreTokensMatch(word?.text, key));
+    if (index >= 0) kept.push(unused.splice(index, 1)[0]);
+  }
+  const pool = kept.length ? kept : words.filter((word) => String(chunk || "").includes(String(word?.text || "")));
+  const probs = pool
+    .map((word) => Number(word?.probability))
+    .filter((value) => Number.isFinite(value));
+  if (!probs.length) return { ...turnScoreFields(turn), asr_words: pool };
+  return {
+    consistency: scoreNumber(turn?.consistency),
+    asr_confidence: Math.min(...probs),
+    asr_confidence_mean: probs.reduce((sum, value) => sum + value, 0) / probs.length,
+    asr_words: pool,
+    asr_manual: Boolean(turn?.asr_manual),
+  };
+}
+
+function meterLevel(score) {
+  if (score == null) return "missing";
+  if (score < 0.5) return "low";
+  if (score < 0.75) return "mid";
+  return "high";
+}
+
+function sentenceMeterMarkup(kind, turn) {
+  const isAsr = kind === "asr";
+  const score = isAsr ? scoreNumber(turn?.asr_confidence) : scoreNumber(turn?.consistency);
+  const manual = isAsr && turn?.asr_manual;
+  const label = isAsr ? "ודאות ASR" : "קונסיסטנטיות";
+  const pct = manual ? "נערך ידנית" : score == null ? "—" : `${Math.round(score * 100)}%`;
+  const width = manual || score == null ? 0 : Math.max(4, Math.round(score * 100));
+  const level = manual ? "manual" : meterLevel(score);
+  const hint = isAsr
+    ? manual
+      ? "המשפט הוחלף ידנית. ודאות Whisper נשארת של הדיבוב המקורי."
+      : score == null
+        ? "אין עדיין ציון ודאות מהדיבוב המקורי."
+        : `ודאות Whisper לדיבוב המקורי: ${Math.round(score * 100)}%. מילה חלשה מורידה את המחוון.`
+    : score == null
+      ? "אין עדיין ציון קונסיסטנטיות."
+      : `התאמת המשפט להקשר השיחה: ${Math.round(score * 100)}%.`;
+  return `<button type="button" class="sentence-meter is-${level}${manual ? " is-manual" : ""}" data-role="sentence-meter" data-meter="${kind}" title="${escapeHtml(hint)}" aria-label="${escapeHtml(`${label} ${pct}`)}">
+    <span class="sentence-meter-label">${label}</span>
+    <span class="sentence-meter-bar" aria-hidden="true"><span class="sentence-meter-fill" style="width:${width}%"></span></span>
+    <span class="sentence-meter-pct">${pct}</span>
+  </button>`;
+}
+
+function sentenceMetersMarkup(turn) {
+  return `<div class="sentence-meters" data-role="sentence-meters">${sentenceMeterMarkup("consistency", turn)}${sentenceMeterMarkup("asr", turn)}</div>`;
+}
+
+function turnIsWeak(turn) {
+  const consistency = scoreNumber(turn?.consistency);
+  const asr = scoreNumber(turn?.asr_confidence);
+  return (consistency != null && consistency < 0.6) || (asr != null && asr < 0.55);
+}
+
+function paintTurnMeters(article, turn) {
+  const host = article?.querySelector('[data-role="sentence-meters"]');
+  if (!host || !turn) return;
+  host.outerHTML = sentenceMetersMarkup(turn);
+  article.classList.toggle("is-weak", turnIsWeak(turn));
+}
+
 function renderCallDetail(call, callId) {
   call.speaker_names = speakerNamesFromCall(call);
   applyExtensionSpeakerNames(call);
@@ -718,7 +863,10 @@ function renderCallDetail(call, callId) {
       if (!text) continue;
       const last = turns[turns.length - 1];
       const isFinal = !!seg.final;
-      const loose = Array.isArray(seg.loose) ? seg.loose : [];
+      const reviewed = seg.source === "correction";
+      const loose = reviewed || !Array.isArray(seg.loose) ? [] : seg.loose;
+      const reviewedText = reviewed ? text : "";
+      const scores = turnScoreFields(seg);
       const gap =
         last && seg.t0 != null && last.t1 != null
           ? Number(seg.t0) - Number(last.t1)
@@ -739,29 +887,60 @@ function renderCallDetail(call, callId) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.reviewedText = reviewedText;
+          mergeTurnScores(last, scores, { replace: true });
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
           last.t1 = seg.t1 ?? last.t1;
           last.loose = mergeLoose(last.loose, loose);
+          last.reviewedText = [last.reviewedText, reviewedText].filter(Boolean).join(" ");
+          mergeTurnScores(last, scores);
         } else if (isFinal && !last.final) {
           last.text = text;
           last.final = true;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.reviewedText = reviewedText;
+          mergeTurnScores(last, scores, { replace: true });
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText, ...scores });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText, ...scores });
       }
+    }
+    for (const turn of turns) {
+      const reviewedText = String(turn.reviewedText || "");
+      if (!reviewedText || !Array.isArray(turn.loose)) continue;
+      turn.loose = turn.loose.filter((mark) => {
+        const token = String(typeof mark === "string" ? mark : mark?.text || "").trim();
+        return token && !reviewedText.includes(token);
+      });
     }
     const shownTurns = splitLongTurns(turns);
     activeCallDetail = { ...call, _turns: shownTurns };
     stopTurnPlayback();
-    callDetailSpeakers.innerHTML = shownTurns
-      .map(
-        (t, index) => `
-        <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
+    const order = shownTurns.map((_, index) => index);
+    if (weakSentencesFirst) {
+      order.sort((left, right) => {
+        const weakDelta = Number(turnIsWeak(shownTurns[right])) - Number(turnIsWeak(shownTurns[left]));
+        if (weakDelta) return weakDelta;
+        const leftScore = Math.min(
+          scoreNumber(shownTurns[left].consistency) ?? 1,
+          scoreNumber(shownTurns[left].asr_confidence) ?? 1
+        );
+        const rightScore = Math.min(
+          scoreNumber(shownTurns[right].consistency) ?? 1,
+          scoreNumber(shownTurns[right].asr_confidence) ?? 1
+        );
+        return leftScore - rightScore;
+      });
+    }
+    callDetailSpeakers.innerHTML = order
+      .map((index) => {
+        const t = shownTurns[index];
+        return `
+        <article class="speaker-turn ${t.speaker}${turnIsWeak(t) ? " is-weak" : ""}" tabindex="-1" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who-row">
             <div class="who">${speakerLabel(t.speaker, call.speaker_names)}${t.t0 != null ? ` · ${Number(t.t0).toFixed(1)}s` : ""} · לחיצה לתיקון</div>
             <div class="turn-play-group">
@@ -772,8 +951,9 @@ function renderCallDetail(call, callId) {
           </div>
           ${turnSeekMarkup(t)}
           <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
-        </article>`
-      )
+          ${sentenceMetersMarkup(t)}
+        </article>`;
+      })
       .join("");
   } else {
     const text =
@@ -934,6 +1114,7 @@ function splitLongTurn(turn) {
         const token = typeof mark === "string" ? mark : mark?.text;
         return token && chunk.includes(String(token));
       }),
+      ...asrFromChunk(turn, chunk),
     };
     cursor = piece.t1;
     return piece;
@@ -1434,6 +1615,7 @@ function beginTurnEdit(article) {
       </div>
     </div>
     ${turnSeekMarkup(turn)}
+    ${sentenceMetersMarkup(turn)}
     <div class="turn-edit">
       ${
         Array.isArray(turn.loose) && turn.loose.length
@@ -1503,6 +1685,43 @@ function beginTurnEdit(article) {
     stopTurnPlayback();
     renderCallDetail(activeCallDetail, activeCallDetailId);
   });
+  const draftField = article.querySelector("textarea");
+  const refreshDraftScores = () => {
+    if (!activeCallDetailId || !draftField) return;
+    const token = ++draftScoreToken;
+    const payload = {
+      text: draftField.value || "",
+      speaker: selectedSpeaker(),
+      t0: Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0),
+      t1: Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || turn.t0 || 0),
+    };
+    apiFetch(`/api/calls/${encodeURIComponent(activeCallDetailId)}/sentence-scores`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(await res.text());
+        return res.json();
+      })
+      .then((scores) => {
+        if (token !== draftScoreToken || !article.classList.contains("editing")) return;
+        const next = {
+          ...turn,
+          consistency: scores.consistency,
+          asr_confidence: scores.asr_manual ? turn.asr_confidence : scores.asr_confidence,
+          asr_confidence_mean: scores.asr_manual ? turn.asr_confidence_mean : scores.asr_confidence_mean,
+          asr_manual: Boolean(scores.asr_manual),
+        };
+        paintTurnMeters(article, next);
+      })
+      .catch(() => {});
+  };
+  draftField?.addEventListener("input", () => {
+    clearTimeout(draftScoreTimer);
+    draftScoreTimer = setTimeout(refreshDraftScores, 380);
+  });
+  refreshDraftScores();
   const saveTurn = async (silence) => {
     const edited = silence ? "" : article.querySelector("textarea")?.value || "";
     const speaker = article.querySelector('[data-role="speaker"]')?.value || turn.speaker;
@@ -1510,8 +1729,12 @@ function beginTurnEdit(article) {
     const editedT1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || editedT0);
     const windowed = correctionWindow(turn, edited, silence);
     const text = windowed.text;
-    const t0 = turn.parentKey ? windowed.t0 : editedT0;
-    const t1 = turn.parentKey ? windowed.t1 : editedT1;
+    const t0 = turn.parentKey ? windowed.t0 : silence ? Number(turn.t0 || 0) : editedT0;
+    const t1 = turn.parentKey
+      ? windowed.t1
+      : silence
+        ? Number(turn.t1 || turn.t0 || 0)
+        : editedT1;
     const drop = windowed.silence;
     const btn = article.querySelector(silence ? '[data-role="silence"]' : '[data-role="save"]');
     if (btn) btn.disabled = true;
@@ -1824,6 +2047,18 @@ callDetailSpeakers?.addEventListener("click", (e) => {
     swapTurnSpeaker(swapBtn.closest("article.speaker-turn"));
     return;
   }
+  const meterBtn = e.target.closest?.('[data-role="sentence-meter"]');
+  if (meterBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const article = meterBtn.closest("article.speaker-turn");
+    if (!article) return;
+    callDetailSpeakers.querySelectorAll(".is-meter-focus").forEach((node) => node.classList.remove("is-meter-focus"));
+    article.classList.add("is-meter-focus");
+    article.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    article.focus?.();
+    return;
+  }
   const playBtn = e.target.closest?.('[data-role="play"], [data-role="play-to-end"]');
   if (playBtn) {
     e.preventDefault();
@@ -1870,9 +2105,13 @@ async function retranscribeActiveCall() {
         const progRes = await apiFetch(
           `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe/progress`
         );
+        if (stopPoll) break;
         if (progRes.ok) {
           const prog = await progRes.json();
-          if (prog?.status && prog.status !== "idle") {
+          if (stopPoll) break;
+          // The POST handler owns the finished/error line. A late poll of
+          // status=done used to paint the spinner back on at 100%.
+          if (prog?.status === "running") {
             renderRetranscribeProgress(
               prog.percent ?? 0,
               prog.message || "מתמלל מחדש…"
@@ -1885,6 +2124,7 @@ async function retranscribeActiveCall() {
       await new Promise((resolve) => setTimeout(resolve, 450));
     }
   })();
+  let doneMessage = "";
   try {
     const res = await apiFetch(
       `/api/calls/${encodeURIComponent(activeCallDetailId)}/retranscribe`,
@@ -1909,20 +2149,16 @@ async function retranscribeActiveCall() {
       },
       activeCallDetailId
     );
-    if (callDetailRetranscribeStatus) {
-      const ms = result.processing_ms != null ? ` · ${Math.round(result.processing_ms)}ms` : "";
-      callDetailRetranscribeStatus.textContent = `תמלול מחדש הושלם${ms}`;
-    }
+    const ms = result.processing_ms != null ? ` · ${Math.round(result.processing_ms)}ms` : "";
+    doneMessage = `תמלול מחדש הושלם${ms}`;
   } catch (err) {
-    if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = apiDetailText(
-        err?.message,
-        "תמלול מחדש נכשל — נסה שוב."
-      );
-    }
+    doneMessage = apiDetailText(err?.message, "תמלול מחדש נכשל — נסה שוב.");
   } finally {
     stopPoll = true;
     await poll;
+    if (callDetailRetranscribeStatus && doneMessage) {
+      callDetailRetranscribeStatus.textContent = doneMessage;
+    }
     retranscribeBtn.disabled = false;
     if (compareElevenBtn) compareElevenBtn.disabled = false;
   }
@@ -1972,6 +2208,58 @@ function customerLabel(call) {
   const company = String((call && call.customer_company) || "").trim();
   if (name && company && company !== name) return `${name} · ${company}`;
   return name;
+}
+
+function usablePartyName(value) {
+  const name = String(value || "").trim();
+  if (!name || looksLikeAsrGarbageName(name)) return "";
+  return name;
+}
+
+function callCustomerName(call) {
+  return usablePartyName(call && call.customer_company);
+}
+
+function callContactName(call) {
+  const contact = usablePartyName(call && call.customer_name);
+  const customer = callCustomerName(call);
+  if (!contact || contact === customer) return "";
+  return contact;
+}
+
+function callSortCustomerName(call) {
+  return (
+    callCustomerName(call) ||
+    callContactName(call) ||
+    usablePartyName(call && call.customer_name) ||
+    externalPhone(call) ||
+    "לקוח לא מזוהה"
+  );
+}
+
+function callIdentityHtml(call) {
+  const customer = callCustomerName(call);
+  const contact = callContactName(call);
+  const phone = externalPhone(call);
+  const heading = customer || contact || partyLabel(call);
+  const showContact = Boolean(customer && contact);
+  const showPhone = Boolean(phone && heading !== phone);
+  return `
+      <div class="call-card-identity">
+        <strong class="call-card-customer">${escapeHtml(heading)}</strong>
+        ${showContact ? `<span class="call-card-contact">איש קשר: ${escapeHtml(contact)}</span>` : ""}
+        ${showPhone ? `<span class="call-card-phone">${escapeHtml(phone)}</span>` : ""}
+      </div>`;
+}
+
+function callsSortMode() {
+  const select = document.getElementById("callsSort");
+  const value = String((select && select.value) || "time");
+  return value === "customer" ? "customer" : "time";
+}
+
+function compareHebrew(a, b) {
+  return String(a || "").localeCompare(String(b || ""), "he", { sensitivity: "base" });
 }
 
 function extensionFromChannel(channel) {
@@ -2294,10 +2582,10 @@ function renderCallCard(c) {
   })();
   return `
     <article class="card call-card" data-call-id="${escapeHtml(id)}" tabindex="0" role="button">
+      ${callIdentityHtml(c)}
       <div class="card-meta">
         <span>${escapeHtml(timeOnly)}</span>
         <span>${escapeHtml(extensionLabel(c))}</span>
-        <span>${escapeHtml(partyLabel(c))}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
         ${preview.badge}
       </div>
@@ -2313,29 +2601,41 @@ function renderCalls(items) {
     callsResults.innerHTML = `<p class="card">לא נמצאו שיחות.</p>`;
     return;
   }
+  const sortMode = callsSortMode();
   const groups = new Map();
   for (const c of items) {
-    const key = callDayKey(c.started_at) || "unknown";
+    const key =
+      sortMode === "customer"
+        ? callSortCustomerName(c)
+        : callDayKey(c.started_at) || "unknown";
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(c);
   }
   const saved = loadDayOpenState();
-  const ordered = [...groups.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+  const ordered = [...groups.entries()].sort((a, b) =>
+    sortMode === "customer" ? compareHebrew(a[0], b[0]) : b[0].localeCompare(a[0])
+  );
   callsResults.innerHTML = ordered
-    .map(([dayKey, calls]) => {
-      const open = isDayGroupOpen(dayKey, saved);
-      const label = formatDayHeading(dayKey);
+    .map(([groupKey, calls]) => {
+      const byCustomer = sortMode === "customer";
+      const open = byCustomer ? true : isDayGroupOpen(groupKey, saved);
+      const label = byCustomer ? groupKey : formatDayHeading(groupKey);
+      const sortedCalls = byCustomer
+        ? [...calls].sort((a, b) =>
+            String(b.started_at || "").localeCompare(String(a.started_at || ""))
+          )
+        : calls;
       return `
-    <section class="calls-day-group${open ? "" : " is-collapsed"}" data-day-key="${escapeHtml(dayKey)}">
+    <section class="calls-day-group${open ? "" : " is-collapsed"}" data-day-key="${escapeHtml(groupKey)}" data-group-kind="${byCustomer ? "customer" : "day"}">
       <button type="button" class="calls-day-toggle" data-day-toggle aria-expanded="${open ? "true" : "false"}">
         <span class="day-label">
           <span>${escapeHtml(label)}</span>
-          <span class="day-count">${calls.length} שיחות</span>
+          <span class="day-count">${sortedCalls.length} שיחות</span>
         </span>
         <span class="day-chevron" aria-hidden="true">${open ? "▾" : "▸"}</span>
       </button>
       <div class="calls-day-list" ${open ? "" : "hidden"}>
-        ${calls.map(renderCallCard).join("")}
+        ${sortedCalls.map(renderCallCard).join("")}
       </div>
     </section>`;
     })
@@ -2353,9 +2653,11 @@ function toggleCallsDayGroup(btn) {
   if (chevron) chevron.textContent = willOpen ? "▾" : "▸";
   const list = group.querySelector(".calls-day-list");
   if (list) list.hidden = !willOpen;
-  const saved = loadDayOpenState();
-  saved[dayKey] = willOpen;
-  saveDayOpenState(saved);
+  if (group.dataset.groupKind !== "customer") {
+    const saved = loadDayOpenState();
+    saved[dayKey] = willOpen;
+    saveDayOpenState(saved);
+  }
 }
 
 function renderCustomers(items) {
@@ -2419,6 +2721,7 @@ function renderLexicon(items) {
 
 async function searchCalls(form) {
   const params = new URLSearchParams(new FormData(form || document.getElementById("callsSearch")));
+  params.delete("sort");
   const res = await apiFetch(`/api/admin/calls?${params.toString()}`);
   const data = await res.json();
   renderCalls(data.items || []);
@@ -2483,10 +2786,10 @@ function liveCallCardHtml(call) {
       : `<span class="badge pos">חיה</span>`;
   return `
     <article class="card call-card call-card-live" data-call-id="${escapeHtml(id)}" data-live="1" tabindex="0" role="button">
+      ${callIdentityHtml(call)}
       <div class="card-meta">
         <span>${escapeHtml(timeOnly)}</span>
         <span>${escapeHtml(extensionLabel(call))}</span>
-        <span>${escapeHtml(partyLabel(call))}</span>
         ${badge}
       </div>
       <h3>${status === "ended" ? "שיחה שהסתיימה — נשמרת…" : "שיחה חיה עכשיו"}</h3>
@@ -2495,24 +2798,34 @@ function liveCallCardHtml(call) {
     </article>`;
 }
 
-function ensureTodayCallsList() {
+function openCallsGroup(group) {
+  if (!group) return null;
+  const list = group.querySelector(".calls-day-list");
+  if (list) list.hidden = false;
+  group.classList.remove("is-collapsed");
+  const toggle = group.querySelector("[data-day-toggle]");
+  if (toggle) toggle.setAttribute("aria-expanded", "true");
+  const chevron = group.querySelector(".day-chevron");
+  if (chevron) chevron.textContent = "▾";
+  return list;
+}
+
+function findCallsGroup(key) {
   if (!callsResults) return null;
-  const today = todayDayKey();
-  let group = callsResults.querySelector(`.calls-day-group[data-day-key="${today}"]`);
-  if (group) {
-    const list = group.querySelector(".calls-day-list");
-    if (list) list.hidden = false;
-    group.classList.remove("is-collapsed");
-    return list;
-  }
-  // Empty / filtered list — create today's open group at the top.
+  return [...callsResults.querySelectorAll(".calls-day-group")].find(
+    (group) => (group.dataset.dayKey || "") === key
+  ) || null;
+}
+
+function makeCallsGroup(key, label, kind) {
   const section = document.createElement("section");
   section.className = "calls-day-group";
-  section.dataset.dayKey = today;
+  section.dataset.dayKey = key;
+  section.dataset.groupKind = kind;
   section.innerHTML = `
     <button type="button" class="calls-day-toggle" data-day-toggle aria-expanded="true">
       <span class="day-label">
-        <span>${escapeHtml(formatDayHeading(today))}</span>
+        <span>${escapeHtml(label)}</span>
         <span class="day-count">שיחות חיות</span>
       </span>
       <span class="day-chevron" aria-hidden="true">▾</span>
@@ -2520,8 +2833,35 @@ function ensureTodayCallsList() {
     <div class="calls-day-list"></div>`;
   const empty = callsResults.querySelector("p.card");
   if (empty) empty.remove();
+  return section;
+}
+
+function ensureTodayCallsList() {
+  if (!callsResults) return null;
+  const today = todayDayKey();
+  const group = findCallsGroup(today);
+  if (group) return openCallsGroup(group);
+  // Empty / filtered list — create today's open group at the top.
+  const section = makeCallsGroup(today, formatDayHeading(today), "day");
   callsResults.prepend(section);
   return section.querySelector(".calls-day-list");
+}
+
+function ensureCustomerCallsList(call) {
+  if (!callsResults) return null;
+  const key = callSortCustomerName(call);
+  const group = findCallsGroup(key);
+  if (group) return openCallsGroup(group);
+  const section = makeCallsGroup(key, key, "customer");
+  const groups = [...callsResults.querySelectorAll(".calls-day-group")];
+  const before = groups.find((item) => compareHebrew(key, item.dataset.dayKey || "") < 0);
+  if (before) callsResults.insertBefore(section, before);
+  else callsResults.append(section);
+  return section.querySelector(".calls-day-list");
+}
+
+function ensureLiveCallsList(call) {
+  return callsSortMode() === "customer" ? ensureCustomerCallsList(call) : ensureTodayCallsList();
 }
 
 function upsertLiveCallCard(call) {
@@ -2529,12 +2869,27 @@ function upsertLiveCallCard(call) {
   const id = call.call_id || call.id || "";
   if (!id) return;
   liveCallsById[id] = call;
-  const list = ensureTodayCallsList();
+  const list = ensureLiveCallsList(call);
   if (!list) return;
   const html = liveCallCardHtml(call);
-  const existing = list.querySelector(`[data-call-id="${CSS.escape(id)}"]`);
+  const existing = callsResults.querySelector(
+    `[data-call-id="${CSS.escape(id)}"][data-live="1"]`
+  );
   if (existing) {
-    existing.outerHTML = html;
+    const previousGroup = existing.closest(".calls-day-group");
+    if (existing.parentElement === list) {
+      existing.outerHTML = html;
+    } else {
+      existing.remove();
+      list.insertAdjacentHTML("afterbegin", html);
+      if (
+        previousGroup &&
+        previousGroup.dataset.groupKind === "customer" &&
+        !previousGroup.querySelector(".call-card")
+      ) {
+        previousGroup.remove();
+      }
+    }
   } else {
     list.insertAdjacentHTML("afterbegin", html);
   }
@@ -2546,7 +2901,15 @@ function removeLiveCallCard(callId) {
   const card = callsResults.querySelector(
     `[data-call-id="${CSS.escape(callId)}"][data-live="1"]`
   );
+  const group = card?.closest(".calls-day-group");
   card?.remove();
+  if (
+    group &&
+    group.dataset.groupKind === "customer" &&
+    !group.querySelector(".call-card")
+  ) {
+    group.remove();
+  }
 }
 
 function handleAdminLiveMessage(msg) {
@@ -2555,6 +2918,13 @@ function handleAdminLiveMessage(msg) {
     const live = (msg.calls || []).filter(
       (c) => c.status === "live" || c.status === "starting"
     );
+    const liveIds = new Set(
+      live.map((call) => String(call.call_id || call.id || "")).filter(Boolean)
+    );
+    for (const card of [...document.querySelectorAll("#callsResults .call-card-live")]) {
+      const id = card.dataset.callId || "";
+      if (id && !liveIds.has(id)) removeLiveCallCard(id);
+    }
     for (const call of live) upsertLiveCallCard(call);
     setAdminLiveStatus(
       live.length ? `${live.length} שיחות חיות` : "ממתין לשיחות",
@@ -2635,17 +3005,20 @@ async function connectAdminLiveWs() {
     adminLiveWs?.close();
   } catch (_) {}
   let opened = false;
-  adminLiveWs = new WebSocket(url);
-  adminLiveWs.addEventListener("open", () => {
+  const socket = new WebSocket(url);
+  adminLiveWs = socket;
+  socket.addEventListener("open", () => {
+    if (adminLiveWs !== socket) return;
     opened = true;
     adminLiveRetryMs = 1500;
     adminLiveAuthFailed = false;
     setAdminLiveStatus("ממתין לשיחות", "live");
     try {
-      adminLiveWs.send(JSON.stringify({ type: "ping" }));
+      socket.send(JSON.stringify({ type: "ping" }));
     } catch (_) {}
   });
-  adminLiveWs.addEventListener("message", (ev) => {
+  socket.addEventListener("message", (ev) => {
+    if (adminLiveWs !== socket) return;
     let msg;
     try {
       msg = JSON.parse(ev.data);
@@ -2654,10 +3027,11 @@ async function connectAdminLiveWs() {
     }
     handleAdminLiveMessage(msg);
   });
-  adminLiveWs.addEventListener("close", async (ev) => {
-    if (adminLiveAuthFailed) return;
+  socket.addEventListener("close", async (ev) => {
+    if (adminLiveWs !== socket || adminLiveAuthFailed) return;
     if (ev.code === 4401 || !opened) {
       const again = await refreshSession();
+      if (adminLiveWs !== socket) return;
       if (!again.ok) {
         markAdminLiveAuthFailed();
         return;
@@ -2667,9 +3041,10 @@ async function connectAdminLiveWs() {
     scheduleAdminLiveReconnect(adminLiveRetryMs);
     adminLiveRetryMs = Math.min(adminLiveRetryMs * 1.6, 10000);
   });
-  adminLiveWs.addEventListener("error", () => {
+  socket.addEventListener("error", () => {
+    if (adminLiveWs !== socket) return;
     try {
-      adminLiveWs.close();
+      socket.close();
     } catch (_) {}
   });
 }
@@ -4053,14 +4428,22 @@ callIntakeBtn?.addEventListener("click", async () => {
   }
 });
 
+let restartPollInFlight = false;
+
 async function refreshServerRestart() {
-  if (!isAdmin() || restartWait || !serverRestartBtn) return;
+  if (!isAdmin() || restartWait || !serverRestartBtn || restartPollInFlight) return;
+  restartPollInFlight = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
   try {
-    const res = await apiFetch("/api/admin/server/restart");
+    const res = await apiFetch("/api/admin/server/restart", { signal: ctrl.signal });
     if (!res.ok) return;
     paintServerRestart(await res.json());
   } catch (_) {
-    /* login redirect or a restart already dropping the socket */
+    /* login redirect, a slow archive check, or a restart already dropping the socket */
+  } finally {
+    clearTimeout(timer);
+    restartPollInFlight = false;
   }
 }
 
@@ -4179,6 +4562,9 @@ document.getElementById("savePbxBtn").addEventListener("click", () => {
 document.getElementById("callsSearch").addEventListener("submit", (e) => {
   e.preventDefault();
   searchCalls(e.target);
+});
+document.getElementById("callsSort")?.addEventListener("change", () => {
+  searchCalls(document.getElementById("callsSearch"));
 });
 document.getElementById("customersSearch").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -4465,6 +4851,13 @@ contextMarksBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
   markActiveCallContext();
+});
+weakSentencesBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  weakSentencesFirst = !weakSentencesFirst;
+  weakSentencesBtn.setAttribute("aria-pressed", weakSentencesFirst ? "true" : "false");
+  if (activeCallDetail) renderCallDetail(activeCallDetail, activeCallDetailId);
 });
 trainEvalBtn?.addEventListener("click", (ev) => {
   ev.preventDefault();
@@ -4966,6 +5359,7 @@ async function loadStorage() {
           .join("")
       : `<p class="live-empty">לא נמצאו Volumes.</p>`;
   }
+  renderMigrateProgress(data.migrate);
   if (data.migrate?.running) startStorageMigratePolling();
 }
 
@@ -5002,21 +5396,45 @@ async function registerVolumePath(mountPath, makeDefault) {
 }
 
 function renderMigrateProgress(p) {
-  const el = document.getElementById("storageMigrateStatus");
-  if (!el) return;
-  if (!p) {
-    el.textContent = "";
+  const box = document.getElementById("storageMigrateProgress");
+  const status = document.getElementById("storageMigrateStatus");
+  const count = document.getElementById("storageMigrateCount");
+  const bar = document.getElementById("storageMigrateBar");
+  const fill = document.getElementById("storageMigrateFill");
+  const title = document.getElementById("storageMigrateTitle");
+  const btn = document.getElementById("storageMigrateBtn");
+  if (!box || !status) return;
+  const done = Number(p?.done || 0);
+  const failed = Number(p?.failed || 0);
+  const total = Number(p?.total || 0);
+  const finished = done + failed;
+  const running = !!p?.running;
+  const show = running || finished > 0 || !!p?.error;
+  box.hidden = !show;
+  if (btn) btn.disabled = running;
+  if (!show) {
+    status.textContent = "";
     return;
   }
-  if (p.running) {
-    el.textContent = `מעביר… ${p.done || 0}/${p.total || 0}${p.current ? ` · ${p.current}` : ""}${
-      p.failed ? ` · כשלונות: ${p.failed}` : ""
-    }`;
+  const percent = total > 0 ? Math.min(100, Math.round((finished / total) * 100)) : running ? 0 : finished ? 100 : 0;
+  if (count) count.textContent = total > 0 ? `${finished} / ${total}` : running ? "סופר שיחות…" : `${finished}`;
+  if (title) title.textContent = running ? "מעביר שיחות לאחסון המרוחק" : p?.error ? "ההעברה נעצרה" : "ההעברה הסתיימה";
+  if (bar) {
+    bar.setAttribute("aria-valuenow", String(percent));
+    bar.setAttribute("aria-valuetext", total > 0 ? `${finished} מתוך ${total}` : `${percent}%`);
+  }
+  if (fill) fill.style.width = `${percent}%`;
+  if (running) {
+    status.textContent = total
+      ? `${percent}% · הועברו ${done}${failed ? ` · נכשלו ${failed}` : ""}${p.current ? ` · עכשיו ${p.current}` : ""}`
+      : "מכין את רשימת השיחות להעברה…";
     return;
   }
-  if ((p.done || 0) + (p.failed || 0) > 0) {
-    el.textContent = `הסתיים: הועברו ${p.done || 0}, נכשלו ${p.failed || 0}.`;
+  if (p?.error) {
+    status.textContent = `ההעברה נכשלה: ${p.error}`;
+    return;
   }
+  status.textContent = `הועברו ${done}, נכשלו ${failed}, מתוך ${total || finished}.`;
 }
 
 function startStorageMigratePolling() {
@@ -5126,6 +5544,9 @@ document.getElementById("storageNfsForm")?.addEventListener("submit", async (ev)
 document.getElementById("storageMigrateBtn")?.addEventListener("click", async () => {
   if (!isAdmin()) return;
   const msg = document.getElementById("storageMsg");
+  const btn = document.getElementById("storageMigrateBtn");
+  if (btn) btn.disabled = true;
+  renderMigrateProgress({ running: true, done: 0, failed: 0, total: 0, current: "" });
   const res = await apiFetch("/api/admin/storage/migrate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -5133,11 +5554,13 @@ document.getElementById("storageMigrateBtn")?.addEventListener("click", async ()
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (btn) btn.disabled = false;
+    renderMigrateProgress(null);
     if (msg) msg.textContent = data.detail || "התחלת העברה נכשלה.";
     return;
   }
   if (msg) msg.textContent = "העברה התחילה…";
-  renderMigrateProgress(data.migrate);
+  renderMigrateProgress(data.migrate || { running: true, done: 0, failed: 0, total: 0 });
   startStorageMigratePolling();
 });
 

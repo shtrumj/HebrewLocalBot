@@ -176,3 +176,75 @@ def test_archive_stays_local_when_nas_offline(tmp_path: Path, monkeypatch):
     assert out.get("reason") == "default_offline_keep_local"
     assert src.is_dir()
     assert (src / "mixed.wav").exists()
+
+
+def test_remount_restores_default_root(tmp_path: Path, monkeypatch):
+    db = _prep_db(tmp_path, monkeypatch)
+    missing = tmp_path / "nas-share"
+    missing.mkdir()
+    register_target(
+        name="PBX_CALL",
+        kind="smb",
+        mount_path=str(missing),
+        share_url="//15.12.0.13/PBX_CALL",
+        make_default=True,
+        path=db,
+    )
+    missing.rmdir()
+
+    def fake_remount(target, path=None):
+        missing.mkdir()
+        return True
+
+    monkeypatch.setattr("server.storage._remount_smb", fake_remount)
+    monkeypatch.setattr("server.storage.REMOUNT_INTERVAL_S", 0)
+    from server.storage import remount_default_if_needed
+
+    assert remount_default_if_needed(db) is True
+    assert get_default_root(db) == missing.resolve()
+
+
+def test_migrate_all_reports_progress(tmp_path: Path, monkeypatch):
+    db = _prep_db(tmp_path, monkeypatch)
+    dest_root = tmp_path / "archive"
+    dest_root.mkdir()
+    ids = ["call-a", "call-b"]
+    for cid in ids:
+        src = catalog_dir(cid)
+        (src / "mixed.wav").write_bytes(b"RIFF")
+        save_segments(cid, [{"speaker": "agent", "text": "שלום", "t0": 0, "t1": 1}])
+        with connect(db) as conn:
+            conn.execute(
+                """
+                INSERT INTO calls(
+                  id, started_at, ended_at, extension, source_phone, channel, uniqueid,
+                  share_uuid, subject, transcript, summary, vibe_score, vibe_label,
+                  language, tags, created_at, speakers_json, audio_json, storage_path
+                ) VALUES (?, 't', 't', '', '', '', '', '', '', '', '', 0, '', 'he', '[]', 't', '[]', '{}', '')
+                """,
+                (cid,),
+            )
+
+    from server.storage import migrate_all, migrate_progress
+
+    result = migrate_all(dest_root, path=db)
+    assert result["running"] is False
+    assert result["done"] == 2
+    assert result["failed"] == 0
+    assert result["total"] == 2
+    assert result["percent"] == 100
+    assert migrate_progress()["percent"] == 100
+    for cid in ids:
+        assert (dest_root / cid).is_dir()
+        assert not (tmp_path / "staging" / cid).exists()
+
+
+def test_migrate_refuses_local_staging(tmp_path: Path, monkeypatch):
+    _prep_db(tmp_path, monkeypatch)
+    from server.storage import prepare_migrate_dest
+
+    try:
+        prepare_migrate_dest(tmp_path / "staging")
+        raise AssertionError("staging destination should be rejected")
+    except ValueError as exc:
+        assert "מרוחק" in str(exc)

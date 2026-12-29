@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=64" />
+    <link rel="stylesheet" href="/static/admin.css?v=67" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -128,6 +128,13 @@
           <input name="subject" type="search" placeholder="נושא" />
           <input name="phone" type="search" placeholder="טלפון חיצוני" />
           <input name="extension" type="search" placeholder="שלוחה" />
+          <label class="date-field">
+            מיון
+            <select name="sort" id="callsSort" aria-label="מיון שיחות">
+              <option value="time">לפי זמן</option>
+              <option value="customer">לפי שם לקוח</option>
+            </select>
+          </label>
           <button class="primary-btn" type="submit">חפש</button>
         </form>
         <div id="callsResults" class="results"></div>
@@ -293,7 +300,24 @@
           </div>
           <button id="storageMigrateBtn" class="primary-btn admin-write" type="button">העבר נתונים קיימים</button>
         </header>
-        <p id="storageMigrateStatus" class="call-dialog-meta" aria-live="polite"></p>
+        <div id="storageMigrateProgress" class="storage-migrate-progress" hidden>
+          <div class="train-progress-head">
+            <strong id="storageMigrateTitle">העברת שיחות</strong>
+            <span id="storageMigrateCount">0 / 0</span>
+          </div>
+          <div
+            id="storageMigrateBar"
+            class="train-progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            aria-labelledby="storageMigrateTitle"
+          >
+            <div id="storageMigrateFill" class="train-progress-fill" style="width:0%"></div>
+          </div>
+          <p id="storageMigrateStatus" class="train-progress-meta" aria-live="polite"></p>
+        </div>
       </section>
 
       <section id="panel-users" class="panel" role="tabpanel" hidden data-admin-only>
@@ -333,6 +357,7 @@
             <button id="compareElevenBtn" class="ghost-btn admin-write" type="button">השווה ל-ElevenLabs</button>
             <button id="summarizeCallBtn" class="ghost-btn admin-write" type="button" title="סיכום 3 שורות · Qwen4 (OpenRouter)">סכם (Qwen)</button>
             <button id="contextMarksBtn" class="ghost-btn admin-write" type="button">בדוק קונטקסט</button>
+            <button id="weakSentencesBtn" class="ghost-btn" type="button" aria-pressed="false" title="הצג קודם משפטים עם קונסיסטנטיות או ודאות נמוכה">משפטים חלשים קודם</button>
             <button id="trainEvalBtn" class="ghost-btn admin-write" type="button" aria-pressed="false">לבדיקה אחרי אימון</button>
             <button id="goldStandardBtn" class="ghost-btn admin-write" type="button" aria-pressed="false" title="התמלול המתוקן נשמר. אימון חדש לא ידרוס אותו ויימדד מולו.">סמן כתקן זהב</button>
             <button id="tikaContactBtn" class="ghost-btn admin-write" type="button" title="שאילתת איש קשר בטיקה לפי מספר הטלפון">איש קשר מטיקה</button>
@@ -416,7 +441,7 @@
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=98" type="module"></script>
+    <script src="/static/admin.js?v=108" type="module"></script>
     <script src="/static/system-status.js?v=1" type="module"></script>
   </body>
 </html>

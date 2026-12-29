@@ -24,6 +24,18 @@ STAGING_ROOT = ROOT / "data" / "voice_catalog"
 MOUNTS_ROOT = ROOT / "data" / "mounts"
 VOLUMES_ROOT = Path("/Volumes")
 
+_remount_lock = threading.Lock()
+_remount_state: dict[str, Any] = {
+    "running": False,
+    "last_attempt": 0.0,
+    "last_warning": 0.0,
+    "last_error": "",
+}
+_watch_started = False
+REMOUNT_INTERVAL_S = 30.0
+WARNING_INTERVAL_S = 60.0
+SECRETS_PATH = ROOT / "data" / "storage_secrets.json"
+
 _migrate_lock = threading.Lock()
 _migrate_state: dict[str, Any] = {
     "running": False,
@@ -33,6 +45,8 @@ _migrate_state: dict[str, Any] = {
     "current": "",
     "error": "",
     "target_id": "",
+    "percent": 0,
+    "owner": "",
 }
 
 
@@ -223,11 +237,22 @@ def get_default_root(path: Path | None = None) -> Path:
             pass
         if root.is_dir() and _writable_dir(root):
             return root
-        logger.warning(
-            "default storage %s unavailable — using local staging until it is online",
-            root,
-        )
+        request_default_remount(path)
+        _warn_storage_offline(root)
     return staging
+
+
+def _warn_storage_offline(root: Path) -> None:
+    import time
+
+    now = time.time()
+    if now - float(_remount_state.get("last_warning") or 0.0) < WARNING_INTERVAL_S:
+        return
+    _remount_state["last_warning"] = now
+    logger.warning(
+        "default storage %s unavailable — using local staging until it is online",
+        root,
+    )
 
 
 def set_default_target(target_id: str, path: Path | None = None) -> dict[str, Any]:
@@ -431,11 +456,13 @@ def mount_smb(
         raise ValueError("host and share required")
     label = _mount_label(mount_name or share_s, share_s)
     share_url = f"//{host_s}/{share_s}"
+    user_raw = (username or "").strip()
+    pwd_raw = password or ""
 
     # 1) Already mounted in Finder /Volumes.
     existing = _existing_volume_candidates(label, share_s, share_s.replace(" ", "-"))
     if existing:
-        return register_target(
+        row = register_target(
             name=label,
             kind="smb",
             mount_path=str(existing[0]),
@@ -443,16 +470,18 @@ def mount_smb(
             make_default=False,
             path=path,
         )
+        _save_smb_secret(str(row.get("id") or ""), user_raw, pwd_raw)
+        return row
 
-    user = quote((username or "").strip(), safe="")
-    pwd = quote(password or "", safe="")
+    user = quote(user_raw, safe="")
+    pwd = quote(pwd_raw, safe="")
     # 2) Ask macOS/Finder to mount (creates /Volumes entry without our mkdir).
     smb_url = f"smb://{user}:{pwd}@{host_s}/{share_s}"
     open_result = _run(["/usr/bin/open", smb_url], timeout=30)
     if open_result.returncode == 0:
         found = _wait_for_volume(label, share_s, share_s.replace(" ", "-"))
         if found and _writable_dir(found):
-            return register_target(
+            row = register_target(
                 name=label,
                 kind="smb",
                 mount_path=str(found),
@@ -460,13 +489,15 @@ def mount_smb(
                 make_default=False,
                 path=path,
             )
+            _save_smb_secret(str(row.get("id") or ""), user_raw, pwd_raw)
+            return row
 
     # 3) Fall back to mount_smbfs into app-owned data/mounts (no /Volumes permission).
     mount_point = _ensure_user_mount_point(label)
     if mount_point.exists() and any(mount_point.iterdir()):
         # Might already be mounted here from a previous attempt.
         if _writable_dir(mount_point):
-            return register_target(
+            row = register_target(
                 name=label,
                 kind="smb",
                 mount_path=str(mount_point),
@@ -474,6 +505,8 @@ def mount_smb(
                 make_default=False,
                 path=path,
             )
+            _save_smb_secret(str(row.get("id") or ""), user_raw, pwd_raw)
+            return row
     uri = f"//{user}:{pwd}@{host_s}/{share_s}"
     try:
         result = _run(["/sbin/mount_smbfs", uri, str(mount_point)])
@@ -491,7 +524,7 @@ def mount_smb(
         raise RuntimeError(err or "חיבור SMB נכשל")
     if not _writable_dir(mount_point):
         raise RuntimeError("השיתוף חובר אך אינו ניתן לכתיבה")
-    return register_target(
+    row = register_target(
         name=label,
         kind="smb",
         mount_path=str(mount_point),
@@ -499,6 +532,8 @@ def mount_smb(
         make_default=False,
         path=path,
     )
+    _save_smb_secret(str(row.get("id") or ""), user_raw, pwd_raw)
+    return row
 
 
 def mount_nfs(
@@ -565,6 +600,242 @@ def mount_nfs(
         make_default=False,
         path=path,
     )
+
+
+def _secrets_file() -> Path:
+    return SECRETS_PATH
+
+
+def _load_secrets() -> dict[str, Any]:
+    path = _secrets_file()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.debug("could not read storage secrets", exc_info=True)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_smb_secret(target_id: str, username: str, password: str) -> None:
+    tid = (target_id or "").strip()
+    if not tid or not (username or password):
+        return
+    data = _load_secrets()
+    data[tid] = {"username": username or "", "password": password or ""}
+    path = _secrets_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _smb_credentials(target: dict[str, Any]) -> tuple[str, str]:
+    env_user = (os.getenv("SMB_USERNAME") or os.getenv("PBX_SMB_USER") or "").strip()
+    env_pass = os.getenv("SMB_PASSWORD") or os.getenv("PBX_SMB_PASSWORD") or ""
+    if env_user or env_pass:
+        return env_user, env_pass
+    saved = _load_secrets().get(str(target.get("id") or ""))
+    if isinstance(saved, dict):
+        return str(saved.get("username") or ""), str(saved.get("password") or "")
+    return "", ""
+
+
+def _smb_share_parts(share_url: str) -> tuple[str, str]:
+    text = (share_url or "").strip()
+    if text.lower().startswith("smb://"):
+        text = text[6:]
+    text = text.lstrip("/")
+    if "@" in text:
+        text = text.split("@", 1)[1]
+    host, _, share = text.partition("/")
+    return host.strip(), share.strip().strip("/")
+
+
+def _applescript_string(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _set_target_mount_path(target_id: str, mount_path: str, path: Path | None = None) -> None:
+    tid = (target_id or "").strip()
+    if not tid or not mount_path:
+        return
+    ensure_storage_tables(path)
+    with connect(path) as conn:
+        conn.execute(
+            "UPDATE storage_targets SET mount_path = ?, updated_at = ? WHERE id = ?",
+            (str(Path(mount_path).resolve()), _now(), tid),
+        )
+
+
+def _drop_readonly_mount(mount: Path) -> None:
+    if not mount.exists():
+        return
+    try:
+        if mount.is_dir() and _writable_dir(mount):
+            return
+    except Exception:
+        pass
+    try:
+        unmount_path(mount)
+    except Exception:
+        logger.debug("could not unmount read-only storage %s", mount, exc_info=True)
+
+
+def _remount_smb(target: dict[str, Any], path: Path | None = None) -> bool:
+    host, share = _smb_share_parts(str(target.get("share_url") or ""))
+    if not host or not share:
+        _remount_state["last_error"] = "smb share url missing"
+        return False
+    username, password = _smb_credentials(target)
+    if not username and not password:
+        _remount_state["last_error"] = "smb credentials missing"
+        logger.warning(
+            "cannot remount %s: no saved SMB username or password",
+            target.get("mount_path") or share,
+        )
+        return False
+
+    label = _mount_label(str(target.get("name") or share), share)
+    wanted = Path(str(target.get("mount_path") or ""))
+    _drop_readonly_mount(wanted)
+
+    user = quote(username, safe="")
+    pwd = quote(password, safe="")
+    url = f"smb://{user}:{pwd}@{host}/{share}"
+    script = f'mount volume "{_applescript_string(url)}"'
+    try:
+        _run(["/usr/bin/osascript", "-e", script], timeout=30)
+    except Exception:
+        logger.debug("osascript remount failed for %s", share, exc_info=True)
+
+    found = _wait_for_volume(label, share, wanted.name, timeout_s=8.0)
+    if found and _writable_dir(found):
+        _set_target_mount_path(str(target.get("id") or ""), str(found), path=path)
+        logger.info("remounted default storage at %s", found)
+        return True
+    if found:
+        _drop_readonly_mount(found)
+
+    mount_point = _ensure_user_mount_point(label)
+    uri = f"//{user}:{pwd}@{host}/{share}"
+    try:
+        result = _run(["/sbin/mount_smbfs", uri, str(mount_point)], timeout=30)
+    except Exception as exc:
+        _remount_state["last_error"] = str(exc)
+        return False
+    if result.returncode != 0 or not _writable_dir(mount_point):
+        _remount_state["last_error"] = (result.stderr or result.stdout or "smb remount failed").strip()
+        _drop_readonly_mount(mount_point)
+        return False
+    _set_target_mount_path(str(target.get("id") or ""), str(mount_point), path=path)
+    logger.info("remounted default storage at %s", mount_point)
+    return True
+
+
+def _remount_nfs(target: dict[str, Any], path: Path | None = None) -> bool:
+    export = str(target.get("share_url") or "").strip()
+    if ":" not in export:
+        _remount_state["last_error"] = "nfs share url missing"
+        return False
+    try:
+        mount_nfs(
+            server_path=export,
+            mount_name=str(target.get("name") or ""),
+            path=path,
+        )
+    except Exception as exc:
+        _remount_state["last_error"] = str(exc)
+        return False
+    root = Path(str(target.get("mount_path") or ""))
+    if root.is_dir() and _writable_dir(root):
+        return True
+    refreshed = get_default_target(path)
+    if refreshed and refreshed.get("mount_path"):
+        mounted = Path(str(refreshed["mount_path"]))
+        return mounted.is_dir() and _writable_dir(mounted)
+    return False
+
+
+def remount_default_if_needed(path: Path | None = None) -> bool:
+    """Remount the default SMB/NFS target when its folder is missing or read-only."""
+    import time
+
+    target = get_default_target(path)
+    if not target:
+        return False
+    kind = str(target.get("kind") or "").strip().lower()
+    if kind not in {"smb", "nfs"}:
+        return False
+    root = Path(str(target.get("mount_path") or ""))
+    if root.is_dir() and _writable_dir(root):
+        return True
+    now = time.time()
+    with _remount_lock:
+        if _remount_state.get("running"):
+            return False
+        if now - float(_remount_state.get("last_attempt") or 0.0) < REMOUNT_INTERVAL_S:
+            return False
+        _remount_state["running"] = True
+        _remount_state["last_attempt"] = now
+    try:
+        if kind == "smb":
+            ok = _remount_smb(target, path=path)
+        else:
+            ok = _remount_nfs(target, path=path)
+        if not ok:
+            logger.warning(
+                "automatic remount of %s failed: %s",
+                target.get("mount_path") or target.get("share_url"),
+                _remount_state.get("last_error") or "still offline",
+            )
+        return ok
+    finally:
+        with _remount_lock:
+            _remount_state["running"] = False
+
+
+def request_default_remount(path: Path | None = None) -> None:
+    """Start a remount in the background. Status polls must not wait for the NAS."""
+    import time
+
+    if time.time() - float(_remount_state.get("last_attempt") or 0.0) < REMOUNT_INTERVAL_S:
+        return
+    if _remount_state.get("running"):
+        return
+
+    def runner() -> None:
+        try:
+            remount_default_if_needed(path)
+        except Exception:
+            logger.exception("background storage remount failed")
+
+    threading.Thread(target=runner, name="storage-remount-once", daemon=True).start()
+
+
+def start_storage_watch() -> None:
+    """Keep trying to remount the default archive while the server is running."""
+    global _watch_started
+    if _watch_started:
+        return
+    _watch_started = True
+
+    def loop() -> None:
+        import time
+
+        while True:
+            try:
+                remount_default_if_needed()
+            except Exception:
+                logger.exception("storage remount watch failed")
+            time.sleep(REMOUNT_INTERVAL_S)
+
+    threading.Thread(target=loop, name="storage-remount-watch", daemon=True).start()
 
 
 def unmount_path(mount_point: Path) -> None:
@@ -667,7 +938,34 @@ def _live_call_ids() -> set[str]:
 
 def migrate_progress() -> dict[str, Any]:
     with _migrate_lock:
-        return dict(_migrate_state)
+        state = dict(_migrate_state)
+    total = int(state.get("total") or 0)
+    finished = int(state.get("done") or 0) + int(state.get("failed") or 0)
+    if total > 0:
+        state["percent"] = min(100, int(round(100 * finished / total)))
+    elif state.get("running"):
+        state["percent"] = 0
+    elif finished:
+        state["percent"] = 100
+    else:
+        state["percent"] = 0
+    return state
+
+
+def prepare_migrate_dest(dest_root: Path | str) -> Path:
+    dest = Path(dest_root)
+    if not dest.is_dir():
+        raise ValueError("יעד ההעברה לא נמצא")
+    if not _writable_dir(dest):
+        raise ValueError("יעד ההעברה אינו ניתן לכתיבה")
+    try:
+        if dest.resolve() == STAGING_ROOT.resolve():
+            raise ValueError("האחסון המרוחק לא זמין. חברו את השיתוף ואז העבירו את השיחות.")
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return dest
 
 
 def migrate_all(
@@ -677,18 +975,16 @@ def migrate_all(
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Move staging call folders to dest_root (skips live calls)."""
-    dest = Path(dest_root)
-    if not dest.is_dir():
-        raise ValueError("destination root missing")
-    if not _writable_dir(dest):
-        raise ValueError("destination not writable")
+    dest = prepare_migrate_dest(dest_root)
 
     with _migrate_lock:
-        if _migrate_state.get("running"):
+        already = bool(_migrate_state.get("running"))
+        if already and _migrate_state.get("owner") == "direct":
             raise RuntimeError("migration already running")
         _migrate_state.update(
             {
                 "running": True,
+                "owner": "direct" if not already else _migrate_state.get("owner") or "direct",
                 "total": 0,
                 "done": 0,
                 "failed": 0,
@@ -698,66 +994,72 @@ def migrate_all(
             }
         )
 
-    live_ids = _live_call_ids()
-    candidates: list[str] = []
-    if STAGING_ROOT.is_dir():
-        for child in sorted(STAGING_ROOT.iterdir()):
-            if not child.is_dir():
-                continue
-            if child.name in live_ids:
-                continue
-            # Skip if already under destination.
-            if dest.resolve() in child.resolve().parents:
-                continue
-            if (dest / child.name).is_dir() and child.resolve() != (dest / child.name).resolve():
-                candidates.append(child.name)
-            elif child.resolve() != (dest / child.name).resolve():
-                candidates.append(child.name)
-
-    # Also migrate DB rows whose storage_path is still staging but folder moved oddly.
-    with connect(path) as conn:
-        rows = conn.execute("SELECT id, storage_path FROM calls").fetchall()
-    for row in rows:
-        cid = str(row["id"])
-        if cid in live_ids or cid in candidates:
-            continue
-        stored = str(row["storage_path"] or "")
-        staging = STAGING_ROOT / safe_call_id(cid)
-        if staging.is_dir() and dest.resolve() not in staging.resolve().parents:
-            if staging.resolve() != (dest / safe_call_id(cid)).resolve():
-                candidates.append(cid)
-
-    # Unique preserve order
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for cid in candidates:
-        if cid not in seen:
-            seen.add(cid)
-            ordered.append(cid)
-
-    with _migrate_lock:
-        _migrate_state["total"] = len(ordered)
-
     failed = 0
     done = 0
-    for cid in ordered:
-        with _migrate_lock:
-            _migrate_state["current"] = cid
-        try:
-            migrate_call_dir(cid, dest, path=path)
-            done += 1
-        except Exception as exc:
-            failed += 1
-            logger.exception("migrate failed for %s: %s", cid, exc)
-        with _migrate_lock:
-            _migrate_state["done"] = done
-            _migrate_state["failed"] = failed
+    try:
+        live_ids = _live_call_ids()
+        candidates: list[str] = []
+        if STAGING_ROOT.is_dir():
+            for child in sorted(STAGING_ROOT.iterdir()):
+                if not child.is_dir():
+                    continue
+                if child.name in live_ids:
+                    continue
+                # Skip if already under destination.
+                if dest.resolve() in child.resolve().parents:
+                    continue
+                if (dest / child.name).is_dir() and child.resolve() != (dest / child.name).resolve():
+                    candidates.append(child.name)
+                elif child.resolve() != (dest / child.name).resolve():
+                    candidates.append(child.name)
 
-    with _migrate_lock:
-        _migrate_state["running"] = False
-        _migrate_state["current"] = ""
-        if failed and not done:
-            _migrate_state["error"] = "all migrations failed"
+        # Also migrate DB rows whose storage_path is still staging but folder moved oddly.
+        with connect(path) as conn:
+            rows = conn.execute("SELECT id, storage_path FROM calls").fetchall()
+        for row in rows:
+            cid = str(row["id"])
+            if cid in live_ids or cid in candidates:
+                continue
+            stored = str(row["storage_path"] or "")
+            staging = STAGING_ROOT / safe_call_id(cid)
+            if staging.is_dir() and dest.resolve() not in staging.resolve().parents:
+                if staging.resolve() != (dest / safe_call_id(cid)).resolve():
+                    candidates.append(cid)
+
+        # Unique preserve order
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for cid in candidates:
+            if cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+
+        with _migrate_lock:
+            _migrate_state["total"] = len(ordered)
+
+        for cid in ordered:
+            with _migrate_lock:
+                _migrate_state["current"] = cid
+            try:
+                migrate_call_dir(cid, dest, path=path)
+                done += 1
+            except Exception as exc:
+                failed += 1
+                logger.exception("migrate failed for %s: %s", cid, exc)
+            with _migrate_lock:
+                _migrate_state["done"] = done
+                _migrate_state["failed"] = failed
+    except Exception as exc:
+        with _migrate_lock:
+            _migrate_state["error"] = str(exc)
+        raise
+    finally:
+        with _migrate_lock:
+            _migrate_state["running"] = False
+            _migrate_state["owner"] = ""
+            _migrate_state["current"] = ""
+            if failed and not done and not _migrate_state.get("error"):
+                _migrate_state["error"] = "all migrations failed"
     return migrate_progress()
 
 
@@ -767,9 +1069,37 @@ def start_migrate_all_async(
     target_id: str = "",
     path: Path | None = None,
 ) -> None:
+    dest = prepare_migrate_dest(dest_root)
+    with _migrate_lock:
+        if _migrate_state.get("running"):
+            raise RuntimeError("migration already running")
+        _migrate_state.update(
+            {
+                "running": True,
+                "owner": "async",
+                "total": 0,
+                "done": 0,
+                "failed": 0,
+                "current": "",
+                "error": "",
+                "target_id": target_id,
+                "percent": 0,
+            }
+        )
+
+    def runner() -> None:
+        try:
+            migrate_all(dest, target_id=target_id, path=path)
+        except Exception as exc:
+            logger.exception("storage migrate failed")
+            with _migrate_lock:
+                _migrate_state["running"] = False
+                _migrate_state["owner"] = ""
+                _migrate_state["current"] = ""
+                _migrate_state["error"] = str(exc)
+
     thread = threading.Thread(
-        target=migrate_all,
-        kwargs={"dest_root": dest_root, "target_id": target_id, "path": path},
+        target=runner,
         daemon=True,
         name="hlb-storage-migrate",
     )

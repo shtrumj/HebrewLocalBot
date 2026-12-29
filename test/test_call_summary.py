@@ -97,11 +97,17 @@ def test_summarize_transcript_fallback_hebrew(monkeypatch):
 def test_normalize_three_line_summary():
     from server.call_summary import _normalize_three_line_summary
 
-    raw = "שורה אחת\nשורה שתיים\nשורה שלוש\nשורה ארבע"
-    assert _normalize_three_line_summary(raw) == "שורה אחת\nשורה שתיים\nשורה שלוש"
-    para = "נושא החיבור. הסכימו על AnyDesk. יחזרו מחר."
+    raw = "בעיה: החיבור נופל\nפתרון: תיאמו AnyDesk\nסנטימנט: ניטרלי, השיחה עניינית\nשורה ארבע"
+    assert _normalize_three_line_summary(raw) == (
+        "בעיה: החיבור נופל\nפתרון: תיאמו AnyDesk\nסנטימנט: ניטרלי, השיחה עניינית"
+    )
+    para = "החיבור נופל. הסכימו על AnyDesk. הלקוח נשמע רגוע."
     out = _normalize_three_line_summary(para)
-    assert out.count("\n") == 2
+    assert out.splitlines() == [
+        "בעיה: החיבור נופל.",
+        "פתרון: הסכימו על AnyDesk.",
+        "סנטימנט: הלקוח נשמע רגוע.",
+    ]
 
 
 def test_summarize_prefers_openrouter_qwen_when_available(monkeypatch):
@@ -222,6 +228,21 @@ def test_summarize_all_only_missing_skips_existing_llm(monkeypatch, tmp_path: Pa
     assert progress["total"] == 2
     assert progress["skipped_existing"] == 1
     assert progress["only_missing"] is True
+
+
+def test_uncovered_gaps_include_a_long_missed_sentence():
+    import numpy as np
+
+    from server.call_summary import _uncovered_speech_gaps
+
+    rate = 16_000
+    samples = np.zeros(rate * 6, dtype=np.float32)
+    samples[rate : rate * 5] = 2000.0
+    gaps = _uncovered_speech_gaps(samples, [], sample_rate=rate)
+    assert gaps
+    covered = sum(max(0.0, gap1 - gap0) for gap0, gap1 in gaps)
+    assert covered >= 3.0
+    assert all(gap1 - gap0 <= 2.6 for gap0, gap1 in gaps)
 
 
 def test_uncovered_recovery_skips_crosstalk_gibberish(monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -17,9 +18,15 @@ import server.server_restart as restart
 def _reset_restart_state():
     restart._pending = False
     restart._pcm_sizes.clear()
+    restart._scan_running = False
+    restart._last_growing = False
+    restart._last_scan_at = 0.0
     yield
     restart._pending = False
     restart._pcm_sizes.clear()
+    restart._scan_running = False
+    restart._last_growing = False
+    restart._last_scan_at = 0.0
 
 
 def _quiet(monkeypatch):
@@ -154,6 +161,31 @@ def test_commit_stops_child_when_call_appears(monkeypatch):
     assert restart._pending is False
 
 
+def test_restart_status_does_not_wait_for_a_stuck_pcm_scan(monkeypatch):
+    _quiet(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+
+    def stuck_scan(**_kwargs):
+        started.set()
+        release.wait(2)
+        return False
+
+    monkeypatch.setattr(restart, "growing_mixed_pcm", stuck_scan)
+    monkeypatch.setattr(restart, "SCAN_WAIT_S", 0.05)
+    t0 = time.monotonic()
+    status = restart.restart_status()
+    elapsed = time.monotonic() - t0
+    release.set()
+    assert started.wait(1)
+    deadline = time.monotonic() + 1
+    while restart._scan_running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert elapsed < 0.5
+    assert status["allowed"] is False
+    assert status["reason"] == "שיחה חיה"
+
+
 def test_retranscribe_blocks(monkeypatch):
     monkeypatch.setattr(restart, "live_call_busy", lambda: False)
     monkeypatch.setattr(restart, "growing_mixed_pcm", lambda **_kwargs: False)
@@ -211,6 +243,25 @@ def test_post_idle_accepts_without_exit(monkeypatch):
     assert result["restarting"] is True
     assert proc.terminated is False
     assert killed == []
+
+
+def test_main_refuses_to_start_when_port_is_busy(monkeypatch):
+    from server.app import main
+
+    monkeypatch.delenv("HLB_RESTART_WAIT", raising=False)
+    monkeypatch.setattr(
+        "server.app.load_credentials",
+        lambda: {"host": "127.0.0.1", "port": 8000},
+    )
+    monkeypatch.setattr("server.server_restart.port_is_open", lambda _host, _port: True)
+    started: list[bool] = []
+    monkeypatch.setattr("uvicorn.run", lambda *_args, **_kwargs: started.append(True))
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    assert started == []
 
 
 def test_wait_for_port_does_not_bind(monkeypatch):

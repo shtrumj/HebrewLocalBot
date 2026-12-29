@@ -56,9 +56,15 @@ def canonical_gold_text(value: str | None) -> str:
 
 def _intervals_overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
     overlap = min(float(a1), float(b1)) - max(float(a0), float(b0))
+    if overlap <= 0:
+        return False
+    shorter = min(max(float(a1) - float(a0), 0.0), max(float(b1) - float(b0), 0.0))
+    # A hallucinated syllable can be only a few hundredths of a second.
+    # Requiring more than 50 ms of overlap would leave that line in place.
+    if shorter <= 0.05:
+        return overlap >= shorter * 0.5
     if overlap <= 0.05:
         return False
-    shorter = max(0.05, min(float(a1) - float(a0), float(b1) - float(b0)))
     return overlap >= min(0.25, shorter * 0.5)
 
 
@@ -329,6 +335,7 @@ def apply_correction(
         }
         # Saving an edited turn reviews every spelling mark and suggestion in it.
         updated.pop("loose", None)
+        updated.pop("consistency", None)
         if silence:
             segments.pop(segment_index)
         else:
@@ -341,14 +348,13 @@ def apply_correction(
         for seg in segments:
             s0 = float(seg.get("t0") or 0.0)
             s1 = float(seg.get("t1") or s0)
-            overlap = min(s1, t1_f) - max(s0, t0_f)
             seg_speaker = str(seg.get("speaker") or "mixed")
             # A correction rewrites this speaker only. The other person
             # talking in the same window stays in the transcript.
             # Reassign the line being edited. The other person in the same
             # window stays, even when the new label is that other speaker.
             match_speaker = source_speaker if source_speaker != speaker else speaker
-            if overlap > 0.05 and seg_speaker == match_speaker:
+            if _intervals_overlap(s0, s1, t0_f, t1_f) and seg_speaker == match_speaker:
                 same_speaker.append(seg)
             else:
                 kept.append(seg)
@@ -364,6 +370,21 @@ def apply_correction(
             "final": True,
             "source": "correction",
         }
+        asr_words = []
+        confidences = []
+        means = []
+        for original in same_speaker:
+            asr_words.extend(original.get("asr_words") or [])
+            if original.get("asr_confidence") is not None:
+                confidences.append(float(original.get("asr_confidence") or 0.0))
+            if original.get("asr_confidence_mean") is not None:
+                means.append(float(original.get("asr_confidence_mean") or 0.0))
+        if asr_words:
+            replacement["asr_words"] = asr_words
+        if confidences:
+            replacement["asr_confidence"] = min(confidences)
+        if means:
+            replacement["asr_confidence_mean"] = sum(means) / len(means)
         # Saving an edited turn reviews every spelling mark and suggestion in it.
         if not silence:
             kept.append(replacement)
@@ -378,6 +399,17 @@ def apply_correction(
     after = _norm_text(after)
 
     segments = split_long_segments(segments)
+    try:
+        from server.asr_enhance import crm_lexicon, domain_lexicon
+        from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
+
+        man_for_scores = load_manifest(call_id) or {}
+        phone = str(man_for_scores.get("caller") or man_for_scores.get("source_phone") or "").strip()
+        lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+        segments = [refresh_segment_asr(seg) for seg in segments]
+        segments = attach_consistency_scores(segments, lexicon=lexicon)
+    except Exception:
+        logger.debug("sentence scores after correction failed", exc_info=True)
     save_segments(call_id, segments)
     man = load_manifest(call_id)
     text_out = _rebuild_text(segments)
@@ -695,10 +727,22 @@ def update_correction_text(
             seg["text"] = after
             seg["source"] = "correction"
             seg.pop("loose", None)
+            seg.pop("consistency", None)
         kept.append(seg)
     if not replaced:
         return item
     kept = split_long_segments(kept)
+    try:
+        from server.asr_enhance import crm_lexicon, domain_lexicon
+        from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
+
+        man_for_scores = load_manifest(call_id) or {}
+        phone = str(man_for_scores.get("caller") or man_for_scores.get("source_phone") or "").strip()
+        lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+        kept = [refresh_segment_asr(seg) for seg in kept]
+        kept = attach_consistency_scores(kept, lexicon=lexicon)
+    except Exception:
+        logger.debug("sentence scores after correction edit failed", exc_info=True)
     save_segments(call_id, kept)
     text_out = _rebuild_text(kept)
     man = load_manifest(call_id)

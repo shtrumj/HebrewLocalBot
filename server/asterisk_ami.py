@@ -268,6 +268,8 @@ class AsteriskAmiClient:
             self._read_task.cancel()
             try:
                 await self._read_task
+            except asyncio.CancelledError:
+                pass
             except Exception:
                 pass
         self.status.connected = False

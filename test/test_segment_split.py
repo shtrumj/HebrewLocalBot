@@ -39,3 +39,32 @@ def test_long_segment_splits_and_keeps_the_words():
     assert len(marked) == 1
     assert "מכירות" in marked[0]["text"]
     assert split_long_segments(pieces) == pieces
+
+
+def test_split_recomputes_asr_confidence_per_piece():
+    text = LONG
+    words = []
+    cursor = 2.74
+    for token in text.split():
+        words.append(
+            {
+                "text": token,
+                "probability": 0.2 if "מכירות" in token else 0.95,
+                "t0": cursor,
+                "t1": cursor + 0.2,
+            }
+        )
+        cursor += 0.25
+    pieces = split_long_segment(
+        {
+            "speaker": "caller",
+            "text": text,
+            "t0": 2.74,
+            "t1": 34.74,
+            "final": True,
+            "asr_words": words,
+            "asr_confidence": 0.2,
+        }
+    )
+    weak = [piece for piece in pieces if "מכירות" in piece["text"]]
+    assert weak and weak[0]["asr_confidence"] == 0.2

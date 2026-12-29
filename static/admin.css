@@ -563,6 +563,32 @@ a.tab {
 .card.call-card .card-meta {
   gap: 0.4rem 0.65rem;
 }
+.call-card-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.75rem;
+  margin: 0.1rem 0 0.4rem;
+}
+.call-card-customer {
+  color: var(--ink);
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.call-card-contact {
+  color: var(--accent);
+  font-size: 1.02rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.call-card-phone {
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+.calls-search select[name="sort"] {
+  min-width: 9.5rem;
+}
 .ghost-btn {
   border: 1px solid var(--line);
   background: transparent;
@@ -1259,6 +1285,31 @@ a.tab {
   color: var(--muted);
   font-size: 0.85rem;
 }
+.storage-migrate-progress {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(0, 0, 0, 0.2);
+}
+.storage-migrate-progress[hidden] {
+  display: none;
+}
+.storage-migrate-progress .train-progress-fill {
+  display: block;
+  transition: width 0.25s ease;
+}
+#storageMigrateBtn[disabled] {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+@media (prefers-reduced-motion: reduce) {
+  .storage-migrate-progress .train-progress-fill {
+    transition: none;
+  }
+}
 .train-log-actions {
   display: flex;
   justify-content: flex-start;
@@ -1787,6 +1838,78 @@ a.tab {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+.sentence-meters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin: 0.4rem 0 0.15rem;
+}
+.sentence-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 28px;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.sentence-meter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.sentence-meter-label {
+  color: #d5e4df;
+  white-space: nowrap;
+}
+.sentence-meter-bar {
+  display: inline-block;
+  width: 3.4rem;
+  height: 0.42rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.sentence-meter-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: #7dcea0;
+}
+.sentence-meter-pct {
+  min-width: 2.4rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.sentence-meter.is-mid .sentence-meter-fill {
+  background: #e7c56a;
+}
+.sentence-meter.is-low .sentence-meter-fill {
+  background: #ff9b7a;
+}
+.sentence-meter.is-low .sentence-meter-pct,
+.sentence-meter.is-mid .sentence-meter-pct {
+  font-weight: 700;
+}
+.sentence-meter.is-manual .sentence-meter-pct {
+  min-width: 4.6rem;
+}
+.speaker-turn.is-weak {
+  box-shadow: inset 3px 0 0 #e7c56a;
+}
+.speaker-turn.is-meter-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#weakSentencesBtn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 mark.loose-word {
   background: rgba(240, 196, 90, 0.28);

@@ -473,6 +473,106 @@ def _resolve_seg_rms(
     )
 
 
+def _kind_available(
+    kind: str,
+    *,
+    audio_by_speaker: dict[str, Path | str] | None,
+    samples_by_speaker: dict[str, Any] | None,
+) -> bool:
+    if samples_by_speaker and samples_by_speaker.get(kind) is not None:
+        return True
+    if audio_by_speaker and audio_by_speaker.get(kind):
+        return True
+    return False
+
+
+def _rms_for_kind(
+    seg: dict,
+    kind: str,
+    *,
+    audio_by_speaker: dict[str, Path | str] | None,
+    samples_by_speaker: dict[str, Any] | None,
+    sample_rate: int,
+) -> float | None:
+    """RMS of one recording. None when that leg was not supplied."""
+    if not _kind_available(
+        kind,
+        audio_by_speaker=audio_by_speaker,
+        samples_by_speaker=samples_by_speaker,
+    ):
+        return None
+    t0 = float(seg.get("t0") or 0.0)
+    t1 = float(seg.get("t1") or t0)
+    samples = samples_by_speaker.get(kind) if samples_by_speaker else None
+    wav = audio_by_speaker.get(kind) if audio_by_speaker else None
+    return segment_window_rms(
+        wav, t0, t1, samples=samples, sample_rate=sample_rate
+    )
+
+
+def _louder_speech_leg(
+    seg: dict,
+    *,
+    labeled: str,
+    labeled_rms: float,
+    audio_by_speaker: dict[str, Path | str] | None,
+    samples_by_speaker: dict[str, Any] | None,
+    sample_rate: int,
+    min_rms: float,
+) -> tuple[str, float] | None:
+    """Find another leg that actually contains the speech of a quiet label.
+
+    Live commits follow the last side-leg burst. A caller sentence can be
+    stored as agent, then the silent agent WAV makes the energy filter delete
+    real speech. Keep the line when mixed or the other leg is loud.
+    """
+    best_kind = ""
+    best_rms = labeled_rms
+    for kind in ("caller", "agent", "mixed"):
+        if kind == labeled:
+            continue
+        other = _rms_for_kind(
+            seg,
+            kind,
+            audio_by_speaker=audio_by_speaker,
+            samples_by_speaker=samples_by_speaker,
+            sample_rate=sample_rate,
+        )
+        if other is None:
+            continue
+        if other > best_rms:
+            best_rms = other
+            best_kind = kind
+    if not best_kind or best_rms < min_rms:
+        return None
+    if best_rms < max(400.0, labeled_rms * 2.5):
+        return None
+    speaker = best_kind
+    if speaker == "mixed":
+        caller = _rms_for_kind(
+            seg,
+            "caller",
+            audio_by_speaker=audio_by_speaker,
+            samples_by_speaker=samples_by_speaker,
+            sample_rate=sample_rate,
+        )
+        agent = _rms_for_kind(
+            seg,
+            "agent",
+            audio_by_speaker=audio_by_speaker,
+            samples_by_speaker=samples_by_speaker,
+            sample_rate=sample_rate,
+        )
+        if caller is not None or agent is not None:
+            caller_rms = caller or 0.0
+            agent_rms = agent or 0.0
+            if caller_rms >= 400.0 and caller_rms >= agent_rms:
+                speaker = "caller"
+            elif agent_rms >= 400.0 and agent_rms > caller_rms:
+                speaker = "agent"
+    return speaker, best_rms
+
+
 def drop_noise_hallucinations(
     segments: list[dict],
     *,
@@ -569,6 +669,27 @@ def drop_noise_hallucinations(
             ):
                 energy_drop = True
             if energy_drop:
+                rescued = _louder_speech_leg(
+                    seg,
+                    labeled=speaker,
+                    labeled_rms=rms,
+                    audio_by_speaker=audio_by_speaker,
+                    samples_by_speaker=samples_by_speaker,
+                    sample_rate=sample_rate,
+                    min_rms=hard_thr,
+                )
+                if rescued is not None:
+                    new_speaker, heard_rms = rescued
+                    logger.info(
+                        "keep cross-leg speech labeled=%s heard=%s t0=%.1f labeled_rms=%.1f heard_rms=%.1f",
+                        speaker,
+                        new_speaker,
+                        float(seg.get("t0") or 0.0),
+                        rms,
+                        heard_rms,
+                    )
+                    kept.append({**seg, "speaker": new_speaker})
+                    continue
                 logger.info(
                     "drop low-energy hallucination speaker=%s t0=%.1f rms=%.1f hard=%.1f soft=%.1f",
                     speaker,
@@ -3185,6 +3306,109 @@ def mark_loose_context(
     for seg, text in zip(marked, originals):
         seg["text"] = text
     return marked
+
+
+def _loose_tokens(loose: Iterable | None) -> set[str]:
+    tokens: set[str] = set()
+    for mark in loose or []:
+        raw = mark if isinstance(mark, str) else str((mark or {}).get("text") or "")
+        for part in raw.split():
+            core = _core_hebrew(part)[1] or _normalize_token(part)
+            if core:
+                tokens.add(core)
+    return tokens
+
+
+def _word_context_fit(core: str, scored: dict, norms: set[str], *, marked: bool) -> float:
+    if marked:
+        return 0.22
+    if _protected_core(core) or _is_lexicon_core(core, norms):
+        return 0.96
+    if not scored:
+        return 0.88
+    if scored.get("unknown"):
+        return 0.18
+    if _score_is_loose(core, scored, norms):
+        return 0.28
+    heard = scored.get("heard")
+    other = scored.get("best_other")
+    if heard is None:
+        return 0.86
+    if other is None:
+        return 0.92
+    margin = float(other) - float(heard)
+    # A closer rival lowers the fit even when the word is not marked loose.
+    fit = 0.9 - max(0.0, margin) * 0.06
+    if float(heard) < _LOOSE_HEARD_MAX:
+        fit -= 0.08
+    return max(0.35, min(1.0, fit))
+
+
+def sentence_consistency(
+    text: str,
+    *,
+    context_segments: list[dict] | None = None,
+    segment_index: int | None = None,
+    loose: Iterable | None = None,
+    lexicon: Iterable[str] | None = None,
+    score_fn: Callable[[str, str], dict] | None = None,
+    use_model: bool = True,
+) -> float:
+    """How well this sentence sits in the turn and the rest of the call.
+
+    1.0 is a clean fit. A loose or unknown content word pulls the score down.
+    The heard text is never rewritten.
+    """
+    sentence = " ".join(str(text or "").split())
+    if not sentence:
+        return 1.0
+    norms = _lexicon_norms(lexicon or ())
+    marked = _loose_tokens(loose)
+    segments = [dict(seg) for seg in (context_segments or [{"text": sentence}])]
+    index = 0 if segment_index is None else int(segment_index)
+    if 0 <= index < len(segments):
+        segments[index] = {**segments[index], "text": sentence}
+    else:
+        segments.append({"text": sentence})
+        index = len(segments) - 1
+    cores: list[str] = []
+    owner: list[int] = []
+    for seg_i, seg in enumerate(segments):
+        for token in (seg.get("text") or "").split():
+            cores.append(_core_hebrew(token)[1])
+            owner.append(seg_i)
+    fits: list[float] = []
+    mlm = 0
+    for pos, core in enumerate(cores):
+        if owner[pos] != index:
+            continue
+        if not re.fullmatch(r"[א-ת]{2,14}", core or ""):
+            continue
+        if core in marked:
+            fits.append(0.22)
+            continue
+        prev = next((cores[j] for j in range(pos - 1, -1, -1) if cores[j]), "")
+        if prev in _NAME_CUES or _protected_core(core) or _is_lexicon_core(core, norms):
+            fits.append(0.96)
+            continue
+        left, right, head = _context_window(cores, pos, "turn")
+        context = " ".join([*head, *left, *right])
+        scored: dict = {}
+        if score_fn is not None:
+            scored = score_fn(core, context) or {}
+        elif use_model and _bert_available() and mlm < _LOOSE_MLM_LIMIT:
+            if not known_hebrew_stem(core):
+                scored = {"unknown": True}
+            else:
+                mlm += 1
+                scored = _bert_loose_score(core, left, right, head)
+        fits.append(_word_context_fit(core, scored, norms, marked=False))
+    if not fits:
+        return 0.94 if not marked else 0.28
+    score = sum(fits) / len(fits)
+    if marked:
+        score = min(score, 0.48)
+    return round(max(0.0, min(1.0, score)), 3)
 
 
 def _attach_person_name_marks(

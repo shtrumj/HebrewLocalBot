@@ -125,6 +125,31 @@ def test_commit_time_matches_the_audio_that_was_read():
     assert abs(second.audio_seconds - 1.0) < 0.05
 
 
+def test_loud_empty_commit_retries_once():
+    calls = {"n": 0}
+
+    def flaky(audio, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"text": ""}
+        return {"text": "אני רוצה לפתוח את זה"}
+
+    session = StreamingSession(
+        interval_s=0.2,
+        window_s=2.0,
+        commit_s=1.0,
+        commit_overlap_s=0.2,
+        min_rms=0.0,
+        max_buffer_s=30.0,
+        transcribe_fn=flaky,
+    )
+    session.append_audio(np.full(int(16_000 * 2.0), 0.2, dtype=np.float32))
+    update = session.commit_ready()
+    assert update is not None
+    assert calls["n"] == 2
+    assert "אני רוצה" in (update.committed_delta or update.text)
+
+
 def test_commit_accumulates_full_transcript(credentials):
     calls = {"n": 0}
 

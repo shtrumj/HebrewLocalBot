@@ -44,6 +44,44 @@ def upsample_8k_to_16k(pcm16: bytes) -> bytes:
     return np.clip(up, -32768, 32767).astype("<i2").tobytes()
 
 
+def pcm_window_rms(path: Path, t0: float, t1: float, sample_rate: int = SAMPLE_RATE) -> float:
+    """RMS of a 16-bit PCM window. Missing or short files count as silence."""
+    try:
+        if not path.is_file():
+            return 0.0
+        start = max(0, int(t0 * sample_rate))
+        end = max(start, int(t1 * sample_rate))
+        with path.open("rb") as handle:
+            handle.seek(start * 2)
+            raw = handle.read((end - start) * 2)
+        if len(raw) < 4:
+            return 0.0
+        samples = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype="<i2").astype(np.float32)
+        if samples.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(np.square(samples))))
+    except Exception:
+        return 0.0
+
+
+def speaker_for_span(
+    pcm_paths: dict[str, Path],
+    t0: float,
+    t1: float,
+    fallback: str = "mixed",
+) -> str:
+    """Label a live window by which side leg actually has the energy."""
+    caller = pcm_window_rms(pcm_paths.get("caller") or Path(), t0, t1)
+    agent = pcm_window_rms(pcm_paths.get("agent") or Path(), t0, t1)
+    if caller < 400.0 and agent < 400.0:
+        return fallback or "mixed"
+    if caller >= agent * 1.25 and caller >= 400.0:
+        return "caller"
+    if agent >= caller * 1.25 and agent >= 400.0:
+        return "agent"
+    return "caller" if caller >= agent else "agent"
+
+
 def segment_span(update: TranscriptUpdate) -> tuple[float, float]:
     """Place text where its audio sits in the recording, not when decode finished."""
     t0 = max(0.0, float(getattr(update, "audio_origin_s", 0.0) or 0.0))
@@ -467,17 +505,19 @@ class LiveCallStreamer:
         update = await asyncio.to_thread(self._session.finalize)
         if update is not None and (update.committed_delta or "").strip():
             delta = update.committed_delta.strip()
+            t0, t1 = segment_span(update)
+            speaker = speaker_for_span(self._pcm_paths, t0, t1, self._last_speaker)
             await self.hub.update_transcript(
                 self.call.call_id,
                 text=update.text,
                 is_final=True,
                 processing_ms=update.processing_ms,
-                speaker=self._last_speaker,
+                speaker=speaker,
                 segment={
-                    "speaker": self._last_speaker,
+                    "speaker": speaker,
                     "text": delta,
-                    "t0": segment_span(update)[0],
-                    "t1": segment_span(update)[1],
+                    "t0": t0,
+                    "t1": t1,
                     "final": True,
                 },
             )
@@ -514,6 +554,24 @@ class LiveCallStreamer:
                 self.call.segments or [],
                 audio_by_speaker=audio_by or None,
             )
+            try:
+                from server.call_summary import (
+                    _samples_from_audio_paths,
+                    recover_live_coverage_gaps,
+                )
+                from server.config import MODEL, load_credentials
+
+                gap_samples = _samples_from_audio_paths(audio_by)
+                if gap_samples:
+                    creds = load_credentials()
+                    self.call.segments = recover_live_coverage_gaps(
+                        self.call.segments or [],
+                        gap_samples,
+                        model_id=creds.get("model", MODEL),
+                        language="he",
+                    )
+            except Exception:
+                logger.debug("live gap recovery failed", exc_info=True)
             phone = (self.call.caller or "").strip()
             lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
             self.call.segments = retroactive_name_repair(
@@ -539,6 +597,11 @@ class LiveCallStreamer:
                 logger.debug("live context relisten setup failed", exc_info=True)
             self.call.segments = mark_loose_context(
                 self.call.segments, lexicon=lexicon, relisten_fn=relisten
+            )
+            from server.sentence_scores import attach_consistency_scores
+
+            self.call.segments = attach_consistency_scores(
+                self.call.segments, lexicon=lexicon
             )
         except Exception:
             logger.debug("loose context on live call failed", exc_info=True)
@@ -666,8 +729,11 @@ class LiveCallStreamer:
         try:
             update = await asyncio.to_thread(self._session.commit_ready)
             if update is not None and (update.committed_delta or "").strip():
-                speaker = self._last_speaker or "mixed"
                 delta = update.committed_delta.strip()
+                t0, t1 = segment_span(update)
+                speaker = speaker_for_span(
+                    self._pcm_paths, t0, t1, self._last_speaker or "mixed"
+                )
                 await self.hub.update_transcript(
                     self.call.call_id,
                     text=update.text,
@@ -677,8 +743,8 @@ class LiveCallStreamer:
                     segment={
                         "speaker": speaker,
                         "text": delta,
-                        "t0": segment_span(update)[0],
-                        "t1": segment_span(update)[1],
+                        "t0": t0,
+                        "t1": t1,
                         "final": True,
                     },
                 )

@@ -130,24 +130,41 @@ def save_call_record(
 SUMMARY_PROMPTS = {
     "he": (
         "אתה מנתח שיחות טלפון בעברית עבור מוקד תמיכה. "
-        "כתוב סיכום קצר בדיוק 3 שורות (כל שורה משפט אחד):\n"
-        "1) נושא השיחה\n"
-        "2) מה קרה / מה הוסכם\n"
-        "3) פעולת המשך אם יש\n"
-        "בלי כותרות, בלי נקודות תבליט, בלי הקדמות. רק 3 שורות.\n"
+        "כתוב בדיוק 3 שורות, כל שורה משפט אחד, בדיוק בפורמט הזה:\n"
+        "בעיה: הבעיה או הבקשה של הלקוח\n"
+        "פתרון: מה נעשה או מה סוכם. אם לא ניתן פתרון, כתוב שלא ניתן פתרון\n"
+        "סנטימנט: חיובי, ניטרלי או שלילי, ואחריו הסבר קצר לטון השיחה\n"
+        "בלי שורות נוספות, בלי נקודות תבליט, בלי הקדמה.\n"
         "כתיב עברי תקין בלבד. אל תחליף אותיות במילים נפוצות: "
         "הלקוחה, הלקוח, ברור, לבצע."
     ),
     "en": (
-        "Summarize this support phone call in exactly 3 short lines:\n"
-        "1) topic\n2) what happened / agreed\n3) next action if any\n"
-        "No headings, no bullets, no preamble — only 3 lines."
+        "Summarize this support phone call in exactly 3 lines:\n"
+        "Problem: the caller's issue or request\n"
+        "Solution: what was done or agreed. If nothing was resolved, say so\n"
+        "Sentiment: positive, neutral, or negative, then a short reason\n"
+        "No extra lines, no bullets, no preamble."
     ),
     "ar": (
-        "لخّص المكالمة في 3 أسطر قصيرة فقط: الموضوع، ما تم، والخطوة التالية. "
-        "بدون عناوين أو نقاط."
+        "لخّص المكالمة في 3 أسطر فقط:\n"
+        "المشكلة: مشكلة المتصل أو طلبه\n"
+        "الحل: ما تم أو ما تم الاتفاق عليه\n"
+        "المشاعر: إيجابي أو محايد أو سلبي، ثم سبب قصير\n"
+        "بدون أسطر إضافية أو نقاط."
     ),
 }
+
+_SUMMARY_LABELS = {
+    "he": ("בעיה", "פתרון", "סנטימנט"),
+    "en": ("Problem", "Solution", "Sentiment"),
+    "ar": ("المشكلة", "الحل", "المشاعر"),
+}
+_SUMMARY_LABEL_RE = re.compile(
+    r"^(?:בעיה|פתרון|סנטימנט|נושא|מה קרה|המשך|"
+    r"Problem|Solution|Sentiment|Topic|"
+    r"المشكلة|الحل|المشاعر)\s*[:：\-]\s*",
+    re.IGNORECASE,
+)
 
 DEFAULT_GEMINI_SUMMARY_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_OPENROUTER_SUMMARY_MODEL = "qwen/qwen4-35b-a3b"
@@ -706,9 +723,17 @@ def _uncovered_speech_gaps(
         runs.append((start, t))
 
     gaps: list[tuple[float, float]] = []
+    # A missed sentence is often longer than 2.6s. Split it so recovery still
+    # hears the opening, instead of skipping the whole run.
+    chunked: list[tuple[float, float]] = []
     for run0, run1 in runs:
-        if run1 - run0 > 2.6:
-            continue
+        cursor = run0
+        while run1 - cursor > 2.6:
+            chunked.append((cursor, cursor + 2.4))
+            cursor += 2.4
+        if run1 - cursor >= min_gap_s:
+            chunked.append((cursor, run1))
+    for run0, run1 in chunked:
         cursor = run0
         for word in sorted(words, key=lambda item: float(item.get("t0") or 0.0)):
             w0 = float(word.get("t0") or 0.0)
@@ -720,7 +745,7 @@ def _uncovered_speech_gaps(
             cursor = max(cursor, w1)
         if run1 > cursor + min_gap_s:
             gaps.append((cursor, run1))
-    return gaps[:8]
+    return gaps[:24]
 
 
 def _bare_word(text: str) -> str:
@@ -881,6 +906,207 @@ def _recover_uncovered_words(
             " ".join(str(word.get("text") or "") for word in extra),
         )
     return [*words, *extra]
+
+
+def _segment_covers(segments: list[dict[str, Any]], t0: float, t1: float) -> bool:
+    mid = (t0 + t1) / 2.0
+    for seg in segments:
+        s0 = float(seg.get("t0") or 0.0)
+        s1 = float(seg.get("t1") or s0)
+        if s1 < t0 or s0 > t1:
+            continue
+        if s0 - 0.05 <= mid <= s1 + 0.05:
+            return True
+    return False
+
+
+def _window_rms_samples(samples: Any, t0: float, t1: float, sample_rate: int) -> float:
+    import numpy as np
+
+    audio = np.asarray(samples, dtype=np.float32)
+    i0 = max(0, int(t0 * sample_rate))
+    i1 = min(int(audio.shape[0]), int(t1 * sample_rate))
+    if i1 <= i0:
+        return 0.0
+    chunk = audio[i0:i1]
+    return float(np.sqrt(np.mean(np.square(chunk)))) if chunk.size else 0.0
+
+
+def recover_live_coverage_gaps(
+    segments: list[dict[str, Any]],
+    samples_by_speaker: dict[str, Any],
+    *,
+    model_id: str,
+    language: str = DEFAULT_LANGUAGE,
+    sample_rate: int = 16_000,
+    limit: int = 48,
+) -> list[dict[str, Any]]:
+    """Re-decode loud windows that never made it into the live transcript.
+
+    A live commit can return no new text on clear speech, and a later energy
+    filter can delete a line that was labeled onto the silent leg. Either way
+    the recording still has the sentence.
+    """
+    mixed = samples_by_speaker.get("mixed")
+    caller = samples_by_speaker.get("caller")
+    agent = samples_by_speaker.get("agent")
+    probe = mixed if mixed is not None else caller if caller is not None else agent
+    if probe is None:
+        return segments
+    import numpy as np
+
+    audio = np.asarray(probe, dtype=np.float32)
+    if audio.size < sample_rate:
+        return segments
+    duration = float(audio.shape[0]) / float(sample_rate)
+    frame = 0.4
+    holes: list[tuple[float, float]] = []
+    t = 0.0
+    open_at: float | None = None
+    while t < duration - 0.2:
+        t1 = min(duration, t + frame)
+        loud = _window_rms_samples(audio, t, t1, sample_rate) >= 450.0
+        covered = _segment_covers(segments, t, t1)
+        if loud and not covered:
+            if open_at is None:
+                open_at = t
+        elif open_at is not None:
+            if t - open_at >= 0.6:
+                holes.append((open_at, t))
+            open_at = None
+        t = t1
+    if open_at is not None and duration - open_at >= 0.6:
+        holes.append((open_at, duration))
+
+    windows: list[tuple[float, float]] = []
+    for h0, h1 in holes:
+        cursor = h0
+        while h1 - cursor > 10.0:
+            windows.append((cursor, cursor + 8.0))
+            cursor += 8.0
+        if h1 - cursor >= 0.6:
+            windows.append((cursor, h1))
+    windows = windows[:limit]
+
+    recovered = [dict(seg) for seg in segments]
+    added = 0
+    for win0, win1 in windows:
+        caller_rms = (
+            _window_rms_samples(caller, win0, win1, sample_rate) if caller is not None else 0.0
+        )
+        agent_rms = (
+            _window_rms_samples(agent, win0, win1, sample_rate) if agent is not None else 0.0
+        )
+        if caller_rms >= agent_rms and caller is not None and caller_rms >= 400.0:
+            speaker = "caller"
+            source = caller
+        elif agent is not None and agent_rms >= 400.0:
+            speaker = "agent"
+            source = agent
+        else:
+            speaker = "caller" if caller_rms >= agent_rms else "agent"
+            source = mixed if mixed is not None else probe
+        heard = _decode_clip(
+            source,
+            max(0.0, win0 - 0.15),
+            min(duration, win1 + 0.25),
+            model_id=model_id,
+            language=language,
+            sample_rate=sample_rate,
+        )
+        text = " ".join(
+            str(word.get("text") or "").strip()
+            for word in heard
+            if str(word.get("text") or "").strip()
+        ).strip()
+        if not text or not any("א" <= ch <= "ת" or ch.isalnum() for ch in text):
+            continue
+        # The previous saved line may already end with the first recovered words.
+        prev = ""
+        for seg in recovered:
+            if float(seg.get("t1") or 0.0) <= win0 + 0.35:
+                prev = str(seg.get("text") or "")
+        prev_tokens = prev.split()
+        text_tokens = text.split()
+        overlap = 0
+        max_k = min(len(prev_tokens), len(text_tokens), 6)
+        for k in range(max_k, 0, -1):
+            if prev_tokens[-k:] == text_tokens[:k]:
+                overlap = k
+                break
+        if overlap:
+            text = " ".join(text_tokens[overlap:]).strip()
+        if not text:
+            continue
+        t0 = float(heard[0].get("t0") or win0) if heard else win0
+        t1 = float(heard[-1].get("t1") or win1) if heard else win1
+        recovered.append(
+            {
+                "speaker": speaker,
+                "text": text,
+                "t0": max(0.0, t0),
+                "t1": max(t0 + 0.2, t1),
+                "final": True,
+                "source": "gap-recovery",
+            }
+        )
+        added += 1
+    if added:
+        recovered.sort(
+            key=lambda seg: (float(seg.get("t0") or 0.0), float(seg.get("t1") or 0.0))
+        )
+        logger.info("recovered %d live transcript gaps", added)
+    return recovered
+
+
+def reapply_saved_corrections(
+    call_id: str, segments: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Put the user's saved line edits back after a full retranscribe."""
+    from server.corrections import list_corrections
+
+    rows = [
+        row
+        for row in list_corrections(call_id=call_id, limit=500)
+        if str(row.get("status") or "") in {"applied", "approved"}
+        and str(row.get("after_text") or "").strip()
+    ]
+    if not rows or not segments:
+        return segments
+    rows.sort(key=lambda row: float(row.get("t0") or 0.0))
+    out = [dict(seg) for seg in segments]
+    for row in rows:
+        t0 = float(row.get("t0") or 0.0)
+        t1 = float(row.get("t1") or t0)
+        after = str(row.get("after_text") or "").strip()
+        before = str(row.get("before_text") or "").strip()
+        best_i = -1
+        best_ov = 0.0
+        for index, seg in enumerate(out):
+            s0 = float(seg.get("t0") or 0.0)
+            s1 = float(seg.get("t1") or s0)
+            ov = max(0.0, min(s1, t1) - max(s0, t0))
+            if ov > best_ov:
+                best_ov = ov
+                best_i = index
+        if best_i < 0 or best_ov < 0.4:
+            continue
+        current = str(out[best_i].get("text") or "").strip()
+        if not current or current == after or after in current:
+            continue
+        before_tokens = set(before.split())
+        current_tokens = set(current.split())
+        shared = (
+            len(before_tokens & current_tokens) / max(1, len(before_tokens))
+            if before_tokens
+            else 0.0
+        )
+        if current != before and shared < 0.45:
+            continue
+        out[best_i]["text"] = after
+        out[best_i]["source"] = "correction"
+        out[best_i].pop("loose", None)
+    return out
 
 
 def _words_covering(words: list[dict[str, Any]], t0: float, t1: float) -> list[dict[str, Any]]:
@@ -1369,16 +1595,22 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
         if not any("א" <= char <= "ת" or char.isalnum() for char in turn_text):
             continue
-        segments.append(
-            {
-                "speaker": turn.get("speaker") or "mixed",
-                "text": turn_text,
-                "t0": float(turn.get("t0") or 0.0),
-                "t1": float(turn.get("t1") or 0.0),
-                "final": True,
-                "source": "retranscribe",
-            }
-        )
+        from server.sentence_scores import asr_fields_from_words
+
+        saved = {
+            "speaker": turn.get("speaker") or "mixed",
+            "text": turn_text,
+            "t0": float(turn.get("t0") or 0.0),
+            "t1": float(turn.get("t1") or 0.0),
+            "final": True,
+            "source": "retranscribe",
+        }
+        saved.update(asr_fields_from_words(turn.get("asr_words")))
+        if turn.get("asr_confidence") is not None and "asr_confidence" not in saved:
+            saved["asr_confidence"] = float(turn.get("asr_confidence") or 0.0)
+            if turn.get("asr_confidence_mean") is not None:
+                saved["asr_confidence_mean"] = float(turn.get("asr_confidence_mean") or 0.0)
+        segments.append(saved)
     if not segments:
         # No word times: keep one block per leg so the call is not blank.
         for speaker, result in leg_results.items():
@@ -1389,16 +1621,18 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             )
             if not text:
                 continue
-            segments.append(
-                {
-                    "speaker": relabel.get(speaker, speaker),
-                    "text": text,
-                    "t0": 0.0,
-                    "t1": float(result.get("audio_seconds") or 0.0),
-                    "final": True,
-                    "source": "retranscribe",
-                }
-            )
+            from server.sentence_scores import asr_fields_from_words
+
+            fallback = {
+                "speaker": relabel.get(speaker, speaker),
+                "text": text,
+                "t0": 0.0,
+                "t1": float(result.get("audio_seconds") or 0.0),
+                "final": True,
+                "source": "retranscribe",
+            }
+            fallback.update(asr_fields_from_words(result.get("words")))
+            segments.append(fallback)
     segments.sort(key=lambda s: (float(s.get("t0") or 0.0), s.get("speaker") or ""))
     try:
         from server.asr_enhance import drop_noise_hallucinations
@@ -1476,6 +1710,12 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         )
     except Exception:
         logger.debug("loose context marks failed", exc_info=True)
+    try:
+        from server.sentence_scores import attach_consistency_scores
+
+        segments = attach_consistency_scores(segments, lexicon=lexicon)
+    except Exception:
+        logger.debug("sentence consistency scores failed", exc_info=True)
     segments.sort(key=lambda seg: (float(seg.get("t0") or 0.0), float(seg.get("t1") or 0.0)))
     labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
     text = "\n".join(
@@ -1489,7 +1729,24 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     from server.voice_catalog import split_long_segments
 
     segments = split_long_segments(segments)
+    try:
+        from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
+
+        segments = [refresh_segment_asr(seg) for seg in segments]
+        segments = attach_consistency_scores(segments, lexicon=lexicon)
+    except Exception:
+        logger.debug("sentence scores after split failed", exc_info=True)
     segments.sort(key=lambda seg: (float(seg.get("t0") or 0.0), float(seg.get("t1") or 0.0)))
+    try:
+        segments = reapply_saved_corrections(call_id, segments)
+        labels = {"caller": "לקוח", "agent": "נציג", "mixed": "משולב"}
+        text = "\n".join(
+            f"{labels.get(seg.get('speaker') or '', seg.get('speaker') or '')}: {seg.get('text') or ''}".strip()
+            for seg in segments
+            if (seg.get("text") or "").strip()
+        ).strip() or text
+    except Exception:
+        logger.debug("reapply corrections after retranscribe failed", exc_info=True)
     save_segments(call_id, segments)
     speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
     # Re-read so a concurrent collapse_saved_bridge `duplicate_of` is preserved.
@@ -2019,6 +2276,14 @@ def mark_call_loose_context(
     from server.voice_catalog import without_reviewed_loose
 
     marked = without_reviewed_loose(marked)
+    try:
+        from server.sentence_scores import attach_consistency_scores
+
+        marked = attach_consistency_scores(marked, lexicon=lexicon)
+        for seg, text in zip(marked, originals):
+            seg["text"] = text
+    except Exception:
+        logger.debug("sentence consistency after context marks failed", exc_info=True)
     save_segments(call_id, marked)
     loose_count = sum(len(seg.get("loose") or []) for seg in marked)
     return {"call_id": call_id, "segments": marked, "loose_count": loose_count}
@@ -2047,13 +2312,24 @@ def _is_llm_summary(summary: str) -> bool:
     return True
 
 
-def _normalize_three_line_summary(text: str) -> str:
+def _normalize_three_line_summary(text: str, language: str = "he") -> str:
+    """Keep one line for the problem, one for the solution, one for the sentiment."""
     lines = [ln.strip(" -•\t") for ln in (text or "").splitlines() if ln.strip()]
     if len(lines) <= 1:
         # Model sometimes returns one paragraph — split on sentence ends.
         parts = re.split(r"(?<=[.!?؟。])\s+", (text or "").strip())
         lines = [p.strip(" -•\t") for p in parts if p.strip()]
-    return "\n".join(lines[:3]).strip()
+    labels = _SUMMARY_LABELS.get(language, _SUMMARY_LABELS["en"])
+    missing = "לא צוין." if language == "he" else "Not stated."
+    if language == "ar":
+        missing = "غير مذكور."
+    out: list[str] = []
+    for index, label in enumerate(labels):
+        body = lines[index] if index < len(lines) else ""
+        body = _SUMMARY_LABEL_RE.sub("", body).strip()
+        body = re.sub(r"\s+", " ", body)
+        out.append(f"{label}: {body or missing}")
+    return "\n".join(out)
 
 
 def _gemini_summarize(
@@ -2207,7 +2483,8 @@ def summarize_transcript(
                     system=system,
                     api_key=openrouter_key,
                     model=openrouter_model,
-                )
+                ),
+                language,
             )
             if summary:
                 provider = "openrouter"
@@ -2228,7 +2505,8 @@ def summarize_transcript(
                     system=system,
                     api_key=str(cfg["gemini_api_key"]),
                     model=gemini_model,
-                )
+                ),
+                language,
             )
             if summary:
                 provider = "gemini"
@@ -2272,7 +2550,7 @@ def summarize_transcript(
                 for block in data.get("content", [])
                 if block.get("type") == "text"
             ]
-            summary = _normalize_three_line_summary(" ".join(parts).strip())
+            summary = _normalize_three_line_summary(" ".join(parts).strip(), language)
             if summary:
                 provider = "anthropic"
                 used_model = str(payload["model"])
@@ -2366,7 +2644,11 @@ def summarize_crm_call(
         prefer_gemini=True,
     )
     summary = result["summary"]
-    subject = summary.splitlines()[0][:180] if summary else str(row.get("subject") or "")
+    subject = ""
+    if summary:
+        subject = _SUMMARY_LABEL_RE.sub("", summary.splitlines()[0]).strip()[:180]
+    if not subject:
+        subject = str(row.get("subject") or "")
     update_call_summary(cid, summary=summary, subject=subject)
     tika = _push_tika(summary)
     return {
