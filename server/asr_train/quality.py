@@ -129,3 +129,63 @@ class AlignCache:
         if self.dirty:
             write_json(self.path, self.data)
             self.dirty = False
+
+
+# A clip is hard when its own loss stays above this and well above the pass mean.
+HIGH_CLIP_LOSS = 1.3
+HIGH_CLIP_RATIO = 2.0
+EXTRA_EDGE_WORDS = 3
+
+
+def hard_hits(losses: list[float], means: list[float]) -> list[float]:
+    """Losses after the first pass that stayed high, when that happened at least twice."""
+    hits = [
+        v for v, mean in list(zip(losses, means))[1:]
+        if v >= max(HIGH_CLIP_LOSS, HIGH_CLIP_RATIO * mean)
+    ]
+    return hits if len(hits) >= 2 else []
+
+
+def heard_text(words: list[dict[str, Any]]) -> str:
+    text = " ".join(str(w.get("text") or "") for w in words or [])
+    text = re.sub(r"[\u200e\u200f\u202a-\u202e]", "", text)
+    text = re.sub(r"(?:^|\s)[\-–—]+(?=\S)", " ", text)
+    return " ".join(text.split())
+
+
+def extra_edge_words(sentence: str, heard: str) -> dict[str, Any] | None:
+    """Gold words before or after what was heard that have no counterpart in the audio."""
+    from difflib import SequenceMatcher
+
+    from server.asr_score import _comparable, _words
+
+    if not sentence or not heard:
+        return None
+
+    def split(text: str) -> str:
+        return re.sub(r"(?<=[^\W\d])[.,?!]+(?=[^\W\d])", " ", text)
+
+    gold, said = (_words(t) for t in _comparable(split(sentence), split(heard)))
+    blocks = [b for b in SequenceMatcher(a=gold, b=said, autojunk=False).get_matching_blocks() if b.size]
+    if not blocks:
+        return None
+    first, last = blocks[0], blocks[-1]
+    gold_head, said_head = first.a, first.b
+    gold_tail, said_tail = len(gold) - last.a - last.size, len(said) - last.b - last.size
+    # Spelled numbers and names can differ in word count without extra speech.
+    def excess(g: list[str], h: list[str]) -> int:
+        if any(ch.isdigit() for w in g + h for ch in w) and h:
+            return max(0, round((spoken_chars(" ".join(g)) - spoken_chars(" ".join(h))) / 4))
+        return len(g) - len(h)
+
+    head = excess(gold[:gold_head], said[:said_head])
+    tail = excess(gold[len(gold) - gold_tail:], said[len(said) - said_tail:])
+    if max(head, tail) < EXTRA_EDGE_WORDS:
+        return None
+    sides = [name for name, n in (("בתחילת", head), ("בסוף", tail)) if n >= EXTRA_EDGE_WORDS]
+    where = "בתחילת ובסוף" if len(sides) == 2 else sides[0]
+    count = sum(n for n in (head, tail) if n >= EXTRA_EDGE_WORDS)
+    return {
+        "words": count,
+        "reason": f"{where} הטקסט יש כ־{count} מילים שלא זוהו בשמע. ייתכן שהן שייכות לדובר השני או לתור סמוך.",
+    }

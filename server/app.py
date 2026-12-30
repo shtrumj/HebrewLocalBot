@@ -743,12 +743,18 @@ async def admin_call_detail(call_id: str) -> dict:
     from server.sentence_scores import (
         call_quality_scores,
         consistency_allows_tika,
-        ensure_sentence_scores,
+        schedule_sentence_scores,
     )
+    from server.voice_catalog import ensure_split_segments
+
+    def _segments() -> tuple[list[dict], bool]:
+        # Missing scores are computed in the background; the call opens now.
+        found = ensure_split_segments(call_id)
+        return found, schedule_sentence_scores(call_id, found)
 
     row = get_call(call_id)
     if row is None:
-        segs = await asyncio.to_thread(ensure_sentence_scores, call_id)
+        segs, scores_pending = await asyncio.to_thread(_segments)
         man = load_manifest(call_id)
         if not segs and not man:
             raise HTTPException(status_code=404, detail="call not found")
@@ -769,6 +775,7 @@ async def admin_call_detail(call_id: str) -> dict:
             "share_path": f"/calls/{share_uuid}" if share_uuid else "",
             "share_url": share_url(share_uuid),
             "segments": segs,
+            "scores_pending": scores_pending,
             "speaker_names": speaker_names(
                 segs, known_names_for_phone(str(man.get("caller") or ""))
             ),
@@ -807,7 +814,7 @@ async def admin_call_detail(call_id: str) -> dict:
     from server.asr_score import call_correction_benchmark
 
     row["train_eval"] = call_correction_benchmark(call_id)
-    row["segments"] = await asyncio.to_thread(ensure_sentence_scores, call_id)
+    row["segments"], row["scores_pending"] = await asyncio.to_thread(_segments)
     from server.sentence_scores import call_quality_scores, consistency_allows_tika
 
     row.update(call_quality_scores(row["segments"]))
@@ -817,6 +824,27 @@ async def admin_call_detail(call_id: str) -> dict:
 
 class TrainEvalRequest(BaseModel):
     enabled: bool = True
+
+
+@app.get("/api/admin/calls/{call_id}/scores")
+async def admin_call_scores(call_id: str) -> dict:
+    from server.sentence_scores import (
+        call_quality_scores,
+        consistency_allows_tika,
+        sentence_scores_pending,
+    )
+    from server.voice_catalog import ensure_split_segments
+
+    if sentence_scores_pending(call_id):
+        return {"pending": True}
+    segments = await asyncio.to_thread(ensure_split_segments, call_id)
+    quality = call_quality_scores(segments)
+    return {
+        "pending": False,
+        "segments": segments,
+        **quality,
+        "tika_blocked": not consistency_allows_tika(quality.get("consistency")),
+    }
 
 
 @app.get("/api/admin/calls/{call_id}/train-eval")
@@ -837,9 +865,12 @@ async def admin_call_train_eval_set(call_id: str, body: TrainEvalRequest) -> dic
 @app.post("/api/admin/calls/{call_id}/gold")
 async def admin_call_gold_set(call_id: str, body: TrainEvalRequest) -> dict:
     """Mark a manually checked call as a gold standard. Several calls can be marked."""
-    from server.asr_score import call_correction_benchmark, set_gold_call
+    from server.asr_score import GoldCallBlocked, call_correction_benchmark, set_gold_call
 
-    set_gold_call(call_id, bool(body.enabled))
+    try:
+        set_gold_call(call_id, bool(body.enabled))
+    except GoldCallBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return call_correction_benchmark(call_id)
 
 

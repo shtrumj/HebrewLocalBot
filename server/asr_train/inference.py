@@ -249,3 +249,35 @@ def transcribe_with_active_model(
         language=language if language != "auto" else None,
         **{k: v for k, v in kwargs.items() if k != "path_or_hf_repo"},
     )
+
+
+def adapter_folder(path: str | Path) -> Path:
+    """The run folder of an adapter given as a path or as a bare run name."""
+    folder = Path(path)
+    if folder.is_absolute():
+        return folder
+    if len(folder.parts) == 1:
+        from server.asr_train import train
+
+        return train.ADAPTERS_ROOT / folder
+    return ROOT / folder
+
+
+def trained_calls(path: str | Path) -> set[str]:
+    """Calls this adapter learned from, including those that picked its best pass.
+
+    Runs made before clip reports existed return an empty set.
+    """
+    if not path:
+        return set()
+    from server.asr_train.quality import read_json
+
+    folder = adapter_folder(path)
+    if not (folder / "clip_report.json").is_file() and folder.name == "adapters":
+        folder = folder.parent
+    report = read_json(folder / "clip_report.json")
+    meta = read_json(folder / "train_meta.json")
+    calls = {str(c.get("call_id") or "") for c in report.get("clips") or [] if isinstance(c, dict)}
+    calls.update(str(c or "") for c in meta.get("validation_calls") or [])
+    calls.discard("")
+    return calls

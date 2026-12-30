@@ -165,6 +165,53 @@ def _is_cut(text: str) -> bool:
     return len(text) == 90 and text.endswith("…")
 
 
+def latest_clip_report(adapters_root: Path) -> tuple[list[dict[str, Any]], list[float]]:
+    """Per-clip losses and pass means of the newest finished run."""
+    from server.asr_train.quality import read_json
+
+    if not adapters_root.is_dir():
+        return [], []
+    for folder in sorted(adapters_root.iterdir(), reverse=True):
+        report = read_json(folder / "clip_report.json")
+        if not report.get("clips"):
+            continue
+        meta = read_json(folder / "train_meta.json")
+        means = [float(row.get("train_loss") or 0.0) for row in meta.get("passes") or []]
+        return [c for c in report["clips"] if isinstance(c, dict)], means
+    return [], []
+
+
+class _HeardLookup:
+    """What the base model heard in a clip, from caches only."""
+
+    def __init__(self, folder: Path) -> None:
+        from server.asr_train.quality import AlignCache, read_json
+        from server.config import MODEL
+
+        self.align = AlignCache(folder / "asr_align_cache.json")
+        self.decoded = read_json(folder / "asr_decodes" / f"base-{MODEL.replace('/', '--')}.json")
+        self.memo: dict[str, str] = {}
+
+    def get(self, row: dict[str, Any]) -> str:
+        from server.asr_train.quality import clip_digest, heard_text
+        from server.corrections import _clip_full_path, _norm_text
+
+        cid = str(row.get("id") or "")
+        if cid in self.memo:
+            return self.memo[cid]
+        text = ""
+        clip = _clip_full_path(str(row.get("clip_path") or ""))
+        if (self.align.data or self.decoded) and clip is not None and clip.is_file():
+            digest = clip_digest(clip)
+            words = self.align.data.get(f"{self.align.model}|{digest}")
+            if isinstance(words, list) and words:
+                text = heard_text(words)
+            else:
+                text = heard_text([{"text": _norm_text(self.decoded.get(f"{cid}:{digest}"))}])
+        self.memo[cid] = text
+        return text
+
+
 def build_review_queue(
     *,
     path: Path | None = None,
@@ -173,15 +220,23 @@ def build_review_queue(
     state_path: Path | None = None,
     gold_calls: list[str] | None = None,
     limit: int = REVIEW_LIMIT,
+    held_calls: list[str] | None = None,
 ) -> dict[str, Any]:
-    from server.asr_score import load_gold_calls, load_score_report
+    from server.asr_score import load_gold_calls, load_held_calls, load_score_report, text_match_score
+    from server.asr_train.quality import extra_edge_words, hard_hits, read_json, source_id
+    from server.corrections import canonical_gold_text
 
     rows = _all_rows(path)
     by_id = {str(row.get("id") or ""): row for row in rows}
     if score is None:
         score = load_score_report() or {}
+    if held_calls is None:
+        held_calls = load_held_calls() if gold_calls is None else []
+    held_set = set(held_calls)
     if gold_calls is None:
         gold_calls = load_gold_calls()
+    folder = (progress_path or PROGRESS_PATH).parent
+    heard = _HeardLookup(folder)
     gold_set = set(gold_calls)
     decisions = load_review_state(state_path)
 
@@ -246,7 +301,48 @@ def build_review_queue(
             },
         )
 
-    for hard in hard_training_clips(progress_path):
+    report, means = latest_clip_report(folder / "asr_adapters")
+    for entry in report:
+        cid = str(entry.get("id") or "")
+        row = by_id.get(source_id(cid, by_id))
+        if row is None or str(row.get("call_id") or "") in gold_set:
+            continue
+        if str(row.get("status") or "") == "silence":
+            continue
+        trained = str(entry.get("sentence") or "")
+        hits = hard_hits(entry.get("losses") or [], means) if trained.strip() else []
+        if not hits:
+            continue
+        # Loss measured on text that was edited since then says nothing about the new text.
+        if cid == str(row.get("id")) and trained != canonical_gold_text(row.get("after_text")):
+            continue
+        add(
+            row,
+            rank=1,
+            weight=-float(max(hits)),
+            reason=f"הקליפ נשאר עם loss גבוה באימון, {len(hits)} פעמים, עד loss {max(hits):.2f}.",
+            kind="training",
+            extra={"train_loss": round(float(max(hits)), 2)},
+        )
+
+    for row in rows:
+        call_id = str(row.get("call_id") or "")
+        text = _norm(row.get("after_text"))
+        if call_id in gold_set or not text or str(row.get("status") or "") == "silence":
+            continue
+        if call_id in held_set:
+            add(
+                row,
+                rank=5,
+                weight=text_match_score(heard.get(row), text),
+                reason="השיחה הזו הוצאה מתקן הזהב. הקליפ ייכנס לאימון רק אחרי שתאשר את הטקסט שלו.",
+                kind="held",
+            )
+        extra = extra_edge_words(text, heard.get(row))
+        if extra:
+            add(row, rank=1, weight=-0.1 * extra["words"], reason=extra["reason"], kind="mismatch")
+
+    for hard in [] if report else hard_training_clips(progress_path):
         for row in rows:
             if str(row.get("call_id") or "") != hard["call_id"]:
                 continue
@@ -266,11 +362,10 @@ def build_review_queue(
                 extra={"train_loss": hard["loss"]},
             )
 
-    from server.asr_train.quality import read_json, source_id
-
-    quality = read_json((progress_path or PROGRESS_PATH).with_name("asr_train_quality.json"))
+    quality = read_json(folder / "asr_train_quality.json")
     for entry in quality.get("clips") or []:
-        if not isinstance(entry, dict):
+        # Mismatches are recomputed above from today's text.
+        if not isinstance(entry, dict) or entry.get("kind") == "mismatch":
             continue
         row = by_id.get(source_id(str(entry.get("id") or ""), by_id))
         if row is None or str(row.get("call_id") or "") in gold_set:
@@ -307,20 +402,26 @@ def build_review_queue(
                 kind="short",
             )
 
-    ordered_all = sorted(
-        picked.values(),
-        key=lambda item: (item["rank"], item["weight"], item["id"]),
-    )
+    # Training problems come first: they shape the next model.
+    order = {1: 0, 0: 1, 5: 2, 2: 3, 4: 4, 3: 5}
+
+    def handled(item: dict[str, Any]) -> int:
+        status = (decisions.get(item["id"]) or {}).get("status")
+        return {"skipped": 1, "checked": 2}.get(status, 0)
+
+    def sort_key(item: dict[str, Any]):
+        return (handled(item), order[item["rank"]], item["weight"], item["id"])
+
+    ordered_all = sorted(picked.values(), key=sort_key)
     # Keep room for each kind of problem, so weak gold clips do not hide
     # the training clips that stayed hard.
     limit = max(1, int(limit))
-    quotas = {0: 10, 1: 6, 2: 2, 3: 2}
-    if any(item["rank"] == 4 for item in ordered_all):
-        quotas = {0: 7, 1: 5, 4: 6, 2: 1, 3: 1}
+    quotas = {1: 12, 0: 3, 5: 3, 4: 2, 2: 1, 3: 1}
     chosen: list[dict[str, Any]] = []
     chosen_ids: set[str] = set()
+    # Clips already checked or skipped only fill leftover room.
     for rank, quota in quotas.items():
-        group = [item for item in ordered_all if item["rank"] == rank][:quota]
+        group = [item for item in ordered_all if item["rank"] == rank and not handled(item)][:quota]
         for item in group:
             chosen.append(item)
             chosen_ids.add(item["id"])
@@ -330,9 +431,10 @@ def build_review_queue(
         if item["id"] not in chosen_ids:
             chosen.append(item)
             chosen_ids.add(item["id"])
-    ordered = sorted(
-        chosen[:limit],
-        key=lambda item: (item["rank"], item["weight"], item["id"]),
+    ordered = sorted(chosen[:limit], key=sort_key)
+    remaining = sum(
+        1 for item in ordered_all
+        if item["rank"] in (1, 5) and item["id"] not in {c["id"] for c in ordered} and not decisions.get(item["id"])
     )
 
     details = _call_details({str(by_id[item["id"]].get("call_id") or "") for item in ordered}, path)
@@ -343,6 +445,11 @@ def build_review_queue(
         call = details.get(call_id) or {}
         decision = decisions.get(item["id"]) or {}
         clip_path = str(row.get("clip_path") or "").strip()
+        if "model_text" not in item and call_id not in gold_set:
+            said = heard.get(row)
+            if said:
+                item["model_text"] = said
+                item["model_score"] = text_match_score(said, str(row.get("after_text") or ""))
         clips.append(
             {
                 "id": item["id"],
@@ -379,6 +486,7 @@ def build_review_queue(
         "checked": checked,
         "skipped": skipped,
         "pending": len(clips) - checked - skipped,
+        "remaining": remaining,
         "gold_calls": list(gold_calls),
         "model_score": score.get("model_score"),
         "measured": score.get("measured"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -135,6 +136,9 @@ def pcm_file_to_wav(pcm_path: Path, wav_path: Path, *, sample_rate: int = 16_000
     return write_wav_pcm16(wav_path, pcm, sample_rate=sample_rate)
 
 
+_SEGMENTS_LOCK = threading.RLock()
+
+
 def save_segments(call_id: str, segments: list[dict[str, Any]]) -> Path:
     path = catalog_dir(call_id) / "segments.json"
     payload = {
@@ -142,8 +146,20 @@ def save_segments(call_id: str, segments: list[dict[str, Any]]) -> Path:
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "segments": segments,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _SEGMENTS_LOCK:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+def save_segments_if_unchanged(
+    call_id: str, expected: list[dict[str, Any]], segments: list[dict[str, Any]]
+) -> bool:
+    """Save only when nobody wrote this call's segments since ``expected`` was read."""
+    with _SEGMENTS_LOCK:
+        if load_segments(call_id) != expected:
+            return False
+        save_segments(call_id, segments)
+        return True
 
 
 def load_segments(call_id: str) -> list[dict[str, Any]]:

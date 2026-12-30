@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -522,17 +524,41 @@ def _words_for_span(
     return kept
 
 
+_AUDIO_KINDS = ("caller", "agent", "mixed")
+
+
+def _audio_kinds_needed(call_id: str, segments: list[dict[str, Any]]) -> list[str]:
+    """The channels holding sentences that still miss an ASR score."""
+    from server.voice_catalog import audio_path
+
+    available = []
+    for kind in _AUDIO_KINDS:
+        path = audio_path(call_id, kind)
+        if path is not None and path.exists() and path.stat().st_size >= 64:
+            available.append(kind)
+    if not available:
+        return []
+    fallback = "mixed" if "mixed" in available else available[0]
+    wanted = set()
+    for seg in segments or []:
+        if _segment_missing_asr(seg):
+            speaker = str(seg.get("speaker") or "mixed")
+            wanted.add(speaker if speaker in available else fallback)
+    return [kind for kind in available if kind in wanted]
+
+
 def decode_saved_audio_words(
     call_id: str,
     *,
     language: str = "he",
     decode_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
+    kinds: Iterable[str] = _AUDIO_KINDS,
 ) -> dict[str, list[dict[str, Any]]]:
     """Decode saved legs for word probabilities. Does not rewrite transcript text."""
     from server.voice_catalog import audio_path
 
     decoded: dict[str, list[dict[str, Any]]] = {}
-    for kind in ("caller", "agent", "mixed"):
+    for kind in kinds:
         path = audio_path(call_id, kind)
         if path is None or not path.exists() or path.stat().st_size < 64:
             continue
@@ -542,28 +568,87 @@ def decode_saved_audio_words(
             else:
                 words = _decode_file_words(path, language=language)
         except Exception:
-            logger.debug("ASR confidence decode failed for %s %s", call_id, kind, exc_info=True)
+            logger.warning("ASR confidence decode failed for %s %s", call_id, kind, exc_info=True)
             continue
+        if words is None:
+            # Training took the GPU. Leave the scores missing for a later try.
+            return {}
         decoded[kind] = compact_asr_words(words)
     return decoded
 
 
-def _decode_file_words(path: Path, *, language: str = "he") -> list[dict[str, Any]]:
-    from server.asr_train.train import training_busy
-    from server.call_summary import transcribe_file
-    from server.config import DEFAULT_LANGUAGE, MODEL, load_credentials
+# Long recordings are decoded in pieces so a live call can take the GPU between them.
+_DECODE_PIECE_SECONDS = 60
 
-    if training_busy():
-        logger.info("skipping ASR confidence backfill while training is running")
-        return []
-    creds = load_credentials()
-    result = transcribe_file(
-        path,
-        language=language or DEFAULT_LANGUAGE,
-        model=creds.get("model", MODEL),
-        mark_context=False,
-    )
-    return list(result.get("words") or [])
+
+def _decode_pieces(samples, rate: int = 16_000):
+    """Yield (offset, piece), cutting each piece at a quiet moment near its end."""
+    import numpy as np
+
+    size = _DECODE_PIECE_SECONDS * rate
+    frame = rate // 10
+    start = 0
+    while samples.size - start > size + 15 * rate:
+        lo = start + size - 10 * rate
+        window = samples[lo : start + size].reshape(-1, frame)
+        quiet = int(np.argmin((window**2).mean(axis=1)))
+        end = lo + quiet * frame + frame // 2
+        yield start / rate, samples[start:end]
+        start = end
+    yield start / rate, samples[start:]
+
+
+def _decode_file_words(path: Path, *, language: str = "he") -> list[dict[str, Any]] | None:
+    """Word probabilities from base Whisper. None means training is running.
+
+    The adapter pass and the text cleanup of ``transcribe_file`` are skipped:
+    the probabilities come from this base pass alone.
+    """
+    from server.asr_enhance import build_initial_prompt, filter_whisper_segments
+    from server.asr_train.inference import _as_float_audio
+    from server.asr_train.train import training_busy
+    from server.config import DEFAULT_LANGUAGE, MODEL, load_credentials
+    from server.mlx_gpu import mlx_transcribe
+
+    lang = language or DEFAULT_LANGUAGE
+    prompt = build_initial_prompt(language=lang, known_terms=None)
+    kwargs: dict[str, Any] = {
+        "path_or_hf_repo": load_credentials().get("model", MODEL),
+        "language": lang if lang != "auto" else None,
+        "verbose": None,
+        "temperature": (0.0, 0.2, 0.4),
+        "no_speech_threshold": 0.65,
+        "compression_ratio_threshold": 2.4,
+        "logprob_threshold": -0.85,
+        "condition_on_previous_text": False,
+        "word_timestamps": True,
+    }
+    raw: list[dict[str, Any]] = []
+    for offset, piece in _decode_pieces(_as_float_audio(path)):
+        _wait_for_idle_line()
+        if training_busy():
+            logger.info("skipping ASR confidence backfill while training is running")
+            return None
+        result = mlx_transcribe(
+            piece, **kwargs, **({"initial_prompt": prompt[:224]} if prompt else {})
+        )
+        for seg in result.get("segments") or []:
+            raw.append({**seg, "offset": offset})
+    words: list[dict[str, Any]] = []
+    for seg in filter_whisper_segments(raw):
+        for word in seg.get("words") or []:
+            text = (word.get("word") or "").strip()
+            if not text:
+                continue
+            words.append(
+                {
+                    "text": text,
+                    "t0": seg["offset"] + float(word.get("start") or seg.get("start") or 0.0),
+                    "t1": seg["offset"] + float(word.get("end") or seg.get("end") or 0.0),
+                    "probability": float(word.get("probability") or 0.0),
+                }
+            )
+    return words
 
 
 def backfill_asr_confidence(
@@ -577,7 +662,10 @@ def backfill_asr_confidence(
     if not any(_segment_missing_asr(seg) for seg in segments or []):
         return [refresh_segment_asr(seg) if seg.get("asr_words") else dict(seg) for seg in segments]
     decoded = words_by_speaker if words_by_speaker is not None else decode_saved_audio_words(
-        call_id, language=language, decode_fn=decode_fn
+        call_id,
+        language=language,
+        decode_fn=decode_fn,
+        kinds=_audio_kinds_needed(call_id, segments),
     )
     if not decoded:
         return [dict(seg) for seg in segments]
@@ -588,7 +676,10 @@ def backfill_asr_confidence(
             out.append(refresh_segment_asr(copied) if copied.get("asr_words") else copied)
             continue
         speaker = str(copied.get("speaker") or "mixed")
-        pool = decoded.get(speaker) or decoded.get("mixed") or next(iter(decoded.values()), [])
+        if speaker in decoded:
+            pool = decoded[speaker]
+        else:
+            pool = decoded.get("mixed") or next(iter(decoded.values()), [])
         words = _words_for_span(
             pool,
             float(copied.get("t0") or 0.0),
@@ -601,6 +692,14 @@ def backfill_asr_confidence(
     return out
 
 
+def _edited_asr_changed(seg: dict[str, Any], next_seg: dict[str, Any]) -> bool:
+    return (
+        next_seg.get("asr_confidence") != seg.get("asr_confidence")
+        or next_seg.get("asr_confidence_mean") != seg.get("asr_confidence_mean")
+        or bool(next_seg.get("asr_manual")) != bool(seg.get("asr_manual"))
+    )
+
+
 def ensure_sentence_scores(
     call_id: str,
     *,
@@ -611,25 +710,57 @@ def ensure_sentence_scores(
     backfill_asr: bool = True,
 ) -> list[dict[str, Any]]:
     """Fill missing sentence scores on a saved call without changing transcript text."""
-    from server.asr_enhance import crm_lexicon, domain_lexicon
     from server.voice_catalog import (
         ensure_split_segments,
-        load_manifest,
         load_segments,
-        save_segments,
+        save_segments_if_unchanged,
         without_reviewed_loose,
     )
 
-    segments = ensure_split_segments(call_id)
+    decoded: dict[str, list[dict[str, Any]]] | None = None
+    for _attempt in range(3):
+        segments = ensure_split_segments(call_id)
+        snapshot = load_segments(call_id)
+        if [s.get("text") for s in snapshot] != [s.get("text") for s in segments]:
+            continue
+        if backfill_asr and decoded is None and any(_segment_missing_asr(s) for s in segments):
+            decoded = decode_saved_audio_words(
+                call_id,
+                language=language,
+                decode_fn=decode_fn,
+                kinds=_audio_kinds_needed(call_id, segments),
+            )
+            if load_segments(call_id) != snapshot:
+                continue
+        words = decoded or {}
+        # A sentence moved to a channel that was not decoded waits for the next run.
+        if words and any(kind not in words for kind in _audio_kinds_needed(call_id, segments)):
+            words = {}
+        scored = _score_segments(call_id, segments, words, score_fn=score_fn, use_model=use_model)
+        if scored is None:
+            return segments
+        if save_segments_if_unchanged(call_id, snapshot, scored):
+            return without_reviewed_loose(load_segments(call_id) or scored)
+    logger.info("segments of %s kept changing; sentence scores postponed", call_id)
+    return ensure_split_segments(call_id)
+
+
+def _score_segments(
+    call_id: str,
+    segments: list[dict[str, Any]],
+    decoded: dict[str, list[dict[str, Any]]],
+    *,
+    score_fn: Callable[[str, str], dict] | None,
+    use_model: bool,
+) -> list[dict[str, Any]] | None:
+    """Scored copy of ``segments``, or None when nothing changed."""
+    from server.asr_enhance import attach_dialogue_marks, crm_lexicon, domain_lexicon
+    from server.voice_catalog import load_manifest
+
     originals = [str(seg.get("text") or "") for seg in segments]
     changed = False
-    if backfill_asr and any(_segment_missing_asr(seg) for seg in segments):
-        filled = backfill_asr_confidence(
-            call_id,
-            segments,
-            language=language,
-            decode_fn=decode_fn,
-        )
+    if decoded:
+        filled = backfill_asr_confidence(call_id, segments, words_by_speaker=decoded)
         if filled != segments:
             segments = filled
             changed = True
@@ -640,17 +771,12 @@ def ensure_sentence_scores(
             rescored.append(seg)
             continue
         next_seg = apply_edited_asr(seg)
-        if (
-            next_seg.get("asr_confidence") != seg.get("asr_confidence")
-            or next_seg.get("asr_confidence_mean") != seg.get("asr_confidence_mean")
-            or bool(next_seg.get("asr_manual")) != bool(seg.get("asr_manual"))
-        ):
+        if _edited_asr_changed(seg, next_seg):
             edited_changed = True
         rescored.append(next_seg)
     if edited_changed:
         segments = rescored
         changed = True
-    from server.asr_enhance import attach_dialogue_marks
 
     before_loose = [seg.get("loose") for seg in segments]
     segments = attach_dialogue_marks(segments)
@@ -678,15 +804,94 @@ def ensure_sentence_scores(
             use_model=use_model,
         )
         changed = True
+    if not changed:
+        return None
     for seg, text in zip(segments, originals):
         seg["text"] = text
-    if changed:
-        save_segments(call_id, segments)
-        segments = without_reviewed_loose(load_segments(call_id) or segments)
-        for seg, text in zip(segments, originals):
-            if text:
-                seg["text"] = text
     return segments
+
+
+# One background worker scores calls, so opening a call never waits for Whisper.
+_SCORE_RETRY_SECONDS = 600.0
+_score_jobs_lock = threading.Lock()
+_score_queue: list[str] = []
+_score_active = ""
+_score_worker: threading.Thread | None = None
+_score_retry_at: dict[str, float] = {}
+
+
+def _wait_for_idle_line() -> None:
+    from server.server_restart import file_asr_busy, live_call_busy, score_is_busy
+
+    while live_call_busy() or file_asr_busy() or score_is_busy():
+        time.sleep(2.0)
+
+
+def _needs_scores(call_id: str, segments: list[dict[str, Any]]) -> bool:
+    from server.asr_enhance import attach_dialogue_marks
+
+    if not segments:
+        return False
+    for seg in segments:
+        if _segment_missing_consistency(seg) or not weak_marks_current(seg):
+            return True
+        if str(seg.get("source") or "") == "correction" and _edited_asr_changed(
+            seg, apply_edited_asr(seg)
+        ):
+            return True
+    marked = attach_dialogue_marks(segments)
+    if [s.get("loose") for s in marked] != [s.get("loose") for s in segments]:
+        return True
+    return any(_segment_missing_asr(s) for s in segments) and bool(
+        _audio_kinds_needed(call_id, segments)
+    )
+
+
+def _run_score_jobs() -> None:
+    global _score_active, _score_worker
+    while True:
+        with _score_jobs_lock:
+            if not _score_queue:
+                _score_active = ""
+                _score_worker = None
+                return
+            _score_active = call_id = _score_queue.pop(0)
+        unfinished = True
+        try:
+            unfinished = _needs_scores(call_id, ensure_sentence_scores(call_id))
+        except Exception:
+            logger.exception("background sentence scoring failed for %s", call_id)
+        with _score_jobs_lock:
+            if unfinished:
+                _score_retry_at[call_id] = time.monotonic() + _SCORE_RETRY_SECONDS
+            _score_active = ""
+
+
+def sentence_scores_pending(call_id: str) -> bool:
+    with _score_jobs_lock:
+        return call_id == _score_active or call_id in _score_queue
+
+
+def schedule_sentence_scores(call_id: str, segments: list[dict[str, Any]]) -> bool:
+    """Queue missing scores for one call. True while that work is queued or running."""
+    global _score_worker
+    if not sentence_scores_pending(call_id):
+        if _score_retry_at.get(call_id, 0.0) > time.monotonic():
+            return False
+        if not _needs_scores(call_id, segments):
+            return False
+    with _score_jobs_lock:
+        if call_id != _score_active:
+            # The call opened last is the one somebody is looking at.
+            if call_id in _score_queue:
+                _score_queue.remove(call_id)
+            _score_queue.insert(0, call_id)
+        if _score_worker is None:
+            _score_worker = threading.Thread(
+                target=_run_score_jobs, name="sentence-scores", daemon=True
+            )
+            _score_worker.start()
+    return True
 
 
 def _match_segment_index(

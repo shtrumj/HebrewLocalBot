@@ -409,3 +409,71 @@ def test_tika_is_blocked_below_the_consistency_floor():
     assert consistency_allows_tika(0.59) is False
     assert consistency_allows_tika(0.60) is True
     assert consistency_allows_tika(None) is True
+
+
+def _unscored_call(tmp_path: Path, monkeypatch, call_id: str) -> None:
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.storage.get_call_storage_path", lambda call_id, path=None: "")
+    base = catalog_dir(call_id)
+    for kind in ("caller", "agent", "mixed"):
+        write_wav_pcm16(base / f"{kind}.wav", b"\x00\x10" * 1600)
+    save_manifest(call_id, {"caller": "0500000000"})
+    save_segments(
+        call_id,
+        [
+            {"speaker": "agent", "text": "אני בודק", "t0": 0.0, "t1": 1.0, "final": True},
+            {"speaker": "agent", "text": "שלום לך", "t0": 5.0, "t1": 6.0, "final": True},
+        ],
+    )
+
+
+def test_backfill_decodes_only_needed_channels_and_keeps_newer_edits(tmp_path: Path, monkeypatch):
+    _unscored_call(tmp_path, monkeypatch, "call-edit")
+    decoded = []
+
+    def decode(path: Path):
+        decoded.append(path.stem)
+        edited = load_segments("call-edit")
+        edited[1]["text"] = "טקסט שנערך בינתיים"
+        edited[1]["source"] = "correction"
+        save_segments("call-edit", edited)
+        return [{"text": "אני", "t0": 0.1, "t1": 0.4, "probability": 0.7}]
+
+    scored = ensure_sentence_scores(
+        "call-edit", decode_fn=decode, score_fn=_loose_score, use_model=False
+    )
+    assert decoded == ["agent"]
+    assert scored[1]["text"] == "טקסט שנערך בינתיים"
+    saved = load_segments("call-edit")
+    assert saved[1]["text"] == "טקסט שנערך בינתיים"
+    assert saved[0]["asr_confidence"] == 0.7
+
+
+def test_background_scores_run_once_per_call(tmp_path: Path, monkeypatch):
+    import threading
+    import time
+
+    from server import sentence_scores
+
+    _unscored_call(tmp_path, monkeypatch, "call-bg")
+    release = threading.Event()
+    runs = []
+
+    def fake(call_id):
+        runs.append(call_id)
+        release.wait(5)
+        return ensure_sentence_scores(
+            call_id, decode_fn=lambda _p: [], score_fn=_loose_score, use_model=False
+        )
+
+    monkeypatch.setattr(sentence_scores, "ensure_sentence_scores", fake)
+    segments = load_segments("call-bg")
+    assert sentence_scores.schedule_sentence_scores("call-bg", segments) is True
+    assert sentence_scores.schedule_sentence_scores("call-bg", segments) is True
+    release.set()
+    deadline = time.time() + 10
+    while sentence_scores.sentence_scores_pending("call-bg") and time.time() < deadline:
+        time.sleep(0.02)
+    assert runs == ["call-bg"]
+    assert sentence_scores.schedule_sentence_scores("call-bg", load_segments("call-bg")) is False

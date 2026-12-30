@@ -58,10 +58,10 @@ def test_wizard_picks_relevant_clips_in_order(tmp_path: Path):
         gold_calls=["gold"],
     )
     ids = [clip["id"] for clip in queue["clips"]]
-    assert ids == ["gold-bad", "hard", "long", "short"]
-    assert queue["clips"][0]["model_text"] == "תודה."
-    assert "gold" in queue["clips"][0]["kinds"]
-    assert "training" in queue["clips"][1]["kinds"]
+    assert ids == ["hard", "gold-bad", "long", "short"]
+    assert queue["clips"][1]["model_text"] == "תודה."
+    assert "gold" in queue["clips"][1]["kinds"]
+    assert "training" in queue["clips"][0]["kinds"]
 
     save_review_decision("gold-bad", "checked", path=state)
     save_review_decision("hard", "skipped", path=state)

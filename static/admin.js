@@ -938,18 +938,20 @@ function renderCallDetail(call, callId, options = {}) {
       : "אין תמליל לייצוא";
   }
   renderShareLink(call);
-  callDetailAudio.innerHTML =
-    kinds
-      .filter(([k]) => audio[k])
-      .map(([k, label]) =>
-        callPlayerMarkup(
-          label,
-          `/api/calls/${encodeURIComponent(id)}/audio/${k}`
+  if (!options.keepAudio) {
+    callDetailAudio.innerHTML =
+      kinds
+        .filter(([k]) => audio[k])
+        .map(([k, label]) =>
+          callPlayerMarkup(
+            label,
+            `/api/calls/${encodeURIComponent(id)}/audio/${k}`
+          )
         )
-      )
-      .join("") ||
-    `<p class="live-empty">אין הקלטה מקומית לשיחה זו.</p>`;
-  bindCallPlayers(callDetailAudio);
+        .join("") ||
+      `<p class="live-empty">אין הקלטה מקומית לשיחה זו.</p>`;
+    bindCallPlayers(callDetailAudio);
+  }
 
   const segments = Array.isArray(call.segments) ? call.segments : [];
   if (segments.length) {
@@ -2030,16 +2032,115 @@ function beginTurnEdit(article) {
   });
 }
 
+const callScoresStatus = document.getElementById("callScoresStatus");
+let callDetailToken = 0;
+let callDetailLoading = false;
+
+function callDetailActionButtons() {
+  return [...(callDetailDialog?.querySelectorAll('.call-dialog-actions button:not([value="cancel"])') || [])];
+}
+
+function setCallScoresStatus(text) {
+  if (!callScoresStatus) return;
+  callScoresStatus.textContent = text;
+  callScoresStatus.hidden = !text;
+}
+
+// A late action from an earlier call may re-enable a button while this one loads.
+callDetailDialog?.addEventListener(
+  "click",
+  (event) => {
+    if (!callDetailLoading) return;
+    if (!event.target.closest?.('.call-dialog-actions button:not([value="cancel"])')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  },
+  true
+);
+
+function callDetailInUse(idleDisabled) {
+  if (callDetailSpeakers.querySelector(".speaker-turn.editing, .turn-play.is-playing, .turn-play.is-buffering")) {
+    return true;
+  }
+  return callDetailActionButtons().some((button) => button.disabled && !idleDisabled.has(button));
+}
+
+async function followCallScores(callId, token) {
+  const current = () => token === callDetailToken && callDetailDialog.open;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const idleDisabled = new Set(callDetailActionButtons().filter((button) => button.disabled));
+  idleDisabled.delete(trainEvalBtn);
+  idleDisabled.delete(goldStandardBtn);
+  setCallScoresStatus("מחשב ציוני משפטים ברקע. אפשר להשתמש בשיחה בינתיים.");
+  try {
+    let data = { pending: true };
+    let delay = 4000;
+    while (true) {
+      await wait(delay);
+      if (!current()) return;
+      const before = activeCallDetail;
+      const res = await apiFetch(`/api/admin/calls/${encodeURIComponent(callId)}/scores`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json();
+      if (!current()) return;
+      if (data.pending) continue;
+      if (callDetailInUse(idleDisabled)) {
+        setCallScoresStatus("ציוני המשפטים מוכנים ויוצגו כשתסיים את הפעולה הנוכחית.");
+        while (callDetailInUse(idleDisabled)) {
+          await wait(1000);
+          if (!current()) return;
+        }
+      } else if (before === activeCallDetail) {
+        break;
+      }
+      // The transcript may have changed meanwhile, so read it again.
+      delay = 0;
+    }
+    setCallScoresStatus("");
+    if (!activeCallDetail || !Array.isArray(data.segments) || !data.segments.length) return;
+    const { pending, ...scores } = data;
+    const scroll = callDetailSpeakers.scrollTop;
+    renderCallDetail(
+      { ...activeCallDetail, ...scores, scores_pending: false },
+      callId,
+      { reloadContact: false, keepAudio: true }
+    );
+    callDetailSpeakers.scrollTop = scroll;
+  } catch (_) {
+    if (current()) setCallScoresStatus("");
+  }
+}
+
 callDetailDialog?.addEventListener("close", () => {
+  callDetailToken += 1;
   stopTurnPlayback();
   stopKaraokeSync();
 });
 
 async function openCallDetail(callId) {
   if (!callDetailDialog || !callId) return;
+  const token = ++callDetailToken;
   stopTurnPlayback();
   stopKaraokeSync();
   activeCallDetailId = callId;
+  activeCallDetail = null;
+  callDetailLoading = true;
+  for (const button of callDetailActionButtons()) button.disabled = true;
+  for (const button of [trainEvalBtn, goldStandardBtn]) button?.setAttribute("aria-pressed", "false");
+  if (goldStandardBtn) {
+    goldStandardBtn.dataset.blocked = "";
+    goldStandardBtn.removeAttribute("aria-disabled");
+  }
+  setCallScoresStatus("");
+  contactSuggestToken += 1;
+  hideContactSuggestion();
+  renderShareLink({});
+  for (const box of [callDetailSummary, callDetailTika]) {
+    if (box) {
+      box.hidden = true;
+      box.innerHTML = "";
+    }
+  }
   callDetailTitle.textContent = "טוען שיחה…";
   callDetailMeta.textContent = "";
   if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = "";
@@ -2087,9 +2188,19 @@ async function openCallDetail(callId) {
         };
       }
     }
+    if (token !== callDetailToken) return;
     if (!call) throw new Error("missing");
+    callDetailLoading = false;
+    for (const button of [speakerFocusBtn, compareElevenBtn, weakSentencesBtn]) {
+      if (button) button.disabled = false;
+    }
     renderCallDetail(call, callId);
+    if (call.scores_pending) followCallScores(callId, token);
   } catch (err) {
+    if (token !== callDetailToken) return;
+    callDetailLoading = true;
+    for (const button of callDetailActionButtons()) button.disabled = true;
+    callDetailTitle.textContent = "השיחה לא נטענה";
     callDetailSpeakers.innerHTML = `<p class="live-empty">לא ניתן לפתוח את השיחה.</p>`;
   }
 }
@@ -3587,8 +3698,14 @@ function runSummaryLines(train) {
     else if (d) {
       const versus = d.against ? `האדפטר ${d.against}` : "מודל הבסיס";
       lines.push(`${d.activated ? "האדפטר החדש הופעל" : "האדפטר החדש לא הופעל ונשמר בדיסק"}: ${Number(d.candidate_score).toFixed(1)} מול ${Number(d.against_score).toFixed(1)} של ${versus}, על ${d.measured} קליפים זהים.`);
+      if (d.verdict === "within_noise") lines.push(`השיפור (${headlineScore({ baseline: "base_model" }, d.delta, true)}) קטן מכדי להבדיל אותו מרעש המדידה, ולכן המודל הפעיל נשאר.`);
+      else if (d.verdict === "not_better" && Number(d.delta_high) > 0) lines.push("הפער בין המודלים נמצא בטווח רעש המדידה, כלומר הדיוק שלהם דומה.");
+      if (d.remeasured) lines.push("ההשוואה חושבה מחדש על שיחות תקן הזהב הנוכחיות.");
+      if (d.excluded_calls?.length) lines.push(`שיחות שהוצאו מההשוואה כי אחד המודלים אומן עליהן: ${d.excluded_calls.join(", ")}.`);
     }
   }
+  const excluded = (score.excluded_calls || []).filter((id) => !(run?.decision?.excluded_calls || []).includes(id));
+  if (excluded.length) lines.push(`שיחות שהוצאו מהמדידה כי המודל אומן עליהן: ${excluded.join(", ")}.`);
   if (score.baseline === "base_model" && score.model_score != null) {
     if (score.wer != null) lines.push(`שגיאות מילים (WER): ${Number(score.wer).toFixed(1)}% במודל הפעיל, ${Number(score.base_wer).toFixed(1)}% במודל הבסיס.`);
     if (score.weighted_score != null) lines.push(`ציון משוקלל לפי אורך: ${Number(score.weighted_score).toFixed(1)} במודל הפעיל, ${Number(score.base_weighted_score).toFixed(1)} במודל הבסיס.`);
@@ -3956,8 +4073,14 @@ function repeatedHardClips(log) {
   return clips;
 }
 
-function renderHardClips(log) {
-  const clips = repeatedHardClips(log);
+function runHardClips(train) {
+  const fresh = train?.run_summary?.hard_clips;
+  if (Array.isArray(fresh) && !train?.busy) return fresh;
+  return repeatedHardClips(train?.progress?.log || []);
+}
+
+function renderHardClips(train) {
+  const clips = runHardClips(train).slice(0, 12);
   if (!clips.length) return "";
   return `
     <div class="loss-hard">
@@ -3979,7 +4102,7 @@ function renderHardClips(log) {
 
 function lossRecommendation(series, train) {
   const done = series.summary.filter((row) => row.complete && row.mean != null);
-  const hard = repeatedHardClips(train?.progress?.log || []);
+  const hard = runHardClips(train);
   const parts = [];
   if (done.length >= 2) {
     const last = done[done.length - 1];
@@ -4036,7 +4159,7 @@ function renderLossPanel(train) {
       </div>
       ${lossRecommendation(series, train)}
       ${renderGoldCallScores(train)}
-      ${renderHardClips(log)}
+      ${renderHardClips(train)}
     </section>`;
 }
 
@@ -5275,9 +5398,14 @@ summarizeCallBtn?.addEventListener("click", async (ev) => {
 function paintGoldStandard(info) {
   if (!goldStandardBtn) return;
   const marked = !!info?.gold;
+  const blocked = !marked && info?.gold_blocked ? String(info.gold_blocked) : "";
   goldStandardBtn.disabled = !activeCallDetailId;
   goldStandardBtn.setAttribute("aria-pressed", marked ? "true" : "false");
-  goldStandardBtn.textContent = marked ? "תקן זהב" : "סמן כתקן זהב";
+  // Stays clickable so the reason can be read on touch screens too.
+  goldStandardBtn.dataset.blocked = blocked;
+  goldStandardBtn.setAttribute("aria-disabled", blocked ? "true" : "false");
+  goldStandardBtn.title = blocked || "התמלול המתוקן נשמר. אימון חדש לא ידרוס אותו ויימדד מולו.";
+  goldStandardBtn.textContent = marked ? "תקן זהב" : blocked ? "תקן זהב חסום (שימשה לאימון)" : "סמן כתקן זהב";
 }
 
 function paintTrainEval(info) {
@@ -5369,6 +5497,10 @@ trainEvalBtn?.addEventListener("click", (ev) => {
 async function toggleGoldStandard() {
   if (!activeCallDetailId || !goldStandardBtn) return;
   const enabled = goldStandardBtn.getAttribute("aria-pressed") !== "true";
+  if (enabled && goldStandardBtn.dataset.blocked) {
+    if (callDetailRetranscribeStatus) callDetailRetranscribeStatus.textContent = goldStandardBtn.dataset.blocked;
+    return;
+  }
   goldStandardBtn.disabled = true;
   try {
     const res = await apiFetch(
@@ -5388,9 +5520,10 @@ async function toggleGoldStandard() {
         ? "השיחה נשמרה כתקן זהב. תמלול מחדש לא ידרוס אותה, והציון יימדד מולה."
         : "השיחה הוסרה מתקן הזהב.";
     }
-  } catch (_) {
+  } catch (err) {
     if (callDetailRetranscribeStatus) {
-      callDetailRetranscribeStatus.textContent = "שמירת תקן הזהב נכשלה.";
+      const detail = apiDetailText(err?.message);
+      callDetailRetranscribeStatus.textContent = /[א-ת]/.test(detail) ? detail : "שמירת תקן הזהב נכשלה.";
     }
   } finally {
     goldStandardBtn.disabled = !activeCallDetailId;
@@ -6236,6 +6369,8 @@ const reviewState = {
 const REVIEW_KIND_LABELS = {
   gold: "ציון נמוך בתקן זהב",
   training: "loss גבוה באימון",
+  mismatch: "חשד לטקסט עודף",
+  held: "ממתין לאישור לפני אימון",
   long: "קליפ ארוך",
   short: "קליפ קצר",
   quality: "בדיקת איכות לפני אימון",
@@ -6311,9 +6446,10 @@ function renderWizardStart() {
   const score = reviewState.meta.model_score;
   reviewWizardBody.innerHTML = `
     <p class="review-intro">
-      האשף בוחר את הקליפים שהכי משפיעים על הדיוק: קליפים של תקן הזהב שהמודל עדיין טועה בהם,
-      קליפים שנשארו עם loss גבוה באימון, קליפים שסוננו או סומנו בבדיקת האיכות, קליפים ארוכים מ־30 שניות וקליפים קצרים משנייה.
+      האשף בוחר את הקליפים שהכי משפיעים על הדיוק: קודם קליפי אימון שנשארו עם loss גבוה או שיש בהם חשד לטקסט עודף,
+      ואחריהם קליפים של תקן הזהב שהמודל עדיין טועה בהם, קליפים שסוננו או סומנו בבדיקת האיכות, קליפים ארוכים מ־30 שניות וקליפים קצרים משנייה.
     </p>
+    ${reviewState.meta.remaining ? `<p class="review-intro">עוד ${Number(reviewState.meta.remaining)} קליפי אימון ממתינים לבדיקה ויופיעו בסבב הבא.</p>` : ""}
     <div class="review-summary">
       <div><strong>${counts.total}</strong><span>קליפים לבדיקה</span></div>
       <div><strong>${counts.pending}</strong><span>ממתינים</span></div>
@@ -6443,6 +6579,7 @@ function renderWizardDone() {
   `;
   reviewWizardFoot.innerHTML = `
     <button type="button" class="ghost-btn" data-role="wizard-list">חזרה לרשימה</button>
+    ${reviewState.meta.remaining && counts.checked + counts.skipped ? `<button type="button" class="ghost-btn" data-role="wizard-more">טען קליפים נוספים</button>` : ""}
     ${counts.pending ? `<button type="button" class="ghost-btn" data-role="wizard-begin">המשך בדיקה</button>` : ""}
     <button type="button" class="ghost-btn" data-role="wizard-measure">מדוד שיפור</button>
     <button type="button" class="primary-btn" data-role="wizard-train">שפר מודל</button>
@@ -6557,6 +6694,25 @@ async function wizardAction(role, target) {
   if (reviewState.busy) return;
   if (role === "wizard-close") {
     reviewWizard?.close();
+    return;
+  }
+  if (role === "wizard-more") {
+    reviewState.busy = true;
+    target.disabled = true;
+    try {
+      if (await loadReviewWizard()) {
+        reviewState.stage = "start";
+        reviewState.index = 0;
+        renderWizard();
+      } else {
+        target.disabled = false;
+      }
+    } catch (_) {
+      wizardMessage("טעינת הקליפים נכשלה.", "error");
+      target.disabled = false;
+    } finally {
+      reviewState.busy = false;
+    }
     return;
   }
   if (role === "wizard-list") {

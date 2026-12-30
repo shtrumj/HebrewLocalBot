@@ -1310,10 +1310,21 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
         held_out = set(load_gold_calls())
     except Exception:
         held_out = set()
+    from server.asr_review import load_review_state
+    from server.asr_score import load_held_calls
+
+    awaiting_review = set(load_held_calls())
+    reviewed = (
+        {k for k, v in load_review_state().items() if (v or {}).get("status") == "checked"}
+        if awaiting_review
+        else set()
+    )
     held_clips = 0
     for row in _all_correction_rows(path):
         if str(row.get("call_id") or "") in held_out:
             held_clips += 1
+            continue
+        if str(row.get("call_id") or "") in awaiting_review and str(row.get("id") or "") not in reviewed:
             continue
         clip = (row.get("clip_path") or "").strip()
         silence = str(row.get("status") or "") == "silence"

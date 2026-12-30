@@ -19,6 +19,14 @@ EVAL_PATH = ROOT / "data" / "asr_eval_calls.json"
 GOLD_PATH = ROOT / "data" / "asr_gold_calls.json"
 PROBE_LIMIT = 6
 MAX_PROBE_SECONDS = 30.0
+# A new adapter replaces the active model only when its gain is clear of noise.
+MIN_ACTIVATION_GAIN = 0.5
+MIN_ACTIVATION_CONFIDENCE = 0.8
+_BOOTSTRAP_ROUNDS = 2000
+GOLD_BLOCKED_MESSAGE = (
+    "המודל הפעיל אומן על השיחה הזו, ולכן אי אפשר להוסיף אותה לתקן הזהב. "
+    "בחר שיחה שעדיין לא נכנסה לאימון."
+)
 _score_lock = threading.Lock()
 _score_thread: Optional[threading.Thread] = None
 
@@ -345,16 +353,45 @@ def is_gold_call(call_id: str) -> bool:
     return str(call_id or "").strip() in set(load_gold_calls())
 
 
+class GoldCallBlocked(ValueError):
+    """The active model trained on this call, so scoring on it would be biased."""
+
+
+def gold_block_reason(call_id: str) -> str:
+    from server.asr_train import inference
+
+    call_id = str(call_id or "").strip()
+    if call_id and call_id in inference.trained_calls(inference.active_adapter_path()):
+        return GOLD_BLOCKED_MESSAGE
+    return ""
+
+
 def set_gold_call(call_id: str, enabled: bool) -> list[str]:
     call_id = str(call_id or "").strip()
     calls = load_gold_calls()
     if not call_id:
         return calls
     if enabled and call_id not in calls:
+        reason = gold_block_reason(call_id)
+        if reason:
+            raise GoldCallBlocked(reason)
         calls.append(call_id)
     if not enabled:
         calls = [item for item in calls if item != call_id]
     return save_gold_calls(calls)
+
+
+def _hold_path() -> Path:
+    return GOLD_PATH.with_name("asr_train_hold.json")
+
+
+def load_held_calls() -> list[str]:
+    """Calls whose clips stay out of training until each one is reviewed."""
+    return _load_call_list(_hold_path())
+
+
+def save_held_calls(calls: list[str]) -> list[str]:
+    return _save_call_list(_hold_path(), calls)
 
 
 def set_eval_call(call_id: str, enabled: bool) -> list[str]:
@@ -403,10 +440,12 @@ def call_correction_benchmark(call_id: str, path=None) -> dict[str, Any]:
     full_score = _full_call_before_score(call_id, turns)
     if full_score is None:
         full_score = before_score
+    gold = call_id in load_gold_calls()
     return {
         "call_id": call_id,
         "enabled": call_id in load_eval_calls(),
-        "gold": call_id in load_gold_calls(),
+        "gold": gold,
+        "gold_blocked": "" if gold else gold_block_reason(call_id),
         "turns": turns,
         "before_score": before_score,
         "full_score": full_score,
@@ -757,10 +796,15 @@ def _decode_all(adapter: str, clips: list[tuple[Path, str]], *, strict: bool) ->
     return out
 
 
-def _compare(current: dict[str, float], other: str, refs: dict[str, str]) -> dict[str, Any] | None:
+def _compare(
+    current: dict[str, float], other: str, refs: dict[str, str], calls: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     """Compare on clips both models decoded, scoring both against today's text."""
+    from server.asr_train.inference import trained_calls
+
     data = DecodeCache(other).data
-    shared = [k for k in current if k in data]
+    seen = trained_calls(other) if calls else set()
+    shared = [k for k in current if k in data and (calls or {}).get(k) not in seen]
     if not shared:
         return None
     now = sum(current[k] for k in shared) / len(shared)
@@ -802,6 +846,64 @@ def _probe_rows(path=None) -> tuple[list[dict[str, Any]], list[str]]:
     return probes, gold_calls
 
 
+def _unseen_clips(clips, gold_calls, *adapters: str):
+    """Drop gold clips of calls any of these adapters trained on."""
+    from server.asr_train.inference import trained_calls
+
+    if not gold_calls:
+        return clips, gold_calls, []
+    seen: set[str] = set()
+    for adapter in adapters:
+        seen |= trained_calls(adapter)
+    leaked = [c for c in gold_calls if c in seen]
+    if not leaked:
+        return clips, gold_calls, []
+    kept = [item for item in clips if str(item[0].get("call_id") or "") not in seen]
+    return kept, [c for c in gold_calls if c not in seen], leaked
+
+
+def gain_confidence(deltas: list[float]) -> dict[str, float]:
+    """Paired bootstrap over clips: how sure we are that the mean gain is real."""
+    import numpy as np
+
+    values = np.asarray(deltas, dtype=np.float64)
+    if not values.size:
+        return {"confidence": 0.0, "low": 0.0, "high": 0.0}
+    rng = np.random.default_rng(3407)
+    means = np.empty(_BOOTSTRAP_ROUNDS)
+    for i in range(_BOOTSTRAP_ROUNDS):
+        means[i] = values[rng.integers(0, values.size, values.size)].mean()
+    low, high = np.percentile(means, [2.5, 97.5])
+    return {
+        "confidence": round(float((means > 0).mean()), 3),
+        "low": round(float(low), 2),
+        "high": round(float(high), 2),
+    }
+
+
+def judge_gain(new: list[float], old: list[float]) -> dict[str, Any]:
+    deltas = [a - b for a, b in zip(new, old)]
+    delta = sum(deltas) / len(deltas)
+    stats = gain_confidence(deltas)
+    if delta <= 0:
+        verdict = "not_better"
+    elif delta < MIN_ACTIVATION_GAIN or stats["confidence"] < MIN_ACTIVATION_CONFIDENCE:
+        verdict = "within_noise"
+    else:
+        verdict = "better"
+    return {
+        "candidate_score": round(sum(new) / len(new), 1),
+        "against_score": round(sum(old) / len(old), 1),
+        "delta": round(delta, 2),
+        "measured": len(deltas),
+        "verdict": verdict,
+        "confidence": stats["confidence"],
+        "delta_low": stats["low"],
+        "delta_high": stats["high"],
+        "min_gain": MIN_ACTIVATION_GAIN,
+    }
+
+
 def _clips(probes: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Path, str]]:
     from server.asr_train.quality import clip_digest
     from server.corrections import _clip_full_path
@@ -814,7 +916,7 @@ def _clips(probes: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Path, str
     return out
 
 
-def _build_report(adapter, clips, gold_calls, decoded, base, previous="") -> dict[str, Any]:
+def _build_report(adapter, clips, gold_calls, decoded, base, previous="", leaked=()) -> dict[str, Any]:
     from server.corrections import _wav_seconds
 
     eval_calls = load_eval_calls()
@@ -822,6 +924,7 @@ def _build_report(adapter, clips, gold_calls, decoded, base, previous="") -> dic
     model_pairs, base_pairs = [], []
     current: dict[str, float] = {}
     refs: dict[str, str] = {}
+    calls: dict[str, str] = {}
     for row, clip, key in clips:
         if key not in decoded or key not in base:
             continue
@@ -838,7 +941,7 @@ def _build_report(adapter, clips, gold_calls, decoded, base, previous="") -> dic
         seconds.append(_wav_seconds(clip) or _clip_seconds(row))
         model_pairs.append((hypothesis, after))
         base_pairs.append((base_text, after))
-        current[key], refs[key] = model_score, after
+        current[key], refs[key], calls[key] = model_score, after, call_id
         samples.append(
             {
                 "id": row.get("id") or "",
@@ -868,19 +971,22 @@ def _build_report(adapter, clips, gold_calls, decoded, base, previous="") -> dic
         "base_weighted_score": _weighted(old_scores, seconds),
         "wer": _wer(model_pairs),
         "base_wer": _wer(base_pairs),
-        "comparison": _compare(current, previous, refs) if previous else None,
+        "comparison": _compare(current, previous, refs, calls if gold_calls else None) if previous else None,
+        "excluded_calls": list(leaked),
         "improved": sum(1 for s in samples if s["gain"] >= 1),
         "regressed": sum(1 for s in samples if s["gain"] <= -1),
         "samples": samples,
         "eval_calls": eval_calls,
         "gold_calls": gold_calls,
-        "verified": bool(gold_calls),
+        "verified": bool(gold_calls or leaked),
         "adapter": adapter,
         "measured_at": datetime.now(timezone.utc).isoformat(),
         "message": ""
         if samples
         else (
-            "אין תיקונים בשיחות תקן הזהב."
+            "המודל אומן על כל שיחות תקן הזהב. הוסף לתקן שיחות חדשות."
+            if leaked and not gold_calls
+            else "אין תיקונים בשיחות תקן הזהב."
             if gold_calls
             else "אין קטעים קצרים עם תיקון משמעותי למדידה."
         ),
@@ -891,12 +997,12 @@ def measure_active_model(path=None) -> dict[str, Any]:
     from server.asr_train.inference import active_adapter_path
 
     probes, gold_calls = _probe_rows(path)
-    clips = _clips(probes)
-    pairs = [(clip, key) for _, clip, key in clips]
     adapter = active_adapter_path()
+    clips, gold_calls, leaked = _unseen_clips(_clips(probes), gold_calls, adapter)
+    pairs = [(clip, key) for _, clip, key in clips]
     base = _decode_all("", pairs, strict=False)
     decoded = _decode_all(adapter, pairs, strict=False) if adapter else base
-    report = _build_report(adapter, clips, gold_calls, decoded, base)
+    report = _build_report(adapter, clips, gold_calls, decoded, base, leaked=leaked)
     earlier = (load_score_report() or {}).get("decision")
     if earlier:
         report["decision"] = earlier
@@ -904,8 +1010,11 @@ def measure_active_model(path=None) -> dict[str, Any]:
     return report
 
 
-def evaluate_candidate(candidate: str, path=None) -> dict[str, Any]:
-    """Activate ``candidate`` only when it beats the active model on the same clips."""
+def evaluate_candidate(candidate: str, path=None, *, activate: bool = True) -> dict[str, Any]:
+    """Activate ``candidate`` only when it clearly beats the active model on the same clips.
+
+    With ``activate=False`` the comparison is only recorded.
+    """
     from server.asr_train import inference
 
     active = inference.active_adapter_path()
@@ -916,35 +1025,38 @@ def evaluate_candidate(candidate: str, path=None) -> dict[str, Any]:
     }
     try:
         probes, gold_calls = _probe_rows(path)
-        clips = _clips(probes)
+        clips, gold_calls, leaked = _unseen_clips(_clips(probes), gold_calls, active, candidate)
+        if leaked:
+            decision["excluded_calls"] = leaked
         if not clips:
-            raise RuntimeError("אין קליפים למדידה")
+            raise RuntimeError(
+                "אחד המודלים אומן על כל שיחות תקן הזהב. הוסף לתקן שיחות חדשות"
+                if leaked
+                else "אין קליפים למדידה"
+            )
         pairs = [(clip, key) for _, clip, key in clips]
         base = _decode_all("", pairs, strict=True)
         current = _decode_all(active, pairs, strict=True) if active else base
         decoded = _decode_all(candidate, pairs, strict=True)
 
-        def mean(texts):
-            return sum(text_match_score(texts[k], str(r.get("after_text") or "")) for r, _, k in clips) / len(clips)
+        def scores(texts):
+            return [text_match_score(texts[k], str(r.get("after_text") or "")) for r, _, k in clips]
 
-        new_score, old_score = mean(decoded), mean(current)
-        decision.update(
-            candidate_score=round(new_score, 1),
-            against_score=round(old_score, 1),
-            delta=round(new_score - old_score, 2),
-            measured=len(clips),
-        )
+        decision.update(judge_gain(scores(decoded), scores(current)))
         if inference.active_adapter_path() != active:
             raise RuntimeError("האדפטר הפעיל השתנה בזמן המדידה")
-        if new_score > old_score:
-            report = _build_report(candidate, clips, gold_calls, decoded, base, previous=active)
+        if activate and decision["verdict"] == "better":
+            report = _build_report(candidate, clips, gold_calls, decoded, base, previous=active, leaked=leaked)
             inference.set_active_adapter(candidate)
             decision["activated"] = True
         else:
             # Keep the rejected run in history; the main report stays on the active model.
-            rejected = _build_report(candidate, clips, gold_calls, decoded, base, previous=active)
-            record_score_history({**rejected, "rejected": True})
-            report = _build_report(active, clips, gold_calls, current, base)
+            if activate:
+                rejected = _build_report(candidate, clips, gold_calls, decoded, base, previous=active, leaked=leaked)
+                record_score_history({**rejected, "rejected": True})
+            else:
+                decision["remeasured"] = True
+            report = _build_report(active, clips, gold_calls, current, base, leaked=leaked)
         report["decision"] = decision
         _save_report(report)
     except Exception as exc:

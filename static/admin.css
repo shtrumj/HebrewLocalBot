@@ -681,6 +681,9 @@ a.tab {
   color: var(--ink);
   box-shadow: var(--shadow);
 }
+.call-dialog [hidden] {
+  display: none !important;
+}
 .call-dialog::backdrop {
   background: rgba(4, 12, 10, 0.72);
   backdrop-filter: blur(4px);
@@ -2504,4 +2507,9 @@ mark.loose-word {
     width: 100%;
     min-height: 44px;
   }
+}
+
+#goldStandardBtn[aria-disabled="true"] {
+  opacity: 0.6;
+  border-style: dashed;
 }

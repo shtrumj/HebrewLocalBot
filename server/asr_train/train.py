@@ -32,9 +32,6 @@ TRAIN_BATCH_SIZE = 1
 TRAIN_GRAD_ACCUM = 4
 TRAIN_LR = 2e-5
 TRAIN_WEIGHT_DECAY = 0.01
-# A clip is hard when its own loss stays above this and well above the pass mean.
-HIGH_CLIP_LOSS = 2.0
-HIGH_CLIP_RATIO = 2.5
 LOCK_PATH = ROOT / "data" / "asr_train.lock"
 # Whisper's text decoder is 448 positions, and a few are used by the
 # start-of-transcript / language / task prefix. Audio context is 30 seconds.
@@ -188,6 +185,8 @@ def decision_message(decision: dict[str, Any]) -> str:
     scores = f"{decision.get('candidate_score')} מול {decision.get('against_score')} של {versus}"
     if decision.get("activated"):
         return f"האדפטר החדש הופעל: {scores}."
+    if decision.get("verdict") == "within_noise":
+        return f"האדפטר החדש לא הופעל: {scores}. השיפור קטן מכדי להבדיל אותו מרעש המדידה."
     return f"האדפטר החדש לא הופעל: {scores}."
 
 
@@ -278,15 +277,14 @@ def clip_label(sample: dict[str, Any]) -> dict[str, str]:
 
 
 def hard_clip_lines(samples: list[dict[str, Any]], losses: list[list[float]], means: list[float]) -> list[str]:
+    from server.asr_train.quality import hard_hits
+
     rows = []
     for sample, values in zip(samples, losses):
         if not str(sample.get("sentence") or "").strip():
             continue
-        hits = [
-            v for v, mean in list(zip(values, means))[1:]
-            if v >= max(HIGH_CLIP_LOSS, HIGH_CLIP_RATIO * mean)
-        ]
-        if len(hits) >= 2:
+        hits = hard_hits(values, means)
+        if hits:
             rows.append((len(hits), max(hits), clip_label(sample)))
     if not rows:
         return []
@@ -330,7 +328,9 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str, out_dir: Path | None =
     from server.asr_review import load_review_state
     from server.asr_train import loop
     from server.asr_train.progress import note_train_message, note_train_step
-    from server.asr_train.quality import QUALITY_PATH, AlignCache, write_json
+    from server.asr_train.quality import (
+        QUALITY_PATH, AlignCache, extra_edge_words, heard_text, source_id, write_json,
+    )
 
     def say(text: str, progress: str | None = None) -> None:
         note_train_message(text, job_id=job_id)
@@ -353,11 +353,20 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str, out_dir: Path | None =
     say(f"מיישר קליפים לטקסט הזהב · {len(kept)} דגימות", f"מיישר קליפים ({len(kept)} דגימות)…")
     cache = AlignCache()
     trimmed = 0
+    mismatched = 0
     for index, item in enumerate(kept, start=1):
         if item["sentence"]:
             audio_path = Path(str(item["audio"]))
             try:
                 heard = cache.heard(audio_path, _heard_words)
+                item["heard"] = heard_text(heard)
+                clip_id = str(item.get("id") or "")
+                extra = extra_edge_words(item["sentence"], item["heard"])
+                if extra and source_id(clip_id, approved) not in approved:
+                    mismatched += 1
+                    noted.append({"id": clip_id, "call_id": item.get("call_id") or "",
+                                  "sentence": item["sentence"], "action": "flag",
+                                  "kind": "mismatch", "reason": extra["reason"]})
                 window = trim_window_to_gold(item["sentence"], heard, _wav_seconds(audio_path))
             except Exception:
                 logger.debug("gold clip alignment failed for %s", audio_path, exc_info=True)
@@ -374,6 +383,11 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str, out_dir: Path | None =
     cache.save()
     if trimmed:
         say(f"יושרו {trimmed} קליפים לטקסט הזהב")
+    if mismatched:
+        flagged += mismatched
+        if production:
+            write_json(QUALITY_PATH, {"job_id": job_id, "clips": noted})
+        say(f"ב־{mismatched} קליפים יש חשד לטקסט עודף. הם יופיעו באשף הבדיקה")
 
     say(f"טוען מודל בסיס · {len(kept)} דגימות", f"טוען מודל בסיס ({len(kept)} דגימות)…")
     targets = ["query", "key", "value", "out"]
@@ -451,7 +465,7 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str, out_dir: Path | None =
         "screened": noted,
         "clips": [
             {"id": s.get("id"), "call_id": s.get("call_id"), "sentence": s["sentence"],
-             "trim": s.get("trim"), "losses": losses}
+             "trim": s.get("trim"), "heard": s.get("heard", ""), "losses": losses}
             for s, losses in zip(train, result["clip_losses"])
         ],
     })
@@ -473,14 +487,28 @@ def _run_lora(rows: list[dict[str, Any]], *, job_id: str, out_dir: Path | None =
 
 
 def latest_run_summary(adapter_path: str) -> dict[str, Any] | None:
-    from server.asr_train.quality import read_json
+    from server.asr_train.quality import hard_hits, read_json
 
     if not adapter_path:
         return None
     folder = Path(adapter_path)
-    meta = read_json((folder if folder.is_absolute() else ROOT / folder) / "train_meta.json")
+    if not folder.is_absolute():
+        folder = ROOT / folder
+    meta = read_json(folder / "train_meta.json")
     if not meta:
         return None
     keys = ("job_id", "train_clips", "validation_clips", "dropped", "flagged", "trimmed",
             "initial_val_loss", "passes", "best_pass", "decision")
-    return {k: meta.get(k) for k in keys}
+    summary = {k: meta.get(k) for k in keys}
+    report = read_json(folder / "clip_report.json").get("clips")
+    if isinstance(report, list):
+        means = [float(r.get("train_loss") or 0.0) for r in meta.get("passes") or []]
+        hard = []
+        for clip in report:
+            hits = hard_hits(clip.get("losses") or [], means) if str(clip.get("sentence") or "").strip() else []
+            if hits:
+                label = clip_label(clip)
+                hard.append({"call_id": label["call_id"], "hits": len(hits), "loss": max(hits), "text": label["sentence"]})
+        hard.sort(key=lambda c: (-c["hits"], -c["loss"]))
+        summary["hard_clips"] = hard
+    return summary
