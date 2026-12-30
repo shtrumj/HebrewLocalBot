@@ -108,3 +108,38 @@ def test_wizard_offers_full_model_text(tmp_path: Path, monkeypatch):
     assert clips["gold-bad"]["model_text_cut"] is False
     assert clips["gold-good"]["model_text"] == cut
     assert clips["gold-good"]["model_text_cut"] is True
+
+
+def test_ignored_clip_leaves_queue_training_and_scoring(tmp_path: Path, monkeypatch):
+    from server import asr_score
+    from server.corrections import correction_pairs, export_training_rows
+    from test_asr_measurement_guard import _add
+    from test_asr_train_pipeline import _gold_db
+
+    db = _gold_db(tmp_path, monkeypatch)
+    _add(db, "t1", "train", "אני רוצה לבדוק את המחשב")
+    _add(db, "t2", "train2", "תודה רבה על העזרה היום")
+    asr_score.save_eval_calls(["train"])
+    score = {"samples": [{"id": "g", "model_score": 20, "gain": 0, "model_text": "שלום"}]}
+    kwargs = dict(path=db, score=score, progress_path=tmp_path / "p.json")
+    assert [c["id"] for c in build_review_queue(**kwargs)["clips"]] == ["g"]
+    assert {r["id"] for r in export_training_rows(path=db)} == {"t1", "t2"}
+    assert [r["id"] for r in asr_score.select_gold_rows(path=db)] == ["g"]
+    assert [r["id"] for r in asr_score.select_eval_rows(path=db)] == ["t1"]
+
+    for cid in ("g", "t1"):
+        save_review_decision(cid, "ignored")
+    queue = build_review_queue(**kwargs)
+    assert queue["clips"] == [] and queue["pending"] == 0
+    assert queue["ignored"] == 2
+    assert {c["id"]: c["review"] for c in queue["ignored_clips"]} == {"g": "ignored", "t1": "ignored"}
+    assert [r["id"] for r in export_training_rows(path=db)] == ["t2"]
+    assert asr_score.select_gold_rows(path=db) == []
+    assert asr_score.select_eval_rows(path=db) == []
+    assert not {"g", "t1"} & {r["id"] for r in asr_score.select_probe_rows(path=db)}
+    assert correction_pairs(path=db) == [("אחר", "תודה רבה על העזרה היום")]
+
+    for cid in ("g", "t1"):
+        save_review_decision(cid, "pending")
+    assert [c["id"] for c in build_review_queue(**kwargs)["clips"]] == ["g"]
+    assert {r["id"] for r in export_training_rows(path=db)} == {"t1", "t2"}

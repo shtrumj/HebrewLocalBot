@@ -2339,7 +2339,8 @@ mark.loose-word {
 .review-queue-item:focus-visible {
   border-color: var(--accent);
 }
-.review-queue-item.is-checked {
+.review-queue-item.is-checked,
+.review-queue-item.is-ignored {
   opacity: 0.7;
 }
 .review-queue-top,
@@ -2476,6 +2477,14 @@ mark.loose-word {
 .review-wizard-foot button {
   min-height: 44px;
 }
+.review-ignored summary {
+  padding: 0.5rem 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+.review-ignored .review-queue {
+  margin-top: 0.4rem;
+}
 #reviewWizardMsg {
   margin: 0;
 }
@@ -2513,3 +2522,35 @@ mark.loose-word {
   opacity: 0.6;
   border-style: dashed;
 }
+
+.advice-call-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  margin: 0 0 0.35rem;
+}
+.advice-call-line:last-child { margin-bottom: 0; }
+.loss-advice .advice-call-line p { flex: 1 1 18rem; margin: 0; }
+.advice-call-actions { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.open-call-btn { white-space: nowrap; flex-shrink: 0; }
+.loss-panel .open-call-btn {
+  padding: 0.3rem 0.7rem;
+  font-size: 0.85rem;
+  color: var(--accent);
+  border-color: rgba(61, 214, 198, 0.45);
+}
+.loss-panel .open-call-btn:hover,
+.loss-panel .open-call-btn:focus-visible { border-color: var(--accent); background: rgba(61, 214, 198, 0.1); }
+.loss-hard li { display: flex; align-items: center; gap: 0.4rem; }
+.loss-hard li .loss-hard-item { flex: 1; min-width: 0; }
+button.loss-gold-call {
+  grid-template-rows: auto auto 1fr auto;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+button.loss-gold-call:hover,
+button.loss-gold-call:focus-visible { border-color: var(--accent); }
+.loss-gold-call .loss-gold-open { color: var(--accent); margin-top: 0.2rem; }

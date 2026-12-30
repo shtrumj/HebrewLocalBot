@@ -3499,6 +3499,7 @@ function renderCorrections(items, stats, train) {
           <button type="button" class="ghost-btn" data-role="silence-correction" data-id="${escapeHtml(row.id || "")}">שקט</button>
           <button type="button" class="ghost-btn" data-role="approve-correction" data-id="${escapeHtml(row.id || "")}">שמור והעלם</button>
           <button type="button" class="ghost-btn" data-role="open-correction">מסך מלא</button>
+          ${openCallButton(row.call_id)}
         </div>
         ${audio}
       </article>`;
@@ -3717,10 +3718,25 @@ function runSummaryLines(train) {
   return lines;
 }
 
+function openCallButton(callId, label = "לשיחה") {
+  if (!callId) return "";
+  const id = escapeHtml(String(callId));
+  return `<button type="button" class="ghost-btn open-call-btn" data-role="open-call" data-open-call="${id}" aria-label="לשיחה ${id}" title="פתח את השיחה ${id}">${label}</button>`;
+}
+
+function adviceLine(text, callIds = []) {
+  const ids = callIds.filter(Boolean);
+  if (!ids.length) return `<p>${escapeHtml(text)}</p>`;
+  const buttons = ids.map((id) => openCallButton(id, ids.length > 1 ? `לשיחה <bdi>${escapeHtml(String(id))}</bdi>` : "לשיחה")).join("");
+  return `<div class="advice-call-line"><p>${escapeHtml(text)}</p><span class="advice-call-actions">${buttons}</span></div>`;
+}
+
 function renderRunSummary(train) {
   const lines = runSummaryLines(train);
   if (!lines.length) return "";
-  return `<div class="loss-advice" data-role="run-summary"><h4>סיכום האימון והמדידה</h4>${lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}</div>`;
+  const excluded = [...new Set([...(train?.run_summary?.decision?.excluded_calls || []), ...(train?.score?.excluded_calls || [])])];
+  const callsIn = (line) => (line.startsWith("שיחות שהוצאו") ? excluded.filter((id) => line.includes(id)) : []);
+  return `<div class="loss-advice" data-role="run-summary"><h4>סיכום האימון והמדידה</h4>${lines.map((line) => adviceLine(line, callsIn(line))).join("")}</div>`;
 }
 
 function plannedTrainSteps(train) {
@@ -4042,11 +4058,12 @@ function renderGoldCallScores(train) {
       <p class="loss-axis-note">הציון הכללי ${Number(score.model_score).toFixed(1)} הוא ממוצע של ${score.measured || 0} קליפים. כל קליפ מקבל משקל שווה.${stale ? ` המדידה שייכת לאדפטר ${escapeHtml(scoredName)}.` : ""}</p>
       <div class="loss-gold-grid">
         ${groups.map((group) => `
-          <div class="loss-gold-call ${group.model < 80 ? "is-warn" : ""}">
+          <button type="button" class="loss-gold-call ${group.model < 80 ? "is-warn" : ""}" data-role="open-call" data-open-call="${escapeHtml(group.call_id)}" title="פתח את השיחה">
             <span class="loss-gold-id" dir="ltr">${escapeHtml(group.call_id)}</span>
             <strong dir="ltr">${group.model.toFixed(1)}</strong>
             <span>${group.count} קליפים · ${baselineLabel(score)} ${group.source.toFixed(1)} · ${group.worse} ירדו</span>
-          </div>`).join("")}
+            <span class="loss-gold-open">לשיחה ←</span>
+          </button>`).join("")}
       </div>
     </div>`;
 }
@@ -4095,6 +4112,7 @@ function renderHardClips(train) {
               <span dir="ltr">${escapeHtml(clip.call_id)} · ${clip.hits} פעמים · loss ${clip.loss.toFixed(2)}</span>
               <span dir="auto">«${escapeHtml(clip.text)}»</span>
             </button>
+            ${openCallButton(clip.call_id)}
           </li>`).join("")}
       </ul>
     </div>`;
@@ -4122,7 +4140,7 @@ function lossRecommendation(series, train) {
   const score = train?.score || {};
   const groups = goldScoresByCall(score).filter((group) => group.model < 80);
   for (const group of groups) {
-    parts.push(`שיחת תקן הזהב ${group.call_id} קיבלה ציון ${group.model.toFixed(1)} על ${group.count} קליפים, ו־${group.worse} מהם ירדו לעומת ${score.baseline === "base_model" ? "מודל הבסיס" : "המקור"}. בדקו את הטקסט השמור שלה.`);
+    parts.push({ callId: group.call_id, text: `שיחת תקן הזהב ${group.call_id} קיבלה ציון ${group.model.toFixed(1)} על ${group.count} קליפים, ו־${group.worse} מהם ירדו לעומת ${score.baseline === "base_model" ? "מודל הבסיס" : "המקור"}. בדקו את הטקסט השמור שלה.` });
   }
   const scores = (Array.isArray(train?.history?.scores) ? train.history.scores : []).filter((row) => !row.rejected);
   if (scores.length >= 2 && score.model_score != null) {
@@ -4135,7 +4153,7 @@ function lossRecommendation(series, train) {
     }
   }
   if (!parts.length) return "";
-  return `<div class="loss-advice"><h4>מה כדאי לעשות בהמשך</h4>${parts.map((part) => `<p>${escapeHtml(part)}</p>`).join("")}</div>`;
+  return `<div class="loss-advice"><h4>מה כדאי לעשות בהמשך</h4>${parts.map((part) => (part.callId ? adviceLine(part.text, [part.callId]) : adviceLine(part))).join("")}</div>`;
 }
 
 function renderLossPanel(train) {
@@ -4929,6 +4947,13 @@ serverRestartBtn?.addEventListener("click", async () => {
     return;
   }
   await waitForServerRestart(current.pid);
+});
+
+document.addEventListener("click", (event) => {
+  const button = event.target?.closest?.("[data-role='open-call']");
+  if (!button) return;
+  event.preventDefault();
+  openCallDetail(button.dataset.openCall);
 });
 
 asrTrainStatus?.addEventListener("click", (event) => {
@@ -6361,6 +6386,7 @@ const reviewWizardSteps = document.getElementById("reviewWizardSteps");
 const reviewState = {
   stage: "start",
   clips: [],
+  ignored: [],
   index: 0,
   meta: {},
   busy: false,
@@ -6395,7 +6421,9 @@ function wizardCounts() {
   const clips = reviewState.clips;
   const checked = clips.filter((clip) => clip.review === "checked").length;
   const skipped = clips.filter((clip) => clip.review === "skipped").length;
-  return { checked, skipped, pending: clips.length - checked - skipped, total: clips.length };
+  const ignored = clips.filter((clip) => clip.review === "ignored").length;
+  const handled = checked + skipped + ignored;
+  return { checked, skipped, ignored, handled, pending: clips.length - handled, total: clips.length };
 }
 
 function wizardCallLine(clip) {
@@ -6411,6 +6439,7 @@ function wizardCallLine(clip) {
 function wizardReviewLabel(status) {
   if (status === "checked") return "נבדק";
   if (status === "skipped") return "דולג";
+  if (status === "ignored") return "לא ניתן להבנה";
   return "ממתין";
 }
 
@@ -6426,13 +6455,12 @@ function renderWizardStart() {
         `<li><strong>${count}</strong> ${escapeHtml(REVIEW_KIND_LABELS[kind] || kind)}</li>`
     )
     .join("");
-  const list = reviewState.clips
-    .map((clip, index) => {
+  const queueItem = (clip, index, role) => {
       const tags = (clip.kinds || [])
         .map((kind) => `<span class="review-tag">${escapeHtml(REVIEW_KIND_LABELS[kind] || kind)}</span>`)
         .join("");
       return `
-        <button type="button" class="review-queue-item is-${escapeHtml(clip.review)}" data-role="wizard-jump" data-index="${index}">
+        <button type="button" class="review-queue-item is-${escapeHtml(clip.review)}" data-role="${role}" data-index="${index}">
           <span class="review-queue-top">
             <span dir="ltr">${index + 1}. ${escapeHtml(clip.call_id)}</span>
             <span class="review-state">${wizardReviewLabel(clip.review)}</span>
@@ -6441,8 +6469,9 @@ function renderWizardStart() {
           <span dir="auto">${escapeHtml(clip.after_text || "(שקט)")}</span>
           <span class="review-tags">${tags}</span>
         </button>`;
-    })
-    .join("");
+  };
+  const list = reviewState.clips.map((clip, index) => queueItem(clip, index, "wizard-jump")).join("");
+  const ignoredList = reviewState.ignored.map((clip, index) => queueItem(clip, index, "wizard-jump-ignored")).join("");
   const score = reviewState.meta.model_score;
   reviewWizardBody.innerHTML = `
     <p class="review-intro">
@@ -6461,8 +6490,10 @@ function renderWizardStart() {
       <li>השמע את הקליפ.</li>
       <li>השווה את מה שנשמע לטקסט הזהב ולמה שהמודל כתב.</li>
       <li>לחץ «אופציה זו מדויקת» ליד הטקסט הנכון. אם צריך, תקן קודם את טקסט הזהב כך שיכיל רק את המילים שנשמעות בקליפ.</li>
+      <li>אם אי אפשר להבין מה נאמר, לחץ «לא ניתן להבנה». הקליפ לא ייכנס לאימון ולמדידה.</li>
     </ol>
     ${list ? `<div class="review-queue">${list}</div>` : reviewState.loadFailed ? "" : `<p class="live-empty">אין כרגע קליפים שדורשים בדיקה.</p>`}
+    ${ignoredList ? `<details class="review-ignored"><summary>קליפים שסומנו «לא ניתן להבנה» (${reviewState.ignored.length})</summary><div class="review-queue">${ignoredList}</div></details>` : ""}
   `;
   reviewWizardFoot.innerHTML = `
     <button type="button" class="ghost-btn" data-role="wizard-close">סגור</button>
@@ -6529,15 +6560,15 @@ function renderWizardClip() {
   reviewWizardBody.innerHTML = `
     <div class="review-progress">
       <span>קליפ ${reviewState.index + 1} מתוך ${counts.total}</span>
-      <span>נבדקו ${counts.checked} · דולגו ${counts.skipped} · נשארו ${counts.pending}</span>
+      <span>נבדקו ${counts.checked} · דולגו ${counts.skipped}${counts.ignored ? ` · לא ניתן להבנה ${counts.ignored}` : ""} · נשארו ${counts.pending}</span>
     </div>
-    <progress class="review-bar" max="${Math.max(1, counts.total)}" value="${counts.checked + counts.skipped}"></progress>
+    <progress class="review-bar" max="${Math.max(1, counts.total)}" value="${counts.handled}"></progress>
     <div class="review-clip-head">
       <strong dir="ltr">${escapeHtml(clip.call_id)}</strong>
       <span>${escapeHtml(wizardCallLine(clip))}</span>
       <span class="review-state">${wizardReviewLabel(clip.review)}</span>
     </div>
-    <ul class="review-reasons">${reasons}</ul>
+    ${reasons ? `<ul class="review-reasons">${reasons}</ul>` : ""}
     ${audio}
     ${beforeLine}
     ${model}
@@ -6549,14 +6580,17 @@ function renderWizardClip() {
       <textarea id="reviewWizardText" dir="auto" rows="${Math.min(10, Math.max(2, Math.ceil(String(clip.after_text || "").length / 55)))}" placeholder="${clip.status === "silence" ? "(שקט)" : ""}">${escapeHtml(clip.status === "silence" ? "" : clip.after_text || "")}</textarea>
       <div class="review-option-foot">${wizardChoiceButton("wizard-save", "טקסט הזהב")}</div>
     </section>
-    <p class="review-tip">${escapeHtml(tip)}</p>
+    <p class="review-tip">${escapeHtml(clip.review === "ignored" ? "הקליפ הזה לא נכנס לאימון ולמדידה. כדי להחזיר אותו, בחר את הטקסט הנכון או בטל את הסימון." : tip)}</p>
   `;
   bindCallPlayers(reviewWizardBody);
   reviewWizardFoot.innerHTML = `
     <button type="button" class="ghost-btn" data-role="wizard-prev" ${reviewState.index === 0 ? "disabled" : ""}>הקודם</button>
     <button type="button" class="ghost-btn" data-role="wizard-call">פתח את השיחה</button>
     <button type="button" class="ghost-btn" data-role="wizard-silence">שקט</button>
-    <button type="button" class="ghost-btn" data-role="wizard-skip">דלג</button>
+    ${clip.review === "ignored"
+      ? `<button type="button" class="ghost-btn" data-role="wizard-restore">בטל סימון</button>`
+      : `<button type="button" class="ghost-btn" data-role="wizard-ignore" title="הוצא את הקליפ מהאימון ומהמדידה">לא ניתן להבנה</button>
+    <button type="button" class="ghost-btn" data-role="wizard-skip">דלג</button>`}
   `;
 }
 
@@ -6570,8 +6604,9 @@ function renderWizardDone() {
       <div><strong>${counts.skipped}</strong><span>דולגו</span></div>
       <div><strong>${counts.pending}</strong><span>עדיין ממתינים</span></div>
     </div>
+    ${counts.ignored ? `<p class="review-intro">קליפים שסומנו «לא ניתן להבנה»: ${counts.ignored}. הם לא ייכנסו לאימון ולמדידה.</p>` : ""}
     <ol class="review-howto">
-      <li>אם שינית טקסטים, לחץ על «שפר מודל» כדי לאמן שוב.</li>
+      <li>אם שינית טקסטים או סימנת קליפים «לא ניתן להבנה», לחץ על «שפר מודל» כדי לאמן שוב.</li>
       <li>בסיום האימון המודל נמדד מול שיחות תקן הזהב.</li>
       <li>אפשר להריץ שוב את האשף ולראות אילו קליפים עדיין חלשים.</li>
     </ol>
@@ -6579,7 +6614,7 @@ function renderWizardDone() {
   `;
   reviewWizardFoot.innerHTML = `
     <button type="button" class="ghost-btn" data-role="wizard-list">חזרה לרשימה</button>
-    ${reviewState.meta.remaining && counts.checked + counts.skipped ? `<button type="button" class="ghost-btn" data-role="wizard-more">טען קליפים נוספים</button>` : ""}
+    ${reviewState.meta.remaining && counts.handled ? `<button type="button" class="ghost-btn" data-role="wizard-more">טען קליפים נוספים</button>` : ""}
     ${counts.pending ? `<button type="button" class="ghost-btn" data-role="wizard-begin">המשך בדיקה</button>` : ""}
     <button type="button" class="ghost-btn" data-role="wizard-measure">מדוד שיפור</button>
     <button type="button" class="primary-btn" data-role="wizard-train">שפר מודל</button>
@@ -6599,6 +6634,7 @@ async function loadReviewWizard() {
   if (!res.ok) {
     reviewState.loadFailed = true;
     reviewState.clips = [];
+    reviewState.ignored = [];
     wizardMessage(
       res.status === 404
         ? "האשף ייטען אחרי הפעלה מחדש של השרת, כשאין שיחה חיה."
@@ -6610,6 +6646,7 @@ async function loadReviewWizard() {
   const data = await res.json();
   const changed = new Map(reviewState.clips.filter((clip) => clip.changed).map((clip) => [clip.id, true]));
   reviewState.clips = (data.clips || []).map((clip) => ({ ...clip, changed: changed.has(clip.id) }));
+  reviewState.ignored = data.ignored_clips || [];
   reviewState.meta = data;
   reviewState.loadFailed = false;
   wizardMessage("");
@@ -6644,7 +6681,13 @@ async function markReview(clip, status) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    // A server started before this option existed rejects the status.
+    if (status === "ignored" && res.status === 400 && !("ignored_clips" in reviewState.meta)) {
+      throw new Error("האפשרות «לא ניתן להבנה» תפעל אחרי הפעלה מחדש של השרת, כשאין שיחה חיה.");
+    }
+    throw new Error(await res.text());
+  }
   clip.review = status;
 }
 
@@ -6728,6 +6771,15 @@ async function wizardAction(role, target) {
     renderWizard();
     return;
   }
+  if (role === "wizard-jump-ignored") {
+    const [clip] = reviewState.ignored.splice(Number(target.dataset.index || 0), 1);
+    if (!clip) return;
+    reviewState.index = reviewState.clips.push(clip) - 1;
+    reviewState.stage = "review";
+    wizardMessage("");
+    renderWizard();
+    return;
+  }
   if (role === "wizard-begin") {
     const next = firstPendingIndex(0);
     if (next < 0) reviewState.stage = "done";
@@ -6775,6 +6827,14 @@ async function wizardAction(role, target) {
     if (role === "wizard-skip") {
       await markReview(clip, "skipped");
       wizardMessage("הקליפ דולג.");
+    } else if (role === "wizard-ignore") {
+      await markReview(clip, "ignored");
+      wizardMessage("הקליפ סומן «לא ניתן להבנה» ולא ייכנס לאימון ולמדידה.");
+    } else if (role === "wizard-restore") {
+      await markReview(clip, "pending");
+      wizardMessage("הסימון בוטל. הקליפ חזר לשימוש וממתין לבדיקה.");
+      renderWizard();
+      return;
     } else if (role === "wizard-model") {
       const text = String(clip.model_text || "").trim();
       if (!text || wizardModelTextCut(clip)) throw new Error("אי אפשר לבחור בטקסט של המודל בקליפ הזה.");

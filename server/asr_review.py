@@ -38,13 +38,20 @@ def load_review_state(path: Path | None = None) -> dict[str, dict[str, Any]]:
     return decisions if isinstance(decisions, dict) else {}
 
 
+def ignored_clip_ids(path: Path | None = None) -> set[str]:
+    """Clips the reviewer could not understand. Training and scoring leave them out."""
+    return {
+        k for k, v in load_review_state(path).items() if (v or {}).get("status") == "ignored"
+    }
+
+
 def save_review_decision(
     correction_id: str,
     status: str,
     *,
     path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    if status not in {"checked", "skipped", "pending"}:
+    if status not in {"checked", "skipped", "ignored", "pending"}:
         raise ValueError("unknown review status")
     cid = str(correction_id or "").strip()
     if not cid:
@@ -412,7 +419,17 @@ def build_review_queue(
     def sort_key(item: dict[str, Any]):
         return (handled(item), order[item["rank"]], item["weight"], item["id"])
 
-    ordered_all = sorted(picked.values(), key=sort_key)
+    ignored_ids = ignored_clip_ids(state_path)
+    ordered_all = sorted(
+        (item for item in picked.values() if item["id"] not in ignored_ids), key=sort_key
+    )
+    # Ignored clips stay reachable so the decision can be undone, even after
+    # later training runs and measurements no longer mention them.
+    ignored_items = [
+        picked.get(cid) or {"id": cid, "reasons": [], "kinds": []}
+        for cid in sorted(ignored_ids, key=lambda c: (str(decisions[c].get("at") or ""), c), reverse=True)
+        if cid in by_id
+    ]
     # Keep room for each kind of problem, so weak gold clips do not hide
     # the training clips that stayed hard.
     limit = max(1, int(limit))
@@ -437,9 +454,11 @@ def build_review_queue(
         if item["rank"] in (1, 5) and item["id"] not in {c["id"] for c in ordered} and not decisions.get(item["id"])
     )
 
-    details = _call_details({str(by_id[item["id"]].get("call_id") or "") for item in ordered}, path)
+    details = _call_details(
+        {str(by_id[item["id"]].get("call_id") or "") for item in ordered + ignored_items}, path
+    )
     clips: list[dict[str, Any]] = []
-    for item in ordered:
+    for item in ordered + ignored_items:
         row = by_id[item["id"]]
         call_id = str(row.get("call_id") or "")
         call = details.get(call_id) or {}
@@ -478,6 +497,8 @@ def build_review_queue(
             }
         )
 
+    ignored_clips = clips[len(ordered):]
+    clips = clips[: len(ordered)]
     checked = sum(1 for clip in clips if clip["review"] == "checked")
     skipped = sum(1 for clip in clips if clip["review"] == "skipped")
     return {
@@ -485,6 +506,8 @@ def build_review_queue(
         "total": len(clips),
         "checked": checked,
         "skipped": skipped,
+        "ignored": len(ignored_clips),
+        "ignored_clips": ignored_clips,
         "pending": len(clips) - checked - skipped,
         "remaining": remaining,
         "gold_calls": list(gold_calls),

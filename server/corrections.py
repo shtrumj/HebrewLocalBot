@@ -814,7 +814,12 @@ def correction_pairs(limit: int = 80, path: Path | None = None) -> list[tuple[st
     """Recent before→after pairs for prompt/post-pass bias."""
     pairs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    from server.asr_review import ignored_clip_ids
+
+    ignored = ignored_clip_ids()
     for row in list_corrections(limit=limit, path=path):
+        if str(row.get("id") or "") in ignored:
+            continue
         before = " ".join((row.get("before_text") or "").split())
         after = " ".join((row.get("after_text") or "").split())
         if not before or not after or before == after:
@@ -1222,8 +1227,14 @@ def split_stored_long_corrections(
         ]
     report: list[dict[str, Any]] = []
     backup_dir = gold_dir() / "split_sources"
+    from server.asr_review import ignored_clip_ids
+
+    ignored = ignored_clip_ids()
     for row in rows:
         cid = str(row.get("id") or "")
+        # New piece ids would lose the decision to ignore this clip.
+        if cid in ignored:
+            continue
         if correction_ids is not None and cid not in correction_ids:
             continue
         if str(row.get("status") or "") == "silence":
@@ -1310,7 +1321,7 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
         held_out = set(load_gold_calls())
     except Exception:
         held_out = set()
-    from server.asr_review import load_review_state
+    from server.asr_review import ignored_clip_ids, load_review_state
     from server.asr_score import load_held_calls
 
     awaiting_review = set(load_held_calls())
@@ -1319,8 +1330,11 @@ def export_training_rows(path: Path | None = None) -> list[dict[str, Any]]:
         if awaiting_review
         else set()
     )
+    ignored = ignored_clip_ids()
     held_clips = 0
     for row in _all_correction_rows(path):
+        if str(row.get("id") or "") in ignored:
+            continue
         if str(row.get("call_id") or "") in held_out:
             held_clips += 1
             continue

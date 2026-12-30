@@ -503,10 +503,13 @@ def select_gold_rows(path=None) -> list[dict[str, Any]]:
 
     if not load_gold_calls():
         return []
+    from server.asr_review import ignored_clip_ids
+
+    ignored = ignored_clip_ids()
     rows: list[dict[str, Any]] = []
     for call_id in load_gold_calls():
         for row in list_corrections(call_id=call_id, limit=1000, path=path):
-            if str(row.get("status") or "") == "silence":
+            if str(row.get("status") or "") == "silence" or str(row.get("id") or "") in ignored:
                 continue
             clip = _clip_full_path(str(row.get("clip_path") or ""))
             if clip is None or not clip.exists():
@@ -524,10 +527,13 @@ def select_eval_rows(path=None) -> list[dict[str, Any]]:
     wanted = set(load_eval_calls())
     if not wanted:
         return []
+    from server.asr_review import ignored_clip_ids
+
+    ignored = ignored_clip_ids()
     rows: list[dict[str, Any]] = []
     for call_id in load_eval_calls():
         for row in list_corrections(call_id=call_id, limit=1000, path=path):
-            if str(row.get("status") or "") == "silence":
+            if str(row.get("status") or "") == "silence" or str(row.get("id") or "") in ignored:
                 continue
             clip = _clip_full_path(str(row.get("clip_path") or ""))
             if clip is None or not clip.exists():
@@ -542,8 +548,13 @@ def select_probe_rows(limit: int = PROBE_LIMIT, path=None) -> list[dict[str, Any
     """Short clips whose gold text moved far from the original transcript."""
     from server.corrections import _clip_full_path, list_corrections
 
+    from server.asr_review import ignored_clip_ids
+
+    ignored = ignored_clip_ids()
     ranked: list[tuple[float, int, dict[str, Any]]] = []
     for row in list_corrections(limit=1000, path=path):
+        if str(row.get("id") or "") in ignored:
+            continue
         before = str(row.get("before_text") or "")
         after = str(row.get("after_text") or "")
         if not is_significant_correction(before, after):
