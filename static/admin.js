@@ -1,7 +1,7 @@
 import { highlightLoose, mergeLoose } from "./loose-marks.js?v=4";
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
-import { bindCallPlayers, callPlayerMarkup, savedPlaybackRate } from "./call-player.js?v=5";
+import { bindCallPlayers, callPlayerMarkup, savedPlaybackRate, waitForPlaybackReady, waitForSeek } from "./call-player.js?v=6";
 import {
   goLogin as goLoginShared,
   refreshSession,
@@ -1521,8 +1521,9 @@ function stopTurnPlayback() {
     }
     turnPlayAudio = null;
   }
-  document.querySelectorAll(".turn-play.is-playing").forEach((btn) => {
-    btn.classList.remove("is-playing");
+  document.querySelectorAll(".turn-play.is-playing, .turn-play.is-buffering").forEach((btn) => {
+    btn.classList.remove("is-playing", "is-buffering");
+    btn.removeAttribute("aria-busy");
     paintTurnPlayButton(btn, false);
   });
   paintSpeakerFocus();
@@ -1536,9 +1537,11 @@ function paintTurnPlayButton(button, playing) {
     ? speakerLabel(speaker, activeCallDetail?.speaker_names)
     : "";
   if (playing) {
-    button.textContent = "■";
-    button.setAttribute("aria-label", "עצור");
-    button.title = who ? `עצור · ${who}` : "עצור";
+    const buffering = button.classList.contains("is-buffering");
+    button.textContent = buffering ? "…" : "■";
+    button.setAttribute("aria-label", buffering ? "טוען את המשפט" : "עצור");
+    button.setAttribute("aria-busy", buffering ? "true" : "false");
+    button.title = buffering ? "טוען את המשפט" : who ? `עצור · ${who}` : "עצור";
     return;
   }
   button.textContent = toEnd ? "▶|" : "▶";
@@ -1661,7 +1664,7 @@ function playTurnSegment(
   paintTurnSeek(turnPlayArticle, playStart);
   if (button) {
     if (preferLeg) button.dataset.speaker = speaker || "mixed";
-    button.classList.add("is-playing");
+    button.classList.add("is-playing", "is-buffering");
     paintTurnPlayButton(button, true);
   }
   turnPlayAudio = audio;
@@ -1672,15 +1675,22 @@ function playTurnSegment(
     paintTurnSeek(turnPlayArticle, audio.currentTime);
   };
   audio.addEventListener("timeupdate", turnPlayTick);
-  const startPlayback = () => {
+  const startPlayback = async () => {
     if (token !== turnPlayToken) return;
     audio.playbackRate = Number.isFinite(playRate) && playRate > 0 ? playRate : savedPlaybackRate();
-    try {
-      audio.currentTime = playStart;
-    } catch (_) {
-      /* ignore seek race */
-    }
+    // Seek and buffer the sentence before play. Starting on metadata alone
+    // lets the clock sit past this sentence, and the end check then stops it.
+    await waitForPlaybackReady(audio);
+    if (token !== turnPlayToken) return;
+    await waitForSeek(audio, playStart);
+    if (token !== turnPlayToken) return;
+    await waitForPlaybackReady(audio, { untilTime: playEnd });
+    if (token !== turnPlayToken) return;
     paintTurnSeek(turnPlayArticle, playStart);
+    if (button) {
+      button.classList.remove("is-buffering");
+      paintTurnPlayButton(button, true);
+    }
     const playPromise = audio.play();
     if (playPromise?.catch) {
       playPromise.catch((err) => {
@@ -1689,16 +1699,25 @@ function playTurnSegment(
         stopTurnPlayback();
       });
     }
+    audio.addEventListener(
+      "error",
+      () => {
+        if (token !== turnPlayToken) return;
+        stopTurnPlayback();
+      },
+      { once: true }
+    );
     if (untilEnd) {
       turnPlayEndedHandler = () => finishTurnPlayback(turnPlayArticle);
       audio.addEventListener("ended", turnPlayEndedHandler);
       return;
     }
-    // Stop from the media clock. A wall-clock timeout can expire while the
-    // audio is still seeking or buffering, which cuts the segment off early.
+    // Stop from the media clock, and only after this sentence has actually started.
+    // A stale currentTime from the previous sentence is already past playEnd.
     const stopAtSegmentEnd = () => {
       if (token !== turnPlayToken) return;
       if (audio.seeking) return;
+      if (audio.currentTime + 0.08 < playStart) return;
       const reachedEnd = audio.ended || audio.currentTime >= playEnd;
       if (!reachedEnd) return;
       try {
@@ -1713,7 +1732,7 @@ function playTurnSegment(
     audio.addEventListener("ended", turnPlayEndedHandler);
   };
   if (audio.readyState >= 1) startPlayback();
-  else audio.addEventListener("loadedmetadata", startPlayback, { once: true });
+  else audio.addEventListener("loadedmetadata", () => startPlayback(), { once: true });
 }
 
 function beginTurnEdit(article) {

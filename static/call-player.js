@@ -78,16 +78,130 @@ function pauseAllExcept(current) {
   }
 }
 
+function bufferedThrough(audio, time) {
+  const target = Number(time);
+  if (!audio || !Number.isFinite(target) || target <= 0) return false;
+  for (let i = 0; i < audio.buffered.length; i += 1) {
+    if (audio.buffered.start(i) <= 0.05 && audio.buffered.end(i) >= target - 0.05) return true;
+  }
+  return Number.isFinite(audio.duration) && audio.buffered.length > 0
+    && audio.buffered.end(audio.buffered.length - 1) >= audio.duration - 0.05;
+}
+
+function rangeBuffered(audio, untilTime) {
+  const target = Number(untilTime);
+  if (!Number.isFinite(target)) return audio.readyState >= 3;
+  const from = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  for (let i = 0; i < audio.buffered.length; i += 1) {
+    if (audio.buffered.start(i) <= from + 0.08 && audio.buffered.end(i) >= target - 0.04) return true;
+  }
+  if (Number.isFinite(audio.duration) && bufferedThrough(audio, audio.duration)) return true;
+  return audio.readyState >= 4;
+}
+
+export function waitForPlaybackReady(audio, { untilTime = null, timeoutMs = 8000 } = {}) {
+  if (!audio) return Promise.resolve();
+  audio.preload = "auto";
+  const ready = () => {
+    if (audio.error) return true;
+    if (audio.readyState < 1) return false;
+    if (untilTime == null) {
+      const duration = Number(audio.duration);
+      if (Number.isFinite(duration) && duration > 0 && duration <= 45) return bufferedThrough(audio, duration);
+      return audio.readyState >= 3;
+    }
+    return rangeBuffered(audio, untilTime);
+  };
+  if (ready()) return Promise.resolve();
+  if (audio.readyState === 0) {
+    try {
+      audio.load();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const check = () => {
+      if (ready()) finish();
+    };
+    const events = ["loadedmetadata", "loadeddata", "canplay", "canplaythrough", "progress", "durationchange", "error"];
+    const cleanup = () => {
+      clearTimeout(timer);
+      for (const event of events) audio.removeEventListener(event, check);
+    };
+    for (const event of events) audio.addEventListener(event, check);
+    const timer = setTimeout(finish, timeoutMs);
+    check();
+  });
+}
+
+export function waitForSeek(audio, time) {
+  const target = Math.max(0, Number(time) || 0);
+  if (!audio) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      audio.removeEventListener("seeked", finish);
+      clearTimeout(timer);
+      resolve();
+    };
+    if (!audio.seeking && Math.abs((Number(audio.currentTime) || 0) - target) < 0.04) {
+      resolve();
+      return;
+    }
+    audio.addEventListener("seeked", finish);
+    const timer = setTimeout(finish, 1500);
+    try {
+      audio.currentTime = target;
+    } catch (_) {
+      finish();
+    }
+  });
+}
+
+let playRequest = 0;
+
 async function toggleAudio(audio) {
   if (!audio) return;
+  const player = audio.closest(".hlb-player");
+  if (player?.classList.contains("is-buffering")) {
+    playRequest += 1;
+    player.classList.remove("is-buffering");
+    player.querySelector(".hlb-play")?.removeAttribute("aria-busy");
+    paint(player);
+    return;
+  }
   if (audio.paused || audio.ended) {
+    const token = ++playRequest;
     pauseAllExcept(audio);
+    player?.classList.add("is-buffering");
+    player?.querySelector(".hlb-play")?.setAttribute("aria-busy", "true");
+    if (player) paint(player);
     try {
+      if (audio.ended) audio.currentTime = 0;
+      await waitForPlaybackReady(audio);
+      if (token !== playRequest) return;
       await audio.play();
     } catch (_) {
       /* autoplay / decode */
+    } finally {
+      if (token === playRequest) {
+        player?.classList.remove("is-buffering");
+        player?.querySelector(".hlb-play")?.removeAttribute("aria-busy");
+        if (player) paint(player);
+      }
     }
   } else {
+    playRequest += 1;
     audio.pause();
   }
 }
@@ -159,10 +273,12 @@ function paint(player) {
     seek.value = String(pct);
     seek.style.setProperty("--pct", `${pct / 10}%`);
   }
+  const buffering = player.classList.contains("is-buffering");
   const playing = !audio.paused && !audio.ended;
   btn.innerHTML = playing ? PAUSE_ICON : PLAY_ICON;
   const label = player.querySelector(".hlb-player-label")?.textContent || "";
-  btn.setAttribute("aria-label", playing ? `השהה ${label}` : `נגן ${label}`);
+  btn.setAttribute("aria-label", buffering ? `טוען ${label}` : playing ? `השהה ${label}` : `נגן ${label}`);
+  btn.setAttribute("aria-busy", buffering ? "true" : "false");
   player.classList.toggle("is-playing", playing);
   const rateEl = player.querySelector(".hlb-rate");
   if (rateEl) rateEl.textContent = `${formatRate(audio.playbackRate)}×`;

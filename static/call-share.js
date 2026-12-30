@@ -1,6 +1,6 @@
 import { speakerNamesFromCall } from "./speaker-names.js?v=1";
 import { bindMixedAudioKaraoke } from "./karaoke-sync.js?v=1";
-import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=5";
+import { bindCallPlayers, callPlayerMarkup } from "./call-player.js?v=6";
 
 function escapeHtml(value) {
   return String(value ?? "")

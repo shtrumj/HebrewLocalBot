@@ -944,6 +944,10 @@ a.tab {
   border-color: rgba(61, 214, 198, 0.42);
   background: rgba(61, 214, 198, 0.06);
 }
+.hlb-player.is-buffering .hlb-play,
+.turn-play.is-buffering {
+  opacity: 0.72;
+}
 .hlb-player audio {
   position: absolute;
   width: 1px;
