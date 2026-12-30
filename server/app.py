@@ -1072,6 +1072,9 @@ async def admin_asr_train_status() -> dict:
         "eval_calls": __import__("server.asr_score", fromlist=["load_eval_calls"]).load_eval_calls(),
         "gold_calls": __import__("server.asr_score", fromlist=["load_gold_calls"]).load_gold_calls(),
         "progress": progress_snapshot,
+        "run_summary": __import__(
+            "server.asr_train.train", fromlist=["latest_run_summary"]
+        ).latest_run_summary(str((job or {}).get("adapter_path") or "")),
         "loss_series": __import__(
             "server.asr_train.progress", fromlist=["loss_series"]
         ).loss_series(progress_snapshot),

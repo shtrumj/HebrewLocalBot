@@ -76,9 +76,161 @@ def fold_spoken_digits(text: str) -> str:
     return " ".join(out)
 
 
+# English letter names as Hebrew transcripts spell them. "איי" stands for both I and A.
+_LETTER_NAMES = {
+    "איי": "ia", "בי": "b", "סי": "c", "די": "d", "אי": "e", "אף": "f",
+    "ג'י": "g", "גי": "g",
+    "אייץ'": "h", "אייץ": "h", "אייטש": "h", "איץ'": "h", "הייץ'": "h", "אייצ'": "h",
+    "ג'יי": "j", "גיי": "j", "קיי": "k", "קי": "k", "אל": "l", "אם": "m", "אן": "n",
+    "או": "o", "פי": "p", "קיו": "q", "אר": "r", "אס": "s", "טי": "t", "יו": "u",
+    "וי": "v", "ווי": "v",
+    "דאבליו": "w", "דבליו": "w", "דאבלייו": "w", "דבלייו": "w", "דאבל-יו": "w",
+    "איקס": "x", "אקס": "x", "וואי": "y", "ואי": "y",
+    "זי": "z", "זד": "z", "זט": "z",
+}
+# Letter names that are also everyday Hebrew words.
+_COMMON_WORDS = {"או", "אם", "אף", "אל", "אי", "איי", "די", "פי", "בי"}
+_GERESH = "'׳’‘`"
+_HEBREW_WORD = re.compile(rf"(?:דא?בל[\s\-]*יו(?![\u05d0-\u05ea])|[\u05d0-\u05ea]+(?:[{_GERESH}][\u05d0-\u05ea]*)?)")
+_NAME_GAP = re.compile(r"[\s,.\-–]*")
+_LATIN_RUN = re.compile(
+    rf"(?<![A-Za-z0-9{_GERESH}])[A-Za-z](?:(?:\s*[.\-–]\s*|,?\s+)[A-Za-z](?![A-Za-z0-9{_GERESH}]))+"
+)
+_LATIN_WORD = re.compile(r"[A-Za-z]+")
+_MAX_SPELL_RUN = 16
+
+
+def _join_latin_run(match: re.Match) -> str:
+    return "".join(_LATIN_WORD.findall(match.group()))
+
+
+def _score_text(text: str) -> str:
+    cleaned = re.sub(r"[\u0591-\u05c7]", "", fold_spoken_digits(text)).lower()
+    return _LATIN_RUN.sub(_join_latin_run, cleaned)
+
+
+def _latin_targets(text: str) -> list[str]:
+    """Latin words, plus neighbors joined, since one spelled run may cover several."""
+    words = list(_LATIN_WORD.finditer(text))
+    targets: dict[str, None] = {}
+    for i, word in enumerate(words):
+        joined = word.group()
+        for j in range(i, min(i + 3, len(words))):
+            if j > i:
+                if not _NAME_GAP.fullmatch(text, words[j - 1].end(), words[j].start()):
+                    break
+                joined += words[j].group()
+            if 2 <= len(joined) <= _MAX_SPELL_RUN:
+                targets[joined] = None
+    return list(targets)
+
+
+def _align_letters(names: list[str], target: str) -> tuple[int, str]:
+    """Edit distance between spoken letter names and Latin letters, resolving ambiguous names."""
+    n, m = len(names), len(target)
+    dist = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        dist[i][0] = i
+    for j in range(m + 1):
+        dist[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            cost = 0 if target[j - 1] in names[i - 1] else 1
+            dist[i][j] = min(dist[i - 1][j - 1] + cost, dist[i - 1][j] + 1, dist[i][j - 1] + 1)
+    out: list[str] = []
+    i, j = n, m
+    while i > 0:
+        options = names[i - 1]
+        if j > 0 and target[j - 1] in options and dist[i][j] == dist[i - 1][j - 1]:
+            out.append(target[j - 1])
+            i, j = i - 1, j - 1
+        elif j > 0 and dist[i][j] == dist[i - 1][j - 1] + 1:
+            out.append(options[0])
+            i, j = i - 1, j - 1
+        elif dist[i][j] == dist[i - 1][j] + 1:
+            out.append(options[0])
+            i -= 1
+        else:
+            j -= 1
+    return dist[n][m], "".join(reversed(out))
+
+
+def _best_spelling(run: list[str], targets: list[str]) -> tuple[int, str] | None:
+    names = [_LETTER_NAMES[word] for word in run]
+    n = len(names)
+    loose = n >= 3 or any(word not in _COMMON_WORDS for word in run)
+    best: tuple[int, str] | None = None
+    for target in targets:
+        m = len(target)
+        limit = min(n, m) // 2 if loose else 0
+        if abs(n - m) > limit:
+            continue
+        d, letters = _align_letters(names, target)
+        if d <= limit:
+            gain = n + m - 3 * d
+            if best is None or gain > best[0]:
+                best = (gain, letters)
+    return best
+
+
+def _fold_run(run: list[str], targets: list[str]) -> list[tuple[int, int, str]]:
+    """Pick the non-overlapping spans of a run that read as Latin letters."""
+    n = len(run)
+    # best[i] = (gain, spans) for run[:i]
+    best: list[tuple[int, list[tuple[int, int, str]]]] = [(0, [])]
+    for end in range(1, n + 1):
+        choice = best[end - 1]
+        for start in range(max(0, end - _MAX_SPELL_RUN), end - 1):
+            found = _best_spelling(run[start:end], targets)
+            if found and best[start][0] + found[0] > choice[0]:
+                choice = (best[start][0] + found[0], best[start][1] + [(start, end, found[1])])
+        best.append(choice)
+    return best[n][1]
+
+
+def _fold_letter_names(text: str, targets: list[str]) -> str:
+    runs: list[list[tuple[int, int, str]]] = [[]]
+    for match in _HEBREW_WORD.finditer(text):
+        word = re.sub(f"[{_GERESH}]", "'", match.group())
+        if word.startswith("ד") and word.endswith("יו") and word not in _LETTER_NAMES:
+            word = "דאבל-יו"
+        run = runs[-1]
+        if word not in _LETTER_NAMES:
+            if run:
+                runs.append([])
+            continue
+        if run and not _NAME_GAP.fullmatch(text, run[-1][1], match.start()):
+            run = []
+            runs.append(run)
+        run.append((match.start(), match.end(), word))
+
+    pieces: list[str] = []
+    pos = 0
+    for run in runs:
+        if len(run) < 2:
+            continue
+        for start, end, letters in _fold_run([w for _, _, w in run], targets):
+            pieces += [text[pos:run[start][0]], f" {letters} "]
+            pos = run[end - 1][1]
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
+def _comparable(left: str, right: str) -> tuple[str, str]:
+    """Normalize both sides so "s.u.p.p", "S U P P" and "אס יו פי פי" read the same.
+
+    Hebrew letter names are folded only where they match Latin letters in the pair,
+    so ordinary Hebrew such as "או אם" is left alone.
+    """
+    a, b = _score_text(left), _score_text(right)
+    targets = list(dict.fromkeys(_latin_targets(a) + _latin_targets(b)))
+    if not targets:
+        return a, b
+    return _fold_letter_names(a, targets), _fold_letter_names(b, targets)
+
+
 def _letters(text: str) -> str:
-    cleaned = re.sub(r"[\u0591-\u05c7]", "", fold_spoken_digits(text))
-    return re.sub(r"[^\w\u0590-\u05FF]+", "", cleaned, flags=re.UNICODE)
+    return re.sub(r"[^\w\u0590-\u05FF]+", "", text, flags=re.UNICODE)
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -99,8 +251,7 @@ def _levenshtein(a: str, b: str) -> int:
 
 def text_match_score(left: str, right: str) -> float:
     """0–100. 100 means the two strings are the same after light cleanup."""
-    a = _letters(left)
-    b = _letters(right)
+    a, b = map(_letters, _comparable(left, right))
     if not a and not b:
         return 100.0
     if not a or not b:
@@ -111,8 +262,7 @@ def text_match_score(left: str, right: str) -> float:
 
 
 def is_significant_correction(before: str, after: str) -> bool:
-    a = _letters(before)
-    b = _letters(after)
+    a, b = map(_letters, _comparable(before, after))
     if len(a) < 4 or len(b) < 4 or a == b:
         return False
     return text_match_score(before, after) < 88.0
@@ -398,7 +548,7 @@ def _score_point(report: dict[str, Any] | None) -> dict[str, Any] | None:
     if not measured_at:
         return None
     adapter = str(report.get("adapter") or "")
-    return {
+    point = {
         "t": measured_at,
         "model_score": report.get("model_score"),
         "old_score": report.get("old_score"),
@@ -406,6 +556,12 @@ def _score_point(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "measured": int(report.get("measured") or 0),
         "adapter": Path(adapter).name,
     }
+    if report.get("baseline"):
+        point["baseline"] = report["baseline"]
+        point["wer"] = report.get("wer")
+        if report.get("rejected"):
+            point["rejected"] = True
+    return point
 
 
 def _read_score_history() -> list[dict[str, Any]]:
@@ -523,13 +679,115 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 1)
 
 
-def measure_active_model(path=None) -> dict[str, Any]:
-    from server.asr_train.inference import active_adapter_path, transcribe_with_active_model
-    from server.corrections import _clip_full_path
+def _words(text: str) -> list[str]:
+    return [w for w in (re.sub(r"[^\w]+", "", t) for t in text.split()) if w]
 
+
+def word_errors(hypothesis: str, reference: str) -> tuple[int, int]:
+    hyp, ref = map(_words, _comparable(hypothesis, reference))
+    return _levenshtein(ref, hyp), len(ref)
+
+
+def _wer(pairs: list[tuple[str, str]]) -> float | None:
+    errors = total = 0
+    for hyp, ref in pairs:
+        e, n = word_errors(hyp, ref)
+        errors += e
+        total += n
+    return round(100.0 * errors / total, 1) if total else None
+
+
+def _weighted(scores: list[float], seconds: list[float]) -> float | None:
+    total = sum(seconds)
+    if total <= 0:
+        return _mean(scores)
+    return round(sum(s * w for s, w in zip(scores, seconds)) / total, 1)
+
+
+class DecodeCache:
+    """Full decoded text per clip for one model. ``""`` is the base model."""
+
+    def __init__(self, adapter: str = "") -> None:
+        from server.asr_train.inference import EvalDecoder
+        from server.asr_train.quality import read_json
+        from server.config import MODEL
+
+        self.adapter = adapter
+        name = Path(adapter).name if adapter else "base-" + MODEL.replace("/", "--")
+        self.path = SCORE_PATH.with_name("asr_decodes") / f"{name}.json"
+        self.data = read_json(self.path)
+        self.decoder = EvalDecoder(adapter)
+        self.dirty = 0
+
+    def get(self, clip: Path, key: str) -> str:
+        if key in self.data:
+            return self.data[key]
+        text = self.decoder(str(clip))
+        self.data[key] = text
+        self.dirty += 1
+        if self.dirty >= 20:
+            self.save()
+        return text
+
+    def save(self) -> None:
+        from server.asr_train.quality import write_json
+
+        if self.dirty:
+            write_json(self.path, self.data)
+            self.dirty = 0
+
+    def close(self) -> None:
+        self.save()
+        self.decoder = None
+
+
+def _decode_all(adapter: str, clips: list[tuple[Path, str]], *, strict: bool) -> dict[str, str]:
+    cache = DecodeCache(adapter)
+    out: dict[str, str] = {}
+    try:
+        for clip, key in clips:
+            try:
+                out[key] = cache.get(clip, key)
+            except Exception:
+                if strict or not adapter:
+                    raise
+                logger.exception("ASR score decode failed for %s", clip)
+    finally:
+        cache.close()
+    return out
+
+
+def _compare(current: dict[str, float], other: str, refs: dict[str, str]) -> dict[str, Any] | None:
+    """Compare on clips both models decoded, scoring both against today's text."""
+    data = DecodeCache(other).data
+    shared = [k for k in current if k in data]
+    if not shared:
+        return None
+    now = sum(current[k] for k in shared) / len(shared)
+    then = sum(text_match_score(data[k], refs[k]) for k in shared) / len(shared)
+    return {
+        "adapter": Path(other).name,
+        "shared": len(shared),
+        "previous_score": round(then, 1),
+        "model_score": round(now, 1),
+        "delta": round(now - then, 1),
+    }
+
+
+def _previous_adapter(adapter: str) -> str:
+    name = Path(adapter).name
+    for point in reversed(_read_score_history()):
+        other = str(point.get("adapter") or "")
+        if point.get("rejected"):
+            continue
+        if other and other != name and (SCORE_PATH.with_name("asr_decodes") / f"{other}.json").exists():
+            return other
+    return ""
+
+
+def _probe_rows(path=None) -> tuple[list[dict[str, Any]], list[str]]:
     gold_calls = load_gold_calls()
-    verified = bool(gold_calls)
-    if verified:
+    if gold_calls:
         probes = select_gold_rows(path=path)
     else:
         probes = select_probe_rows(path=path)
@@ -541,68 +799,158 @@ def measure_active_model(path=None) -> dict[str, Any]:
             probes.append(row)
             if row_id:
                 seen.add(row_id)
-    samples: list[dict[str, Any]] = []
-    old_scores: list[float] = []
-    model_scores: list[float] = []
+    return probes, gold_calls
+
+
+def _clips(probes: list[dict[str, Any]]) -> list[tuple[dict[str, Any], Path, str]]:
+    from server.asr_train.quality import clip_digest
+    from server.corrections import _clip_full_path
+
+    out = []
     for row in probes:
         clip = _clip_full_path(str(row.get("clip_path") or ""))
-        if clip is None:
+        if clip is not None and clip.exists():
+            out.append((row, clip, f"{row.get('id') or ''}:{clip_digest(clip)}"))
+    return out
+
+
+def _build_report(adapter, clips, gold_calls, decoded, base, previous="") -> dict[str, Any]:
+    from server.corrections import _wav_seconds
+
+    eval_calls = load_eval_calls()
+    samples, old_scores, model_scores, hist_scores, seconds = [], [], [], [], []
+    model_pairs, base_pairs = [], []
+    current: dict[str, float] = {}
+    refs: dict[str, str] = {}
+    for row, clip, key in clips:
+        if key not in decoded or key not in base:
             continue
-        try:
-            decoded = transcribe_with_active_model(str(clip), language="he")
-        except Exception:
-            logger.exception("ASR score decode failed for %s", row.get("id"))
-            continue
-        hypothesis = str((decoded or {}).get("text") or "").strip()
+        hypothesis, base_text = decoded[key], base[key]
         before = str(row.get("before_text") or "")
         after = str(row.get("after_text") or "")
-        old_score = text_match_score(before, after)
+        call_id = str(row.get("call_id") or "")
+        old_score = text_match_score(base_text, after)
         model_score = text_match_score(hypothesis, after)
+        hist_score = text_match_score(before, after)
         old_scores.append(old_score)
         model_scores.append(model_score)
+        hist_scores.append(hist_score)
+        seconds.append(_wav_seconds(clip) or _clip_seconds(row))
+        model_pairs.append((hypothesis, after))
+        base_pairs.append((base_text, after))
+        current[key], refs[key] = model_score, after
         samples.append(
             {
                 "id": row.get("id") or "",
-                "call_id": row.get("call_id") or "",
+                "call_id": call_id,
                 "before": _snip(before),
+                "base_text": _snip(base_text),
                 "after": _snip(after),
                 "model_text": _snip(hypothesis),
                 "old_score": old_score,
+                "historical_score": hist_score,
                 "model_score": model_score,
                 "gain": round(model_score - old_score, 1),
-                "eval": str(row.get("call_id") or "") in set(load_eval_calls()),
-                "gold": str(row.get("call_id") or "") in set(gold_calls),
+                "eval": call_id in eval_calls,
+                "gold": call_id in gold_calls,
             }
         )
-    old_mean = _mean(old_scores)
-    model_mean = _mean(model_scores)
-    gain = None
-    if old_mean is not None and model_mean is not None:
-        gain = round(model_mean - old_mean, 1)
-    improved = sum(1 for sample in samples if sample["gain"] >= 1)
-    report = {
+    old_mean, model_mean = _mean(old_scores), _mean(model_scores)
+    previous = previous or (_previous_adapter(adapter) if adapter else "")
+    return {
         "measured": len(samples),
+        "baseline": "base_model",
         "old_score": old_mean,
+        "historical_score": _mean(hist_scores),
         "model_score": model_mean,
-        "gain": gain,
-        "improved": improved,
-        "regressed": sum(1 for sample in samples if sample["gain"] <= -1),
+        "gain": None if old_mean is None or model_mean is None else round(model_mean - old_mean, 1),
+        "weighted_score": _weighted(model_scores, seconds),
+        "base_weighted_score": _weighted(old_scores, seconds),
+        "wer": _wer(model_pairs),
+        "base_wer": _wer(base_pairs),
+        "comparison": _compare(current, previous, refs) if previous else None,
+        "improved": sum(1 for s in samples if s["gain"] >= 1),
+        "regressed": sum(1 for s in samples if s["gain"] <= -1),
         "samples": samples,
-        "eval_calls": load_eval_calls(),
+        "eval_calls": eval_calls,
         "gold_calls": gold_calls,
-        "verified": verified,
-        "adapter": active_adapter_path(),
+        "verified": bool(gold_calls),
+        "adapter": adapter,
         "measured_at": datetime.now(timezone.utc).isoformat(),
         "message": ""
         if samples
         else (
             "אין תיקונים בשיחות תקן הזהב."
-            if verified
+            if gold_calls
             else "אין קטעים קצרים עם תיקון משמעותי למדידה."
         ),
     }
+
+
+def measure_active_model(path=None) -> dict[str, Any]:
+    from server.asr_train.inference import active_adapter_path
+
+    probes, gold_calls = _probe_rows(path)
+    clips = _clips(probes)
+    pairs = [(clip, key) for _, clip, key in clips]
+    adapter = active_adapter_path()
+    base = _decode_all("", pairs, strict=False)
+    decoded = _decode_all(adapter, pairs, strict=False) if adapter else base
+    report = _build_report(adapter, clips, gold_calls, decoded, base)
+    earlier = (load_score_report() or {}).get("decision")
+    if earlier:
+        report["decision"] = earlier
     _save_report(report)
     return report
+
+
+def evaluate_candidate(candidate: str, path=None) -> dict[str, Any]:
+    """Activate ``candidate`` only when it beats the active model on the same clips."""
+    from server.asr_train import inference
+
+    active = inference.active_adapter_path()
+    decision: dict[str, Any] = {
+        "candidate": Path(candidate).name,
+        "against": Path(active).name if active else "",
+        "activated": False,
+    }
+    try:
+        probes, gold_calls = _probe_rows(path)
+        clips = _clips(probes)
+        if not clips:
+            raise RuntimeError("אין קליפים למדידה")
+        pairs = [(clip, key) for _, clip, key in clips]
+        base = _decode_all("", pairs, strict=True)
+        current = _decode_all(active, pairs, strict=True) if active else base
+        decoded = _decode_all(candidate, pairs, strict=True)
+
+        def mean(texts):
+            return sum(text_match_score(texts[k], str(r.get("after_text") or "")) for r, _, k in clips) / len(clips)
+
+        new_score, old_score = mean(decoded), mean(current)
+        decision.update(
+            candidate_score=round(new_score, 1),
+            against_score=round(old_score, 1),
+            delta=round(new_score - old_score, 2),
+            measured=len(clips),
+        )
+        if inference.active_adapter_path() != active:
+            raise RuntimeError("האדפטר הפעיל השתנה בזמן המדידה")
+        if new_score > old_score:
+            report = _build_report(candidate, clips, gold_calls, decoded, base, previous=active)
+            inference.set_active_adapter(candidate)
+            decision["activated"] = True
+        else:
+            # Keep the rejected run in history; the main report stays on the active model.
+            rejected = _build_report(candidate, clips, gold_calls, decoded, base, previous=active)
+            record_score_history({**rejected, "rejected": True})
+            report = _build_report(active, clips, gold_calls, current, base)
+        report["decision"] = decision
+        _save_report(report)
+    except Exception as exc:
+        logger.exception("ASR candidate evaluation failed")
+        decision["error"] = str(exc) or type(exc).__name__
+    return decision
 
 
 def start_score_job() -> dict[str, Any]:

@@ -133,6 +133,11 @@ def note_train_step(
 def train_progress_snapshot() -> dict[str, Any]:
     with _lock:
         if _state:
+            saved = _read_saved()
+            if saved.get("job_id") and saved.get("job_id") != _state.get("job_id") and float(
+                saved.get("updated_at") or 0
+            ) > float(_state.get("updated_at") or 0):
+                return saved
             snapshot = dict(_state)
             snapshot["log"] = list(_state.get("log") or [])
             return snapshot

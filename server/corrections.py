@@ -986,25 +986,31 @@ def trim_window_to_gold(
     matcher = SequenceMatcher(a=gold, b=heard_keys, autojunk=False)
     matched_gold = 0
     matched_heard: list[int] = []
+    matched_index: list[int] = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag != "equal":
             continue
         matched_gold += i2 - i1
         matched_heard.extend(range(j1, j2))
+        matched_index.extend(range(i1, i2))
     need = 1 if len(gold) == 1 else max(2, (len(gold) + 1) // 2)
     if matched_gold < need or not matched_heard:
         return None
     first = min(matched_heard)
     last = max(matched_heard)
-    if first == 0 and last == len(heard) - 1:
+    # An unmatched gold word at an edge is usually the corrected word itself.
+    # Its audio sits outside the matched span, so that side stays whole.
+    cut_head = first > 0 and min(matched_index) == 0
+    cut_tail = last < len(heard) - 1 and max(matched_index) == len(gold) - 1
+    if not cut_head and not cut_tail:
         return None
-    prefix = float(heard[first].get("t0") or 0.0) if first else 0.0
+    prefix = float(heard[first].get("t0") or 0.0) if cut_head else 0.0
     suffix_end = float(heard[last].get("t1") or heard[last].get("t0") or duration)
-    suffix = max(0.0, duration - suffix_end)
+    suffix = max(0.0, duration - suffix_end) if cut_tail else 0.0
     if prefix < 0.35 and suffix < 0.35:
         return None
-    t0 = max(0.0, float(heard[first].get("t0") or 0.0) - 0.12)
-    t1 = min(duration, suffix_end + 0.16)
+    t0 = max(0.0, prefix - 0.12) if cut_head else 0.0
+    t1 = min(duration, suffix_end + 0.16) if cut_tail else float(duration)
     if t1 - t0 < 0.4 or duration - (t1 - t0) < 0.25:
         return None
     return t0, t1

@@ -135,6 +135,36 @@ def _call_details(call_ids: set[str], path: Path | None = None) -> dict[str, dic
     return {str(row["id"]): dict(row) for row in rows}
 
 
+def _full_model_texts(score: dict[str, Any]) -> dict[str, str]:
+    """Recover model text the score report cut short, keyed by correction id.
+
+    The reviewer can save this text as gold, so it must be complete.
+    """
+    from server.asr_score import DecodeCache, _snip
+
+    cut = {
+        str(s.get("id") or ""): str(s.get("model_text") or "")
+        for s in score.get("samples") or []
+        if isinstance(s, dict) and _is_cut(str(s.get("model_text") or ""))
+    }
+    if not cut:
+        return {}
+    try:
+        decoded = DecodeCache(str(score.get("adapter") or "")).data
+    except Exception:
+        return {}
+    full: dict[str, str] = {}
+    for key, text in decoded.items():
+        cid = key.split(":", 1)[0]
+        if cid in cut and isinstance(text, str) and _snip(text) == cut[cid]:
+            full[cid] = _norm(text)
+    return full
+
+
+def _is_cut(text: str) -> bool:
+    return len(text) == 90 and text.endswith("…")
+
+
 def build_review_queue(
     *,
     path: Path | None = None,
@@ -181,6 +211,7 @@ def build_review_queue(
         if extra:
             item.update(extra)
 
+    full_texts = _full_model_texts(score)
     for sample in score.get("samples") or []:
         if not isinstance(sample, dict):
             continue
@@ -195,9 +226,12 @@ def build_review_queue(
         if model_score >= LOW_GOLD_SCORE and gain > -1:
             continue
         if gain <= -1:
-            reason = f"המודל ירד ב־{abs(gain):.0f} נקודות מול התמלול המקורי, והציון שלו {model_score:.0f}."
+            versus = "מודל הבסיס" if score.get("baseline") == "base_model" else "התמלול המקורי"
+            reason = f"המודל ירד ב־{abs(gain):.0f} נקודות מול {versus}, והציון שלו {model_score:.0f}."
         else:
             reason = f"הציון מול טקסט הזהב נמוך: {model_score:.0f} מתוך 100."
+        model_text = str(sample.get("model_text") or "")
+        recovered = full_texts.get(str(sample.get("id") or ""))
         add(
             row,
             rank=0,
@@ -205,7 +239,8 @@ def build_review_queue(
             reason=reason,
             kind="gold",
             extra={
-                "model_text": str(sample.get("model_text") or ""),
+                "model_text": recovered or model_text,
+                "model_text_cut": not recovered and _is_cut(model_text),
                 "model_score": model_score,
                 "gain": gain,
             },
@@ -230,6 +265,25 @@ def build_review_queue(
                 kind="training",
                 extra={"train_loss": hard["loss"]},
             )
+
+    from server.asr_train.quality import read_json, source_id
+
+    quality = read_json((progress_path or PROGRESS_PATH).with_name("asr_train_quality.json"))
+    for entry in quality.get("clips") or []:
+        if not isinstance(entry, dict):
+            continue
+        row = by_id.get(source_id(str(entry.get("id") or ""), by_id))
+        if row is None or str(row.get("call_id") or "") in gold_set:
+            continue
+        dropped = entry.get("action") == "drop"
+        outcome = "הקליפ לא נכנס לאימון." if dropped else "הקליפ נשאר באימון."
+        add(
+            row,
+            rank=4,
+            weight=0.0 if dropped else 1.0,
+            reason=f"{entry.get('reason') or ''} {outcome}".strip(),
+            kind="quality",
+        )
 
     for row in rows:
         if str(row.get("status") or "") == "silence":
@@ -261,6 +315,8 @@ def build_review_queue(
     # the training clips that stayed hard.
     limit = max(1, int(limit))
     quotas = {0: 10, 1: 6, 2: 2, 3: 2}
+    if any(item["rank"] == 4 for item in ordered_all):
+        quotas = {0: 7, 1: 5, 4: 6, 2: 1, 3: 1}
     chosen: list[dict[str, Any]] = []
     chosen_ids: set[str] = set()
     for rank, quota in quotas.items():
@@ -303,6 +359,7 @@ def build_review_queue(
                 "reasons": item["reasons"],
                 "kinds": item["kinds"],
                 "model_text": item.get("model_text", ""),
+                "model_text_cut": bool(item.get("model_text_cut")),
                 "model_score": item.get("model_score"),
                 "gain": item.get("gain"),
                 "train_loss": item.get("train_loss"),

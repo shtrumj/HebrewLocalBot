@@ -89,6 +89,27 @@ def test_match_score_rewards_the_gold_text():
     assert not is_significant_correction("טרוט שלום", "טרוט שלום")
 
 
+def test_spelled_letters_match_across_scripts():
+    from server.asr_score import _comparable, word_errors
+
+    gold = "רגע, חכי s.u.p.p"
+    for heard in ("רגע, חכי S.U.P.P", "רגע חכי S U P P", "רגע, חכי s-u-p-p", "רגע, חכי אס יו פי פי", "רגע חכי אס.יו.פי.פי"):
+        assert text_match_score(heard, gold) == 100
+        assert word_errors(heard, gold) == (0, 3)
+    assert text_match_score("נקודה סי או נקודה איי אל?", "נקודה CO נקודה IL?") == 100
+    assert text_match_score("איי בי סי", "abc") == 100
+    assert text_match_score("זה וי-פי-אן", "זה VPN") == 100
+    assert text_match_score("דאבל יו ג׳י אייץ׳", "w.g.h") == 100
+    assert not is_significant_correction("טי אר או טי", "T.R.O.T")
+    # A wrong letter still costs, and a neighboring Hebrew word stays Hebrew.
+    assert 80 < text_match_score("רגע, חכי אס יו פי בי", gold) < 100
+    assert text_match_score("או אס יו פי", "או s.u.p") == 100
+    assert text_match_score("רגע, חכים. איפה פיפיס?", gold) == 37.5
+    # Ordinary Hebrew is untouched.
+    for left, right in (("או אם תרצה", "או אף תרצה"), ("יש VPN או אם", "יש VPN או אף"), ("אס", "s")):
+        assert _comparable(left, right) == (left.lower(), right.lower())
+
+
 def test_measure_scores_model_against_gold(tmp_path: Path, monkeypatch):
     wav = tmp_path / "clip.wav"
     with wave.open(str(wav), "wb") as handle:
@@ -101,6 +122,7 @@ def test_measure_scores_model_against_gold(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
     monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
+    monkeypatch.setattr("server.asr_score.GOLD_PATH", tmp_path / "gold.json")
     from server.corrections import ensure_corrections_table
     from server.db import connect
 
@@ -120,8 +142,8 @@ def test_measure_scores_model_against_gold(tmp_path: Path, monkeypatch):
         )
 
     monkeypatch.setattr(
-        "server.asr_train.inference.transcribe_with_active_model",
-        lambda *_args, **_kwargs: {"text": "טלי מסגם מי זו"},
+        "server.asr_train.inference.EvalDecoder",
+        lambda adapter="": (lambda _audio: "טלי מסגם מי זו" if adapter else "יאללה טלי מפגע מי זו"),
     )
     monkeypatch.setattr(
         "server.asr_train.inference.active_adapter_path",
@@ -147,6 +169,7 @@ def test_eval_call_is_measured_even_when_the_edit_is_small(tmp_path: Path, monke
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
     monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
+    monkeypatch.setattr("server.asr_score.GOLD_PATH", tmp_path / "gold.json")
     from server.asr_score import call_correction_benchmark, measure_active_model, set_eval_call
     from server.corrections import ensure_corrections_table
     from server.db import connect
@@ -175,8 +198,8 @@ def test_eval_call_is_measured_even_when_the_edit_is_small(tmp_path: Path, monke
     assert bench["full_score"] == bench["before_score"]
 
     monkeypatch.setattr(
-        "server.asr_train.inference.transcribe_with_active_model",
-        lambda *_args, **_kwargs: {"text": "מה הם צריכים? הרשאת מנהל."},
+        "server.asr_train.inference.EvalDecoder",
+        lambda adapter="": (lambda _audio: "מה הם צריכים? הרשאת מנהל." if adapter else "יאללה טלי מפגע מי זו"),
     )
     monkeypatch.setattr(
         "server.asr_train.inference.active_adapter_path",
@@ -203,6 +226,7 @@ def test_gold_calls_are_the_only_score_and_stay_out_of_training(tmp_path: Path, 
     monkeypatch.setattr("server.asr_score.SCORE_PATH", tmp_path / "score.json")
     monkeypatch.setattr("server.asr_score.EVAL_PATH", tmp_path / "eval.json")
     monkeypatch.setattr("server.asr_score.GOLD_PATH", tmp_path / "gold.json")
+    monkeypatch.setattr("server.asr_score.GOLD_PATH", tmp_path / "gold.json")
     from server.asr_score import measure_active_model, set_gold_call
     from server.corrections import ensure_corrections_table, export_training_rows
     from server.db import connect
@@ -226,8 +250,8 @@ def test_gold_calls_are_the_only_score_and_stay_out_of_training(tmp_path: Path, 
     assert [row["call_id"] for row in rows] == ["ordinary"]
 
     monkeypatch.setattr(
-        "server.asr_train.inference.transcribe_with_active_model",
-        lambda *_args, **_kwargs: {"text": "אחרי המתוקן"},
+        "server.asr_train.inference.EvalDecoder",
+        lambda adapter="": (lambda _audio: "אחרי המתוקן" if adapter else "יאללה טלי מפגע מי זו"),
     )
     monkeypatch.setattr(
         "server.asr_train.inference.active_adapter_path",

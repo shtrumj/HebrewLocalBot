@@ -3558,6 +3558,54 @@ function trainElapsedSeconds(train) {
   return Math.max(0, (end - started) / 1000);
 }
 
+function baselineLabel(score) {
+  return score?.baseline === "base_model" ? "מודל בסיס" : "מקור";
+}
+
+function headlineScore(score, value, signed = false) {
+  // Gains over the base model are small, so keep one decimal.
+  if (score?.baseline !== "base_model" || value == null || !Number.isFinite(Number(value))) {
+    return signed ? formatGain(value) : formatScore(value);
+  }
+  const n = Number(value);
+  return `${signed && n > 0 ? "+" : ""}${n.toFixed(1)}`;
+}
+
+function runSummaryLines(train) {
+  const lines = [];
+  const run = train?.run_summary;
+  const score = train?.score || {};
+  if (run) {
+    lines.push(`בדיקת איכות: ${run.dropped || 0} קליפים סוננו, ${run.flagged || 0} סומנו לבדיקה.`);
+    if (run.best_pass) {
+      const vals = (run.passes || []).filter((row) => row.val_loss != null).map((row) => `מעבר ${row.pass}: ${Number(row.val_loss).toFixed(3)}`);
+      const start = run.initial_val_loss != null ? `לפני האימון ${Number(run.initial_val_loss).toFixed(3)}, ` : "";
+      lines.push(`נבחר מעבר ${run.best_pass} מתוך ${(run.passes || []).length} לפי ${run.validation_clips} קליפי אימות. loss אימות: ${start}${vals.join(", ")}.`);
+    }
+    const d = run.decision;
+    if (d?.error) lines.push(`המדידה נכשלה והמודל הפעיל לא הוחלף: ${d.error}`);
+    else if (d) {
+      const versus = d.against ? `האדפטר ${d.against}` : "מודל הבסיס";
+      lines.push(`${d.activated ? "האדפטר החדש הופעל" : "האדפטר החדש לא הופעל ונשמר בדיסק"}: ${Number(d.candidate_score).toFixed(1)} מול ${Number(d.against_score).toFixed(1)} של ${versus}, על ${d.measured} קליפים זהים.`);
+    }
+  }
+  if (score.baseline === "base_model" && score.model_score != null) {
+    if (score.wer != null) lines.push(`שגיאות מילים (WER): ${Number(score.wer).toFixed(1)}% במודל הפעיל, ${Number(score.base_wer).toFixed(1)}% במודל הבסיס.`);
+    if (score.weighted_score != null) lines.push(`ציון משוקלל לפי אורך: ${Number(score.weighted_score).toFixed(1)} במודל הפעיל, ${Number(score.base_weighted_score).toFixed(1)} במודל הבסיס.`);
+    const c = score.comparison;
+    if (c && !(run?.decision?.activated && run.decision.against === c.adapter)) {
+      lines.push(`מול האדפטר הקודם ${c.adapter} על ${c.shared} קליפים משותפים: ${Number(c.model_score).toFixed(1)} לעומת ${Number(c.previous_score).toFixed(1)}.`);
+    }
+  }
+  return lines;
+}
+
+function renderRunSummary(train) {
+  const lines = runSummaryLines(train);
+  if (!lines.length) return "";
+  return `<div class="loss-advice" data-role="run-summary"><h4>סיכום האימון והמדידה</h4>${lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}</div>`;
+}
+
 function plannedTrainSteps(train) {
   const progress = train?.progress || {};
   const text = [...(progress.log || []), progress.message || "", train?.job?.progress || ""].join("\n");
@@ -3702,7 +3750,7 @@ function renderLossMetrics(series, train) {
       value: scoreMatches ? Number(score.model_score).toFixed(1) : "—",
       label: "ציון מול תקן זהב",
       hint: scoreMatches
-        ? `${score.measured || 0} קליפים שנשמרו מחוץ לאימון · מקור ${Number(score.old_score).toFixed(1)}`
+        ? `${score.measured || 0} קליפים שנשמרו מחוץ לאימון · ${baselineLabel(score)} ${Number(score.old_score).toFixed(1)}`
         : train?.score_busy ? "המדידה רצה עכשיו" : "המדידה תופיע בסיום האימון",
     },
   ];
@@ -3880,7 +3928,7 @@ function renderGoldCallScores(train) {
           <div class="loss-gold-call ${group.model < 80 ? "is-warn" : ""}">
             <span class="loss-gold-id" dir="ltr">${escapeHtml(group.call_id)}</span>
             <strong dir="ltr">${group.model.toFixed(1)}</strong>
-            <span>${group.count} קליפים · מקור ${group.source.toFixed(1)} · ${group.worse} ירדו</span>
+            <span>${group.count} קליפים · ${baselineLabel(score)} ${group.source.toFixed(1)} · ${group.worse} ירדו</span>
           </div>`).join("")}
       </div>
     </div>`;
@@ -3951,9 +3999,9 @@ function lossRecommendation(series, train) {
   const score = train?.score || {};
   const groups = goldScoresByCall(score).filter((group) => group.model < 80);
   for (const group of groups) {
-    parts.push(`שיחת תקן הזהב ${group.call_id} קיבלה ציון ${group.model.toFixed(1)} על ${group.count} קליפים, ו־${group.worse} מהם ירדו לעומת המקור. בדקו את הטקסט השמור שלה.`);
+    parts.push(`שיחת תקן הזהב ${group.call_id} קיבלה ציון ${group.model.toFixed(1)} על ${group.count} קליפים, ו־${group.worse} מהם ירדו לעומת ${score.baseline === "base_model" ? "מודל הבסיס" : "המקור"}. בדקו את הטקסט השמור שלה.`);
   }
-  const scores = Array.isArray(train?.history?.scores) ? train.history.scores : [];
+  const scores = (Array.isArray(train?.history?.scores) ? train.history.scores : []).filter((row) => !row.rejected);
   if (scores.length >= 2 && score.model_score != null) {
     const latest = scores[scores.length - 1];
     const previous = scores[scores.length - 2];
@@ -3974,13 +4022,16 @@ function renderLossPanel(train) {
   return `
     <section class="loss-panel" aria-label="ניתוח loss באימון">
       ${renderLossMetrics(series, train)}
+      ${renderRunSummary(train)}
       ${renderLossChart(series, train)}
       ${renderPassComparison(series)}
       <div class="loss-explain">
         <h4>מה המשמעות של loss</h4>
         <p>ה־loss מודד עד כמה המודל מתאים לטקסט השמור של קליפי האימון. כל ערך בצעד הוא ממוצע של 4 קליפים. ערך נמוך יותר פירושו שהמודל נתן הסתברות גבוהה יותר לטקסט השמור.</p>
         <p>אין ערך loss אחד שנחשב טוב בכל אימון. מה שחשוב הוא שממוצע המעבר יורד ממעבר למעבר, ושהפיזור בין הצעדים מצטמצם. צעד בודד קופץ כי בכל צעד נכנסים 4 קליפים אחרים.</p>
-        <p>קו 1.5 הוא הסף שממנו, אחרי המעבר הראשון, הלוג רושם את ארבעת הקליפים של הצעד לבדיקה. loss גבוה שחוזר באותם קליפים מצביע על טקסט שכדאי להשוות לשמע.</p>
+        ${log.some((line) => String(line).startsWith("בדיקת איכות:"))
+          ? "<p>סדר הקליפים מתערבב בכל מעבר. קו 1.5 מסמן צעדים קשים בגרף. ה־loss נשמר גם לכל קליפ בנפרד, וקליפ שנשאר גבוה בהרבה מהממוצע ביותר ממעבר אחד מופיע ברשימת הבדיקה. פורמט האימון השתנה, ולכן אין להשוות את ערכי ה־loss לריצות ישנות.</p>"
+          : "<p>קו 1.5 הוא הסף שממנו, אחרי המעבר הראשון, הלוג רושם את ארבעת הקליפים של הצעד לבדיקה. loss גבוה שחוזר באותם קליפים מצביע על טקסט שכדאי להשוות לשמע.</p>"}
         <p>הדיוק של התמלול נמדד בציון מול שיחות תקן הזהב, שנשמרות מחוץ לאימון. הציון הוא מ־0 עד 100, ו־100 פירושו התאמה מלאה לטקסט המתוקן.</p>
       </div>
       ${lossRecommendation(series, train)}
@@ -4020,9 +4071,10 @@ function renderTrainProgress(train) {
   const scoredName = String(score.adapter || "").split("/").pop();
   const measuredHere = score.model_score != null && adapterName && scoredName === adapterName;
   let measureLine = "";
-  if (train?.score_busy) measureLine = "המדידה של האדפטר הזה רצה עכשיו.";
+  if (busy && String(job.progress || "").startsWith("מודד")) measureLine = "מודד את האדפטר החדש מול המודל הפעיל…";
+  else if (train?.score_busy) measureLine = "המדידה של האדפטר הזה רצה עכשיו.";
   else if (measuredHere) {
-    measureLine = `מדידת המודל: מקור ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain}. ה־loss האחרון הוא חלון הדיווח.`;
+    measureLine = `מדידת המודל הפעיל: ${baselineLabel(score)} ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain}. ה־loss האחרון הוא חלון הדיווח.`;
   } else if (!busy && job.status === "done") {
     measureLine = "המדידה של האדפטר הזה עוד לא נשמרה.";
   }
@@ -4078,8 +4130,9 @@ function trainLogReport(train) {
     "",
     "בדיקה מול תיקונים ושיחות",
     score.model_score != null
-      ? `מקור ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain} · נמדדו ${score.measured || 0}`
+      ? `${baselineLabel(score)} ${score.old_score} · מודל ${score.model_score} · שיפור ${score.gain} · נמדדו ${score.measured || 0}`
       : score.message || "עוד לא נמדד שיפור.",
+    ...runSummaryLines(train),
   ];
   const adapterName = String(train?.active_adapter || "").split("/").pop();
   const scoredName = String(score.adapter || "").split("/").pop();
@@ -4094,7 +4147,7 @@ function trainLogReport(train) {
   for (const sample of Array.isArray(score.samples) ? score.samples : []) {
     const mark = sample.eval ? "שיחת בדיקה" : "תיקון";
     lines.push(
-      `${mark} ${sample.call_id || ""} · זהב: ${sample.after || ""} · מודל: ${sample.model_text || ""} · מקור ${sample.old_score} ← מודל ${sample.model_score} · שיפור ${sample.gain}`
+      `${mark} ${sample.call_id || ""} · זהב: ${sample.after || ""} · מודל: ${sample.model_text || ""} · ${baselineLabel(score)} ${sample.old_score} ← מודל ${sample.model_score} · שיפור ${sample.gain}`
     );
   }
   const trains = Array.isArray(train?.history?.trains) ? train.history.trains : [];
@@ -4109,7 +4162,7 @@ function trainLogReport(train) {
     lines.push("", "מדידות מודל");
     for (const row of scores) {
       lines.push(
-        `${row.t || ""} · ${row.adapter || ""} · מקור ${row.old_score} · מודל ${row.model_score} · שיפור ${row.gain}`
+        `${row.t || ""} · ${row.adapter || ""} · ${baselineLabel(row)} ${row.old_score} · מודל ${row.model_score} · שיפור ${row.gain}${row.rejected ? " · לא הופעל" : ""}`
       );
     }
   }
@@ -4187,12 +4240,12 @@ function renderCorrectionIndicators(stats, train) {
           <span class="who" dir="ltr">${escapeHtml(sample.call_id || "")} · ${formatGain(sample.gain)} · עריכה</span>
           <span dir="auto"><span class="correction-tag">זהב</span> ${escapeHtml(sample.after || "")}</span>
           <span dir="auto"><span class="correction-tag">מודל</span> ${escapeHtml(sample.model_text || "")}</span>
-          <span class="${gainClass}">מקור ${formatScore(sample.old_score)} ← מודל ${formatScore(sample.model_score)}</span>
+          <span class="${gainClass}">${baselineLabel(score)} ${formatScore(sample.old_score)} ← מודל ${formatScore(sample.model_score)}</span>
         </button>`;
     })
     .join("");
   const measuredNote = score?.verified
-    ? `נמדדו ${score.measured || 0} קטעים משיחות תקן זהב · ${score.improved || 0} השתפרו`
+    ? `נמדדו ${score.measured || 0} קטעים משיחות תקן זהב · ${score.improved || 0} השתפרו${score.wer != null ? ` · שגיאות מילים ${score.wer}% (בסיס ${score.base_wer}%)` : ""}`
     : score?.measured
     ? `נמדדו ${score.measured} קטעים עם תיקון משמעותי · ${score.improved || 0} השתפרו`
     : score?.message || "עוד לא נמדד המודל מול תיקונים משמעותיים.";
@@ -4208,12 +4261,12 @@ function renderCorrectionIndicators(stats, train) {
         <span>תיקונים פתוחים</span>
       </div>
       <div class="stat">
-        <strong>${formatScore(score?.old_score)}</strong>
-        <span>התאמת המקור</span>
+        <strong>${headlineScore(score, score?.old_score)}</strong>
+        <span>${score?.baseline === "base_model" ? "ציון מודל הבסיס" : "התאמת המקור"}</span>
       </div>
       <div class="stat ${scoreClass(score?.gain)}">
-        <strong>${formatGain(score?.gain)}</strong>
-        <span>שיפור המודל · ${formatScore(score?.model_score)}</span>
+        <strong dir="ltr">${headlineScore(score, score?.gain, true)}</strong>
+        <span>שיפור המודל · ${headlineScore(score, score?.model_score)}</span>
       </div>
     </div>
     <div class="score-actions">
@@ -4523,7 +4576,7 @@ document.getElementById("correctionIndicators")?.addEventListener("click", async
       const gain = status.score?.gain;
       setCorrectionsMsg(
         Number.isFinite(Number(gain))
-          ? `המדידה הסתיימה. שיפור המודל: ${formatGain(gain)}.`
+          ? `המדידה הסתיימה. שיפור המודל: ${headlineScore(status.score, gain, true)}.`
           : status.score?.message || "המדידה הסתיימה."
       );
     }
@@ -6185,6 +6238,7 @@ const REVIEW_KIND_LABELS = {
   training: "loss גבוה באימון",
   long: "קליפ ארוך",
   short: "קליפ קצר",
+  quality: "בדיקת איכות לפני אימון",
 };
 
 function wizardMessage(text, kind = "") {
@@ -6258,7 +6312,7 @@ function renderWizardStart() {
   reviewWizardBody.innerHTML = `
     <p class="review-intro">
       האשף בוחר את הקליפים שהכי משפיעים על הדיוק: קליפים של תקן הזהב שהמודל עדיין טועה בהם,
-      קליפים שנשארו עם loss גבוה באימון, קליפים ארוכים מ־30 שניות וקליפים קצרים משנייה.
+      קליפים שנשארו עם loss גבוה באימון, קליפים שסוננו או סומנו בבדיקת האיכות, קליפים ארוכים מ־30 שניות וקליפים קצרים משנייה.
     </p>
     <div class="review-summary">
       <div><strong>${counts.total}</strong><span>קליפים לבדיקה</span></div>
@@ -6270,7 +6324,7 @@ function renderWizardStart() {
     <ol class="review-howto">
       <li>השמע את הקליפ.</li>
       <li>השווה את מה שנשמע לטקסט הזהב ולמה שהמודל כתב.</li>
-      <li>תקן את הטקסט כך שיכיל רק את המילים שנשמעות בקליפ, ושמור.</li>
+      <li>לחץ «אופציה זו מדויקת» ליד הטקסט הנכון. אם צריך, תקן קודם את טקסט הזהב כך שיכיל רק את המילים שנשמעות בקליפ.</li>
     </ol>
     ${list ? `<div class="review-queue">${list}</div>` : reviewState.loadFailed ? "" : `<p class="live-empty">אין כרגע קליפים שדורשים בדיקה.</p>`}
   `;
@@ -6280,6 +6334,17 @@ function renderWizardStart() {
       ${counts.pending ? "התחל בדיקה" : "עבור לסיכום"}
     </button>
   `;
+}
+
+function wizardChoiceButton(role, source) {
+  return `<button type="button" class="review-choice" data-role="${role}" aria-label="אופציה זו מדויקת: ${source}" title="שמור ועבור לקליפ הבא">✓ אופציה זו מדויקת</button>`;
+}
+
+// Score reports cut model text at 90 characters. Never save a cut text as gold.
+function wizardModelTextCut(clip) {
+  if (typeof clip.model_text_cut === "boolean") return clip.model_text_cut;
+  const text = String(clip.model_text || "");
+  return [...text].length === 90 && text.endsWith("…");
 }
 
 function renderWizardClip() {
@@ -6300,9 +6365,19 @@ function renderWizardClip() {
   const reasons = (clip.reasons || [])
     .map((reason) => `<li>${escapeHtml(reason)}</li>`)
     .join("");
-  const model = clip.model_text
-    ? `<div class="review-compare" dir="auto"><span class="correction-tag">המודל כתב</span> ${escapeHtml(clip.model_text)}
-        ${clip.model_score == null ? "" : `<span class="review-score">ציון ${Number(clip.model_score).toFixed(0)}</span>`}</div>`
+  const modelText = String(clip.model_text || "").trim();
+  const modelAction = wizardModelTextCut(clip)
+    ? `<span class="review-option-hint">הטקסט של המודל נשמר חלקית, ולכן אי אפשר לבחור בו.</span>`
+    : wizardChoiceButton("wizard-model", "מה שהמודל כתב");
+  const model = modelText
+    ? `<section class="review-option" aria-labelledby="reviewModelLabel">
+        <div class="review-option-head">
+          <span id="reviewModelLabel" class="review-option-label">המודל כתב</span>
+          ${clip.model_score == null ? "" : `<span class="review-score">ציון ${Number(clip.model_score).toFixed(0)}</span>`}
+        </div>
+        <p class="review-option-text" dir="auto">${escapeHtml(modelText)}</p>
+        <div class="review-option-foot">${modelAction}</div>
+      </section>`
     : "";
   const before = (clip.before_text || "").trim();
   const beforeLine =
@@ -6330,10 +6405,14 @@ function renderWizardClip() {
     ${audio}
     ${beforeLine}
     ${model}
-    <label class="correction-edit review-edit">
-      <span class="correction-tag">טקסט הזהב</span>
-      <textarea id="reviewWizardText" dir="auto" rows="4">${escapeHtml(clip.status === "silence" ? "" : clip.after_text || "")}</textarea>
-    </label>
+    <section class="review-option review-edit" aria-labelledby="reviewGoldLabel">
+      <div class="review-option-head">
+        <label id="reviewGoldLabel" class="review-option-label" for="reviewWizardText">טקסט הזהב</label>
+        <span class="review-option-hint">אפשר לערוך</span>
+      </div>
+      <textarea id="reviewWizardText" dir="auto" rows="${Math.min(10, Math.max(2, Math.ceil(String(clip.after_text || "").length / 55)))}" placeholder="${clip.status === "silence" ? "(שקט)" : ""}">${escapeHtml(clip.status === "silence" ? "" : clip.after_text || "")}</textarea>
+      <div class="review-option-foot">${wizardChoiceButton("wizard-save", "טקסט הזהב")}</div>
+    </section>
     <p class="review-tip">${escapeHtml(tip)}</p>
   `;
   bindCallPlayers(reviewWizardBody);
@@ -6342,8 +6421,6 @@ function renderWizardClip() {
     <button type="button" class="ghost-btn" data-role="wizard-call">פתח את השיחה</button>
     <button type="button" class="ghost-btn" data-role="wizard-silence">שקט</button>
     <button type="button" class="ghost-btn" data-role="wizard-skip">דלג</button>
-    <button type="button" class="ghost-btn" data-role="wizard-ok">הטקסט תקין, הבא</button>
-    <button type="button" class="primary-btn" data-role="wizard-save">שמור תיקון והבא</button>
   `;
 }
 
@@ -6434,10 +6511,15 @@ async function markReview(clip, status) {
   clip.review = status;
 }
 
-async function saveWizardText(clip, { silence = false } = {}) {
+async function saveWizardText(clip, { silence = false, text: chosen } = {}) {
   const field = document.getElementById("reviewWizardText");
-  const text = field ? field.value : clip.after_text || "";
-  const unchanged = !silence && text.trim() === String(clip.after_text || "").trim() && clip.status !== "silence";
+  const text = chosen ?? (field ? field.value : clip.after_text || "");
+  const wasSilent = clip.status === "silence";
+  if (!silence && !text.trim()) {
+    if (wasSilent) return false;
+    throw new Error("טקסט הזהב ריק. כתוב את מה שנשמע, או לחץ «שקט».");
+  }
+  const unchanged = !silence && text.trim() === String(clip.after_text || "").trim() && !wasSilent;
   if (unchanged) return false;
   const res = await apiFetch(`/api/admin/corrections/${encodeURIComponent(clip.id)}`, {
     method: "PATCH",
@@ -6456,6 +6538,7 @@ async function saveWizardText(clip, { silence = false } = {}) {
   }
   clip.after_text = silence ? "" : text.trim();
   if (silence) clip.status = "silence";
+  else if (wasSilent) clip.status = "applied";
   clip.changed = true;
   return true;
 }
@@ -6526,23 +6609,29 @@ async function wizardAction(role, target) {
     return;
   }
 
+  const actions = () =>
+    reviewWizard?.querySelectorAll("#reviewWizardFoot button, #reviewWizardBody .review-choice") || [];
   reviewState.busy = true;
-  reviewWizardFoot?.querySelectorAll("button").forEach((button) => {
+  actions().forEach((button) => {
     button.disabled = true;
   });
   try {
     if (role === "wizard-skip") {
       await markReview(clip, "skipped");
       wizardMessage("הקליפ דולג.");
-    } else if (role === "wizard-ok") {
+    } else if (role === "wizard-model") {
+      const text = String(clip.model_text || "").trim();
+      if (!text || wizardModelTextCut(clip)) throw new Error("אי אפשר לבחור בטקסט של המודל בקליפ הזה.");
+      wizardMessage("שומר…");
+      await saveWizardText(clip, { text });
       await markReview(clip, "checked");
-      wizardMessage("הקליפ סומן כנבדק.");
+      wizardMessage("הטקסט של המודל נשמר כטקסט הזהב.");
     } else if (role === "wizard-save" || role === "wizard-silence") {
       const silence = role === "wizard-silence";
       wizardMessage("שומר…");
       const changed = await saveWizardText(clip, { silence });
       await markReview(clip, "checked");
-      wizardMessage(silence ? "הקליפ סומן כשקט." : changed ? "התיקון נשמר." : "הטקסט נשאר כמו שהוא וסומן כנבדק.");
+      wizardMessage(silence ? "הקליפ סומן כשקט." : changed ? "התיקון נשמר." : "טקסט הזהב אושר.");
     } else {
       return;
     }
@@ -6551,7 +6640,7 @@ async function wizardAction(role, target) {
     wizardMessage(err?.message || "הפעולה נכשלה.", "error");
   } finally {
     reviewState.busy = false;
-    reviewWizardFoot?.querySelectorAll("button").forEach((button) => {
+    actions().forEach((button) => {
       if (button.dataset.role === "wizard-prev") button.disabled = reviewState.index === 0;
       else button.disabled = false;
     });

@@ -76,3 +76,35 @@ def test_wizard_picks_relevant_clips_in_order(tmp_path: Path):
     assert queue["skipped"] == 1
     assert queue["pending"] == 2
     assert len(hard_training_clips(progress)) == 1
+
+
+def test_wizard_offers_full_model_text(tmp_path: Path, monkeypatch):
+    from server import asr_score
+
+    db = _db(tmp_path)
+    monkeypatch.setattr(asr_score, "SCORE_PATH", tmp_path / "score.json")
+    full = ("שלום עולם " * 15).strip()
+    (tmp_path / "asr_decodes").mkdir()
+    (tmp_path / "asr_decodes" / "run1.json").write_text(
+        json.dumps({"gold-bad:abc": full}, ensure_ascii=False), encoding="utf-8"
+    )
+    cut = asr_score._snip(full)
+    score = {
+        "adapter": "/x/run1",
+        "samples": [
+            {"id": "gold-bad", "model_score": 25, "gain": 0, "model_text": cut},
+            {"id": "gold-good", "model_score": 30, "gain": 0, "model_text": cut},
+        ],
+    }
+    queue = build_review_queue(
+        path=db,
+        score=score,
+        progress_path=tmp_path / "progress.json",
+        state_path=tmp_path / "state.json",
+        gold_calls=["gold"],
+    )
+    clips = {clip["id"]: clip for clip in queue["clips"]}
+    assert clips["gold-bad"]["model_text"] == full
+    assert clips["gold-bad"]["model_text_cut"] is False
+    assert clips["gold-good"]["model_text"] == cut
+    assert clips["gold-good"]["model_text_cut"] is True

@@ -78,10 +78,61 @@ def resolve_adapter_weights_dir(path: str | Path) -> Path:
     )
 
 
+def adapter_meta(path: str | Path) -> dict[str, Any]:
+    root = Path(path)
+    for folder in (root, root.parent):
+        meta = folder / "train_meta.json"
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+            return data if isinstance(data, dict) else {}
+    return {}
+
+
+def decode_options(path: str | Path) -> dict[str, Any]:
+    """Decode in the same format the adapter was trained on."""
+    if path and adapter_meta(path).get("decode_format") == "notimestamps":
+        return {"return_timestamps": False}
+    return {}
+
+
 def _load_adapter(path: str):
     global _adapter_model, _adapter_path
     if _adapter_model is not None and _adapter_path == path:
         return _adapter_model
+    model = build_decoder(path)
+    _adapter_model = model
+    _adapter_path = path
+    return model
+
+
+class EvalDecoder:
+    """A private decoder for measuring one adapter, or the base model."""
+
+    def __init__(self, path: str = "") -> None:
+        self.path = path
+        self.model = None
+        self.options = decode_options(path)
+
+    def __call__(self, audio: Any) -> str:
+        if self.model is None:
+            if self.path and _adapter_model is not None and _adapter_path == self.path:
+                self.model = _adapter_model
+            else:
+                self.model = build_decoder(self.path)
+        text = self.model.transcribe(_as_float_audio(audio), language="he", **self.options)
+        return (text or "").strip()
+
+
+def build_decoder(path: str):
+    if not path:
+        from mlx_tune import FastSTTModel
+
+        model, _processor = FastSTTModel.from_pretrained(MODEL)
+        FastSTTModel.for_inference(model)
+        return model
     try:
         from mlx_tune import FastSTTModel
     except Exception as exc:
@@ -104,8 +155,6 @@ def _load_adapter(path: str):
     model, _processor = FastSTTModel.from_pretrained(base)
     model.load_adapter(str(weights_dir))
     FastSTTModel.for_inference(model)
-    _adapter_model = model
-    _adapter_path = path
     logger.info("ASR LoRA adapter ready from %s (base=%s)", weights_dir, base)
     return model
 
@@ -172,6 +221,7 @@ def transcribe_with_active_model(
                     hotwords.append(token)
             if hotwords:
                 prompt_kwargs["hotwords"] = hotwords[:8]
+            prompt_kwargs.update(decode_options(adapter))
             text = model.transcribe(
                 samples,
                 language=language if language != "auto" else None,
