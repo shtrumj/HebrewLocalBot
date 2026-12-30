@@ -326,45 +326,59 @@ def cover_segment_windows(segments: list[dict[str, Any]] | None) -> list[dict[st
     from server.sentence_scores import refresh_segment_asr, slice_asr_words
 
     out = [dict(seg) for seg in segments or []]
-    for seg in out:
-        if str(seg.get("source") or "") == "correction":
-            continue
+
+    def next_same_speaker(index: int) -> dict[str, Any] | None:
+        speaker = str(out[index].get("speaker") or "")
+        for later in out[index + 1 :]:
+            if str(later.get("speaker") or "") == speaker:
+                return later
+        return None
+
+    def window_words(seg: dict[str, Any]) -> list[dict[str, Any]]:
         t0 = float(seg.get("t0") or 0.0)
         t1 = float(seg.get("t1") or t0)
         matched = slice_asr_words(
             seg.get("asr_words"),
+            t0=t0,
+            t1=t1,
             text=str(seg.get("text") or ""),
         )
         from server.sentence_scores import _word_near_window
 
-        matched = [
+        return [
             word
             for word in matched
-            if _word_near_window(word, t0, t1, slack=2.5)
+            if _word_near_window(word, t0, t1, slack=1.8)
         ]
-        bounds = _chunk_word_bounds(matched)
+
+    for index, seg in enumerate(out):
+        if str(seg.get("source") or "") == "correction":
+            continue
+        t0 = float(seg.get("t0") or 0.0)
+        t1 = float(seg.get("t1") or t0)
+        bounds = _chunk_word_bounds(window_words(seg))
         if not bounds:
             continue
-        word_t0, word_t1 = bounds
-        if word_t0 < t0 - 0.05:
-            seg["t0"] = round(word_t0, 2)
+        word_t1 = bounds[1]
+        nxt = next_same_speaker(index)
+        if nxt is not None:
+            next_bounds = _chunk_word_bounds(window_words(nxt))
+            # A stretched last word must not swallow the next sentence.
+            if next_bounds and next_bounds[0] >= t1 - 0.05:
+                word_t1 = min(word_t1, next_bounds[0])
+        # Only grow the end. Pulling the start backward follows a repeated
+        # word that belongs to the previous sentence.
         if word_t1 > t1 + 0.05:
             seg["t1"] = round(word_t1, 2)
-    for index, seg in enumerate(out[:-1]):
-        nxt = out[index + 1]
-        if str(seg.get("speaker") or "") != str(nxt.get("speaker") or ""):
-            continue
-        if str(nxt.get("source") or "") == "correction":
+    for index, seg in enumerate(out):
+        nxt = next_same_speaker(index)
+        if nxt is None or str(nxt.get("source") or "") == "correction":
             continue
         end = float(seg.get("t1") or 0.0)
         next_start = float(nxt.get("t0") or 0.0)
         if end <= next_start + 0.01:
             continue
-        next_matched = slice_asr_words(
-            nxt.get("asr_words"),
-            text=str(nxt.get("text") or ""),
-        )
-        next_bounds = _chunk_word_bounds(next_matched)
+        next_bounds = _chunk_word_bounds(window_words(nxt))
         limit = next_bounds[0] if next_bounds else end
         next_end = float(nxt.get("t1") or next_start)
         nxt["t0"] = round(min(max(next_start, min(end, limit)), next_end - 0.05), 2)

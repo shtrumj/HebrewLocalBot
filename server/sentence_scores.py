@@ -9,7 +9,7 @@ from typing import Any, Callable, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
-_ALIGN_RE = re.compile(r"[^\u0590-\u05FF0-9A-Za-z]+")
+_ALIGN_RE = re.compile(r"[^\u0590-\u05FF\u0400-\u04FF0-9A-Za-z]+")
 
 
 def alignment_key(text: str) -> str:
@@ -128,7 +128,7 @@ def slice_asr_words(
                     continue
                 # A repeated short word from an earlier sentence must not win
                 # just because the spelling matches.
-                if _word_near_window(word, t0, t1, slack=1.6):
+                if _word_near_window(word, t0, t1, slack=1.8):
                     near_index = index
                     break
                 if far_index is None:

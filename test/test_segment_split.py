@@ -146,6 +146,7 @@ def test_cover_extends_clip_to_its_words_and_leaves_corrections():
             },
         ]
     )
+    assert repaired[0]["t0"] == 125.0
     assert repaired[0]["t1"] >= 127.39
     assert repaired[1]["t0"] >= 127.39
     assert repaired[2]["t0"] == 82.66
