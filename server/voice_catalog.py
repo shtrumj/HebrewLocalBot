@@ -2051,7 +2051,7 @@ def share_voice_over_voice(
 
 
 def group_words_into_turns(
-    words: list[dict[str, Any]], *, gap_s: float = 1.45
+    words: list[dict[str, Any]], *, gap_s: float = 1.45, keep_repeats: bool = False
 ) -> list[dict[str, Any]]:
     """Group words into sentences, keeping an overlap on both speakers.
 
@@ -2102,7 +2102,13 @@ def group_words_into_turns(
             and t0 - gap_start <= gap_s
             and not other_took_the_pause
         ):
-            prev_same["text"] = collapse_stutter_text(f"{prev_same['text']} {text}")
+            joined = f"{prev_same['text']} {text}"
+            if not keep_repeats:
+                prev_same["text"] = collapse_stutter_text(joined)
+            elif t0 < gap_start - 0.02 and _phrase_tokens(text) == _phrase_tokens(prev_same["text"])[-1:]:
+                pass  # The same word decoded twice from overlapping audio.
+            else:
+                prev_same["text"] = collapse_laughter(joined)
             prev_same["t1"] = max(float(prev_same["t1"]), t1)
             prev_same.setdefault("asr_words", []).append(asr_word)
             continue

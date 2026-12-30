@@ -330,7 +330,7 @@ def transcribe_file(
             "yes",
         }
         text = enhance_transcript(
-            text, language=lang, use_bert=use_bert, lexicon=lexicon
+            text, language=lang, use_bert=use_bert and _context_polish_enabled(), lexicon=lexicon
         )
     except Exception:
         logger.debug("offline transcript enhance failed", exc_info=True)
@@ -392,7 +392,8 @@ def transcribe_file(
             retroactive_name_repair,
         )
 
-        segments_out = polish_segments_with_context(segments_out, language=lang)
+        if _context_polish_enabled():
+            segments_out = polish_segments_with_context(segments_out, language=lang)
         segments_out = retroactive_name_repair(segments_out, extra_terms=lexicon)
         joined = " ".join(
             (seg.get("text") or "").strip()
@@ -626,6 +627,17 @@ def _apply_adapter_to_file_asr(
     return rewritten_words, rewritten_segments
 
 
+def _context_polish_enabled() -> bool:
+    """BERT word swapping. Off for a trained adapter, where it measured no gain."""
+    from server.asr_train.inference import active_adapter_path
+
+    if str(os.getenv("ASR_USE_BERT", "1")).lower() not in {"1", "true", "yes"}:
+        return False
+    if active_adapter_path():
+        return str(os.getenv("ASR_ADAPTER_BERT", "0")).lower() in {"1", "true", "yes"}
+    return True
+
+
 def _decode_clip(
     samples: Any,
     t0: float,
@@ -647,6 +659,8 @@ def _decode_clip(
     clip = np.asarray(samples[i0:i1], dtype="float32") / 32768.0
     origin = i0 / sample_rate
     adapted = _adapter_words(clip, origin, origin + (i1 - i0) / sample_rate, language=language)
+    if adapted is not None and not adapted:
+        return []
     result = mlx_transcribe(
         clip,
         path_or_hf_repo=model_id,
@@ -1297,7 +1311,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             ]
         )
     )
-    from server.asr_enhance import is_desk_opener_call, known_party, repair_known_intro
+    from server.asr_enhance import OPENING_SECONDS, is_desk_opener_call, known_party, repair_known_intro
 
     party_name, party_company = known_party(phone)
     if party_company and party_company not in lexicon:
@@ -1522,7 +1536,9 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         words = assign_speakers_by_energy(words, leg_audio, sample_rate=sample_rate)
         words = prefer_clearer_overlap(words)
         words = drop_background_voices(words, leg_audio, sample_rate=sample_rate)
-    turns = group_words_into_turns(words)
+    from server.asr_train.inference import active_adapter_path
+
+    turns = group_words_into_turns(words, keep_repeats=bool(active_adapter_path()))
     if distinct_legs:
         turns = share_voice_over_voice(turns, leg_audio, sample_rate=sample_rate)
         turns = split_quiet_echoes(turns, leg_audio, sample_rate=sample_rate)
@@ -1551,13 +1567,14 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         for turn in turns:
             turn["text"] = repair_known_intro(
                 enhance_transcript(
-                    turn["text"], language=language, use_bert=False, lexicon=lexicon
+                    turn["text"], language=language, use_bert=False, lexicon=lexicon,
+                    opening=float(turn.get("t0") or 0.0) < OPENING_SECONDS,
                 ),
                 name=party_name,
                 company=party_company,
+                opening=float(turn.get("t0") or 0.0) < OPENING_SECONDS,
             )
-        use_bert = str(os.getenv("ASR_USE_BERT", "1")).lower() in {"1", "true", "yes"}
-        if use_bert and turns:
+        if turns and _context_polish_enabled():
             turns = polish_segments_with_context(turns, language=language)
         turns = retroactive_name_repair(turns, extra_terms=lexicon)
         for turn in turns:
@@ -1565,6 +1582,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
                 turn.get("text") or "",
                 name=party_name,
                 company=party_company,
+                opening=float(turn.get("t0") or 0.0) < OPENING_SECONDS,
             )
     except Exception:
         logger.debug("turn polish failed", exc_info=True)
@@ -1584,6 +1602,7 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
             collapse_laughter((turn.get("text") or "").strip()),
             name=party_name,
             company=party_company,
+            opening=float(turn.get("t0") or 0.0) < OPENING_SECONDS,
         )
         turn_speaker = str(turn.get("speaker") or "mixed")
         turn_text = drop_unvoiced_laughter(

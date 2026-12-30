@@ -261,9 +261,7 @@ def strip_leading_background(text: str) -> str:
         return text
     if "..." in preface or re.search(r"בברק|מעבר\s+בין|רדיו|טלוויז", preface):
         return text[m.start() :].lstrip(" ,.-–—\t")
-    # Short non-greeting garble before הלו/בוקר טוב.
-    if len(words) <= 8:
-        return text[m.start() :].lstrip(" ,.-–—\t")
+    # Anything else is usually real speech ("דוד, בוקר טוב").
     return text
 
 
@@ -749,13 +747,19 @@ def is_desk_opener_call(
         return False
 
 
-def repair_desk_greeting(text: str) -> str:
+# "תודה שלום" is a goodbye when it comes late in a call.
+OPENING_SECONDS = 30.0
+_FAREWELL_LIKE = [pat for pat, _ in DESK_GREETING_REPAIRS if "תודה" in pat.pattern]
+
+
+def repair_desk_greeting(text: str, *, opening: bool = True) -> str:
     """Force common Whisper garbles of the Trott desk opener to canonical form."""
     if not text:
         return text
     out = text
     for pattern, repl in DESK_GREETING_REPAIRS:
-        out = pattern.sub(repl, out)
+        if opening or pattern not in _FAREWELL_LIKE:
+            out = pattern.sub(repl, out)
     # Collapse "טרוט שלום — טרוט שלום" / duplicated opener from dual decode.
     out = re.sub(r"(טרוט\s+שלום)(?:\s*[—\-–,.]?\s*\1)+", r"\1", out)
     return out
@@ -802,13 +806,13 @@ def known_party(phone: str = "") -> tuple[str, str]:
     return name, company
 
 
-def repair_known_intro(text: str, *, name: str = "", company: str = "") -> str:
+def repair_known_intro(text: str, *, name: str = "", company: str = "", opening: bool = True) -> str:
     """Use the known contact so the opener is "טרוט שלום" and the company.
 
     A token glued to the person's name ("טלי לוי מצדד") becomes "מסגם"
     when the company is סגם. A ש/ס twin of the company ("שמג") becomes סגם.
     """
-    text = repair_desk_greeting(text or "")
+    text = repair_desk_greeting(text or "", opening=opening)
     company = (company or "").strip()
     name = (name or "").strip()
     if not text or not company:
@@ -927,6 +931,13 @@ def _is_generic_customer_name(name: str) -> bool:
     return bool(re.fullmatch(r"לקוח\s+\d+", (name or "").strip()))
 
 
+_FRAGMENT_WORDS = frozenset(
+    "את אתה אני הוא היא אנחנו זה זו זאת לא כן של עם על לך לי לו לה להם אליי אליו אליה "
+    "למה מה אם גם אבל אז פה שם כרגע בעוד יאללה אוקיי בסדר רוצה צריך צריכה חייבת מדבר מדברת "
+    "מתקשר מתקשרת אומר אומרת עובדת זוכרת נשארת מצטער אכתב ופשוט להגיד לדבר".split()
+)
+
+
 def _looks_like_asr_garbage_name(name: str) -> bool:
     """Skip CRM names that are clearly copied from bad ASR snippets."""
     n = (name or "").strip()
@@ -934,6 +945,9 @@ def _looks_like_asr_garbage_name(name: str) -> bool:
         return True
     # Too many tokens for a person/company label.
     if len(n.split()) > 4:
+        return True
+    # Sentence fragments saved as contact names ("רוצה להגיד לך", "לא זוכרת").
+    if _FRAGMENT_WORDS.intersection(n.split()):
         return True
     # Known garble tokens should never enter the bias lexicon.
     if re.search(r"אצטטל|ממוכשב|נתכם", n):
@@ -1082,102 +1096,101 @@ def _token_similarity(a: str, b: str) -> float:
     return score
 
 
-def _phrase_correct(text: str, terms: list[str]) -> str:
-    """Replace fuzzy multi-word windows with known CRM phrases (full names)."""
-    multi = [t for t in terms if " " in t.strip() and len(t.split()) >= 2]
-    if not multi or not text:
+@lru_cache(maxsize=1)
+def _hebrew_vocab() -> frozenset[str]:
+    """Known Hebrew words from the cached AlephBERT vocabulary, without loading the model."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        path = try_to_load_from_cache("onlplab/alephbert-base", "vocab.txt")
+        if isinstance(path, str):
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+            return frozenset(w for w in lines if re.fullmatch(r"[א-ת]{2,}", w))
+    except Exception:
+        logger.debug("Hebrew vocabulary unavailable", exc_info=True)
+    return frozenset()
+
+
+def _protected_words() -> set[str]:
+    try:
+        from server.lexicon_store import protected_words
+
+        return protected_words()
+    except Exception:
+        return set()
+
+
+def _is_known_word(word: str, vocab: frozenset[str] | set[str]) -> bool:
+    if word in vocab:
+        return True
+    for cut in (1, 2):
+        if len(word) - cut >= 3 and all(ch in "ובהלמשכ" for ch in word[:cut]) and word[cut:] in vocab:
+            return True
+    return False
+
+
+def _sound_key(word: str) -> str:
+    folded = "".join(_fold_consonant(ch) for ch in word.translate(str.maketrans("צז", "סס")))
+    return folded[0] + re.sub(r"[וי]", "", folded[1:])
+
+
+def _is_inflection(a: str, b: str) -> bool:
+    """True when one word only adds a prefix or suffix to the other (רגע/ברגע, טוב/טובה)."""
+    short, long_ = sorted((a, b), key=len)
+    return short != long_ and (long_.endswith(short) or long_.startswith(short))
+
+
+def _near_spelling(heard: str, term: str, *, loose: bool = False) -> bool:
+    if heard == term or min(len(heard), len(term)) < 4 or _is_inflection(heard, term):
+        return False
+    dist = _levenshtein(heard, term)
+    if dist > (2 if loose or len(term) >= 7 else 1):
+        return False
+    a, b = _sound_key(heard), _sound_key(term)
+    if a == b:
+        return True
+    if loose:
+        return _levenshtein(a, b) <= 1 and min(len(a), len(b)) >= 3
+    return len(term) >= 6 and dist == 1 and a[0] == b[0] and heard[0] == term[0] and heard[-1] == term[-1]
+
+
+def _swap_core(token: str, new: str) -> str:
+    lead, core, trail = _core_hebrew(token)
+    return f"{lead}{new}{trail}" if core else token
+
+
+def _phrase_correct(text: str, terms: list[str], vocab=None) -> str:
+    """Repair one misheard word of a known full name when the other words match exactly."""
+    vocab = _hebrew_vocab() if vocab is None else vocab
+    if not vocab or not text:
         return text
     tokens = text.split()
-    norms = [_normalize_token(t) for t in tokens]
-    for phrase in sorted(multi, key=len, reverse=True):
-        parts = phrase.split()
-        pnorms = [_normalize_token(p) for p in parts]
+    cores = [_core_hebrew(t)[1] for t in tokens]
+    present = set(cores)
+    for phrase in terms:
+        parts = [_normalize_token(p) for p in phrase.split()]
         width = len(parts)
-        if width > len(tokens):
+        if width < 2 or width > len(tokens) or not all(re.fullmatch(r"[א-ת]+", p) for p in parts):
             continue
-        best_i = -1
-        best_score = 0.0
-        for i in range(0, len(tokens) - width + 1):
-            window = norms[i : i + width]
-            ordered = [_token_similarity(window[j], pnorms[j]) for j in range(width)]
-            # ASR often swaps given/family name order: "תורם יונתן" vs "יונתן שטרום".
-            reversed_scores = [
-                _token_similarity(window[j], pnorms[width - 1 - j]) for j in range(width)
-            ]
-            ordered_ok = min(ordered) >= 0.55 and (sum(ordered) / width) >= 0.78
-            reversed_ok = (
-                min(reversed_scores) >= 0.55 and (sum(reversed_scores) / width) >= 0.78
-            )
-            if not (ordered_ok or reversed_ok):
-                continue
-            avg = max(sum(ordered) / width, sum(reversed_scores) / width)
-            if avg > best_score:
-                best_score = avg
-                best_i = i
-        if best_i >= 0 and best_score >= 0.78:
-            window = norms[best_i : best_i + width]
-            # Don't rewrite already-valid domain tokens (הינכם vs הנכם).
-            lexicon_norms = set(pnorms) | {
-                _normalize_token(t) for t in terms if " " not in t
-            }
-            if all(w in lexicon_norms for w in window):
-                continue
-            # Never replace a higher-quality corrected window with a worse lexicon phrase.
-            # (e.g. "אטפל אותם" must not become a stored ASR garble "אצטטל אותם").
-            window_text = " ".join(tokens[best_i : best_i + width])
-            phrase_text = " ".join(parts)
-            if window_text == phrase_text:
-                continue
-            replaced = list(parts)
-            # Preserve Hebrew conjunction prefix (ומספר → don't drop the ו).
-            orig_first = _normalize_token(tokens[best_i])
-            if (
-                orig_first.startswith("ו")
-                and not replaced[0].startswith("ו")
-                and _normalize_token(replaced[0]) == orig_first[1:]
-            ):
-                replaced[0] = "ו" + replaced[0]
-            tokens[best_i : best_i + width] = replaced
-            norms[best_i : best_i + width] = [_normalize_token(t) for t in replaced]
-            text = " ".join(tokens)
-            tokens = text.split()
-            norms = [_normalize_token(t) for t in tokens]
+        if not present.intersection(parts) or phrase in HE_DOMAIN_PHRASES:
             continue
-        # Loose 3-token window: strong first-name hit + fuzzy surname nearby.
-        if width == 2 and len(tokens) >= 2:
-            for i, norm in enumerate(norms):
-                first_hit = _token_similarity(norm, pnorms[0])
-                last_hit = _token_similarity(norm, pnorms[1])
-                if first_hit < 0.9 and last_hit < 0.68:
-                    continue
-                # Search neighbors for the other part.
-                for j in range(max(0, i - 2), min(len(tokens), i + 3)):
-                    if j == i:
-                        continue
-                    other = norms[j]
-                    # Only an adjacent pair. A gap would delete the words between
-                    # them ("אשלם לכם מה" must not collapse into "מה נשמע").
-                    if abs(i - j) != 1:
-                        continue
-                    # Exact first-name hit allows weaker surname near-miss (תורם↔שטרום).
-                    if first_hit >= 0.9 and _token_similarity(other, pnorms[1]) >= 0.45:
-                        lo, hi = sorted((i, j))
-                        tokens[lo : hi + 1] = parts
-                        text = " ".join(tokens)
-                        tokens = text.split()
-                        norms = [_normalize_token(t) for t in tokens]
-                        break
-                    if last_hit >= 0.68 and _token_similarity(other, pnorms[0]) >= 0.9:
-                        lo, hi = sorted((i, j))
-                        tokens[lo : hi + 1] = parts
-                        text = " ".join(tokens)
-                        tokens = text.split()
-                        norms = [_normalize_token(t) for t in tokens]
-                        break
-                else:
-                    continue
+        for i in range(len(tokens) - width + 1):
+            window = cores[i : i + width]
+            diff = [j for j in range(width) if window[j] != parts[j]]
+            if len(diff) != 1:
+                continue
+            j = diff[0]
+            anchors = [p for k, p in enumerate(parts) if k != j]
+            if not any(len(p) >= 3 and p not in _FUNCTION_WORDS and p not in _PERSON_NAME_STOP for p in anchors):
+                continue
+            if any(_core_hebrew(t)[2] for t in tokens[i : i + width - 1]):
+                continue
+            heard = window[j]
+            if heard and not _is_known_word(heard, vocab) and _near_spelling(heard, parts[j], loose=True):
+                tokens[i + j] = _swap_core(tokens[i + j], parts[j])
+                cores[i + j] = parts[j]
                 break
-    return text
+    return " ".join(tokens)
 
 
 def _merge_lexicon(lexicon: Iterable[str] | None) -> list[str]:
@@ -1193,7 +1206,7 @@ def _merge_lexicon(lexicon: Iterable[str] | None) -> list[str]:
     return terms
 
 
-def _apply_garble_and_context(text: str) -> str:
+def _apply_garble_and_context(text: str, opening: bool = True) -> str:
     if not text:
         return text
     tokens = text.split()
@@ -1208,7 +1221,8 @@ def _apply_garble_and_context(text: str) -> str:
             fixed.append(tok)
     out = " ".join(fixed)
     for pattern, repl in IVR_CONTEXT_REPAIRS:
-        out = pattern.sub(repl, out)
+        if opening or pattern not in _FAREWELL_LIKE:
+            out = pattern.sub(repl, out)
     # Collapse duplicated IVR tail / missing object after garble map.
     out = re.sub(r"נחזור\s+בהקדם", "נחזור אליכם בהקדם", out)
     out = re.sub(
@@ -1217,7 +1231,8 @@ def _apply_garble_and_context(text: str) -> str:
         out,
     )
     # After IVR repairs — drop office/TV bleed before the first real greeting.
-    out = strip_leading_background(out)
+    if opening:
+        out = strip_leading_background(out)
     return out
 
 
@@ -1245,81 +1260,51 @@ def _apply_latin_brand_aliases(text: str, terms: list[str]) -> str:
     return out
 
 
-def _preserves_heard_word(heard: str, replacement: str) -> bool:
-    """A lexicon hit may fix a confusable letter, not a different consonant.
+def lexicon_correct(text: str, lexicon: Iterable[str] | None = None, *, opening: bool = True) -> str:
+    """Apply known repairs and fix near-miss spellings of lexicon terms.
 
-    ד/ת and כ/ח are letters the recognizer mixes up. ד/ע/ב are not, so
-    להגיד stays להגיד even when להגיע is sitting in the lexicon.
+    A word that exists in Hebrew is left as heard: loose fuzzy matching used to
+    turn "רגע" into "ברגע" and "טוב" into "טובה".
     """
-    if heard == replacement:
-        return True
-    if len(heard) != len(replacement):
-        return True
-    if sum(x != y for x, y in zip(heard, replacement)) != 1:
-        return True
-    return confusable_substitution(heard, replacement)
-
-
-def lexicon_correct(text: str, lexicon: Iterable[str] | None = None) -> str:
-    """Fuzzy-repair tokens/phrases toward IVR + CRM terms."""
-    terms = _merge_lexicon(lexicon)
     if not text:
         return text
-    text = _apply_garble_and_context(text)
+    terms = _merge_lexicon(lexicon)
+    text = _apply_garble_and_context(text, opening)
     text = _apply_latin_brand_aliases(text, terms)
     if not terms:
         return text
-    text = _phrase_correct(text, terms)
-    # Single-token terms only for per-token repair (avoid replacing with full names mid-word).
-    single_terms = [t for t in terms if " " not in t.strip()]
-    term_norms = {
-        t: _normalize_token(t) for t in single_terms if len(_normalize_token(t)) >= 3
-    }
-    term_latin = {
-        t: _hebrew_to_latin_approx(t)
-        for t in single_terms
-        if re.search(r"[\u0590-\u05FF]", t) and len(_normalize_token(t)) >= 3
-    }
+    vocab = _hebrew_vocab()
+    known = vocab | _protected_words() if vocab else vocab
+    text = _phrase_correct(text, terms, known)
+
+    single = [t for t in terms if " " not in t.strip()]
+    phones = {re.sub(r"\D", "", t): t for t in single if len(re.sub(r"\D", "", t)) >= 7}
+    hebrew = {_normalize_token(t): t for t in single if re.fullmatch(r"[א-ת]{3,}", t)}
+    latin = {_normalize_token(t): t for t in single if re.fullmatch(r"[A-Za-z]{4,}", t)}
+    targets = [
+        t for t in hebrew
+        if len(t) >= 4 and (t not in HE_DOMAIN_TOKENS or t in ("טרוט", "אליזבת", "ממוחשב"))
+    ]
 
     def fix_token(token: str) -> str:
-        norm = _normalize_token(token)
-        if len(norm) < 3:
-            return token
-        # Exact phone digit rescue.
         digits = re.sub(r"\D", "", token)
         if len(digits) >= 7:
-            for term in terms:
-                if re.sub(r"\D", "", term) == digits:
-                    return term
-        best = None
-        best_score = 0.0
-        for term, tnorm in term_norms.items():
-            if not tnorm:
-                continue
-            score = _token_similarity(norm, tnorm)
-            # Latin ASR garble → Hebrew CRM term via rough transliteration.
-            if re.fullmatch(r"[a-z0-9]+", norm) and term in term_latin:
-                score = max(score, _token_similarity(norm, term_latin[term]))
-            if score > best_score:
-                best_score = score
-                best = term
-        # Exact lexicon hit — keep spoken form (הינכם/הנכם both valid).
-        if norm in term_norms.values():
+            m = re.fullmatch(r"([\d\-+]{7,})([.,?!]*)", token)
+            return phones[digits] + m.group(2) if m and digits in phones else token
+        m = re.fullmatch(r"(\W*)([A-Za-z]{4,})(\W*)", token)
+        if m:
+            word = m.group(2).lower()
+            if word in latin:
+                return token
+            hits = [t for n, t in latin.items() if len(n) >= 6 and n[0] == word[0] and _levenshtein(n, word) == 1]
+            return f"{m.group(1)}{hits[0]}{m.group(3)}" if len(hits) == 1 else token
+        core = _core_hebrew(token)[1]
+        if not known or len(core) < 4 or core in hebrew or _is_known_word(core, known):
             return token
-        if best and best_score >= 0.68 and _normalize_token(best) != norm:
-            best_norm = _normalize_token(best)
-            # A shorter lexicon word that is only a prefix/suffix of what was
-            # heard is not a correction (שיהיה must not become היה).
-            if len(norm) > len(best_norm) and (
-                norm.endswith(best_norm) or norm.startswith(best_norm)
-            ):
-                return token
-            if not _preserves_heard_word(norm, best_norm):
-                return token
-            lead = re.match(r"^\W*", token).group(0) if re.match(r"^\W*", token) else ""
-            trail = re.search(r"\W*$", token).group(0) if re.search(r"\W*$", token) else ""
-            return f"{lead}{best}{trail}"
-        return token
+        hits = [t for t in targets if _near_spelling(core, t)]
+        if not hits and core[0] in "ובלמש" and len(core) >= 6:
+            hits = [core[0] + t for t in targets if len(t) >= 5 and _near_spelling(core[1:], t)]
+        return _swap_core(token, hits[0]) if len(hits) == 1 else token
 
     return " ".join(fix_token(tok) for tok in text.split())
 
@@ -1384,6 +1369,8 @@ def _lexicon_norms(lexicon: Iterable[str]) -> set[str]:
             n = _normalize_token(part)
             if len(n) >= 2:
                 norms.add(n)
+    if norms:
+        norms |= {_normalize_token(w) for w in _protected_words()}
     return norms
 
 
@@ -3603,6 +3590,7 @@ def bert_contextual_polish(
     text: str,
     language: str = "he",
     lexicon: Iterable[str] | None = None,
+    opening: bool = True,
 ) -> str:
     """
     Hebrew BERT polish for Latin junk and invalid Hebrew OOV tokens.
@@ -3620,7 +3608,7 @@ def bert_contextual_polish(
         return text
 
     merged = _merge_lexicon(lexicon)
-    tokens = lexicon_correct(text, lexicon=merged).split()
+    tokens = lexicon_correct(text, lexicon=merged, opening=opening).split()
     if not tokens or len(tokens) > 100:
         return " ".join(tokens) if tokens else text
 
@@ -3676,16 +3664,18 @@ def enhance_transcript(
     lexicon: Iterable[str] | None = None,
     context_before: str = "",
     context_after: str = "",
+    opening: bool = True,
 ) -> str:
     if is_repetition_hallucination(text or ""):
         return ""
-    repaired = lexicon_correct(text, lexicon=lexicon)
+    repaired = lexicon_correct(text, lexicon=lexicon, opening=opening)
     try:
         from server.corrections import apply_correction_pairs
-        from server.voice_catalog import collapse_stutter_text
+        from server.voice_catalog import collapse_laughter
 
         repaired = apply_correction_pairs(repaired)
-        repaired = collapse_stutter_text(repaired)
+        # Spoken repeats ("ביי ביי", "כן, כן") stay in the transcript.
+        repaired = collapse_laughter(repaired)
     except Exception:
         pass
     if is_repetition_hallucination(repaired):
@@ -3698,16 +3688,16 @@ def enhance_transcript(
             language=language,
         )
         repaired = bert_contextual_polish(
-            repaired, language=language, lexicon=lexicon
+            repaired, language=language, lexicon=lexicon, opening=opening
         )
         # Re-run cheap rules after BERT in case it left a near-miss.
-        repaired = lexicon_correct(repaired, lexicon=lexicon)
+        repaired = lexicon_correct(repaired, lexicon=lexicon, opening=opening)
         try:
             from server.corrections import apply_correction_pairs
-            from server.voice_catalog import collapse_stutter_text
+            from server.voice_catalog import collapse_laughter
 
             repaired = apply_correction_pairs(repaired)
-            repaired = collapse_stutter_text(repaired)
+            repaired = collapse_laughter(repaired)
         except Exception:
             pass
     return repaired.strip()

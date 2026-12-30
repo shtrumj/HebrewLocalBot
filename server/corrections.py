@@ -45,13 +45,56 @@ def _norm_text(value: str | None) -> str:
 
 _DIGIT_GAP = re.compile(r"(?<=\d)(?:[\s\-–—./]+)(?=\d)")
 _STRAY_NUMBER_DASH = re.compile(r"(^|\s)[\-–—]+(?=\d)")
+# Dates, decimals and IP addresses keep their separators.
+_STRUCTURED_NUMBER = re.compile(r"(?<![\d./])\d{1,4}(?:([./])\d{1,4})(?:\1\d{1,4})*(?![\d])")
+_IP_NUMBER = re.compile(r"(?<![\d\-])(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})(?![\d\-])")
+
+
+def _join_digits(text: str) -> str:
+    def ip(m):
+        return ".".join(m.groups()) if all(int(g) <= 255 for g in m.groups()) else m.group()
+
+    text = _IP_NUMBER.sub(ip, text)
+    kept: list[str] = []
+
+    def hide(m):
+        kept.append(m.group())
+        return chr(0xE000 + len(kept) - 1)
+
+    text = _DIGIT_GAP.sub("", _STRUCTURED_NUMBER.sub(hide, text))
+    for i, value in enumerate(kept):
+        text = text.replace(chr(0xE000 + i), value)
+    return text
+
+
+def _tidy_punctuation(text: str) -> str:
+    text = text.replace("…", "...")
+    text = re.sub(r"\.{2,}", "...", text)
+    # "מה קורה ?" and "רגע ,אני" -> punctuation hugs the word before it.
+    text = re.sub(r"(?<=[^\s.,?!])\s+(?=[.,?!])", "", text)
+    text = re.sub(r"([?!])[.,]+", r"\1", text)
+    text = re.sub(r",+([?!])", r"\1", text)
+    text = re.sub(r",{2,}", ",", text)
+    # "בסדר.בסדר" -> "בסדר. בסדר"; domains such as "אתר.co.il" stay whole.
+    text = re.sub(r"(?<=[א-ת\"״'׳\d])([.,?!]+)(?=[א-ת])", r"\1 ", text)
+    text = re.sub(r"(?<=[א-ת])([,?!]+|\.\.\.)(?=[A-Za-z\d])", r"\1 ", text)
+    text = re.sub(r"(?<=[A-Za-z])([.,?!]+)(?=[א-ת])", r"\1 ", text)
+    # "ב -3" and "ב 3" -> "ב-3".
+    text = re.sub(r"(?:^|(?<=\s))((?:ו?[בלמכשה]|וש|כש|שב|ו))\s*[\-–־]?\s*(?=\d)", r"\1-", text)
+    text = re.sub(r"(?:^|(?<=\s))([ובלמכשה])\s*[\-–־]?\s*(?=[A-Za-z]{2})", r"\1-", text)
+    return text
 
 
 def canonical_gold_text(value: str | None) -> str:
-    """One written form for a gold sentence: digits stay digits, without separators."""
-    text = _DIGIT_GAP.sub("", _norm_text(value))
+    """One written form for a gold sentence: consistent punctuation and numbers."""
+    text = _join_digits(_norm_text(value))
     text = _STRAY_NUMBER_DASH.sub(r"\1", text)
-    return _norm_text(text)
+    return _norm_text(_tidy_punctuation(text))
+
+
+def same_gold_text(a: str | None, b: str | None) -> bool:
+    """True when two versions differ only in spacing and punctuation."""
+    return re.sub(r"[\W_]+", "", a or "") == re.sub(r"[\W_]+", "", b or "")
 
 
 def _intervals_overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
@@ -205,21 +248,6 @@ def _cut_clip(
     out = gold_dir() / f"{correction_id}.wav"
     write_wav_pcm16(out, pcm, sample_rate=rate or SAMPLE_RATE)
     return out
-
-
-def _promote_lexicon(after_text: str) -> None:
-    from server.lexicon_store import add_term
-
-    tokens = re.findall(r"[א-ת]{2,}", after_text or "")
-    # Prefer short name/brand tokens from the corrected line.
-    for token in tokens:
-        if len(token) > 12:
-            continue
-        kind = "name" if len(token) <= 6 else "term"
-        try:
-            add_term(token, kind=kind, notes="from ASR correction")
-        except Exception:
-            logger.debug("lexicon promote failed for %s", token, exc_info=True)
 
 
 def _promote_confirmed_terms(terms: Iterable[str]) -> None:
@@ -453,8 +481,6 @@ def apply_correction(
 
     if confirmed:
         _promote_confirmed_terms(confirmed)
-    if before != after and after:
-        _promote_lexicon(after)
 
     with connect(path) as conn:
         overlapping = _find_overlapping_corrections(
@@ -678,24 +704,21 @@ def update_correction_text(
     speaker = str(item.get("speaker") or "mixed")
     with connect(path) as conn:
         if approve:
+            status = "silence" if silence else "approved"
             conn.execute(
-                """
-                UPDATE asr_corrections
-                SET after_text = ?, status = 'approved'
-                WHERE id = ?
-                """,
-                (after, cid),
+                "UPDATE asr_corrections SET after_text = ?, status = ? WHERE id = ?",
+                (after, status, cid),
             )
             if call_id:
                 conn.execute(
                     """
                     UPDATE asr_corrections
                     SET status = 'approved'
-                    WHERE call_id = ?
+                    WHERE call_id = ? AND status != 'silence'
                     """,
                     (call_id,),
                 )
-            item["status"] = "approved"
+            item["status"] = status
         elif silence:
             conn.execute(
                 """
@@ -864,6 +887,14 @@ def _safe_global_pair(before: str, after: str) -> bool:
         return False
     source_words = len(before.split())
     target_words = len(after.split())
+    # A short everyday phrase ("אני אבדוק.") is specific to the turn it came from.
+    if source_words < 3:
+        from server.asr_enhance import _hebrew_vocab, _is_known_word
+
+        vocab = _hebrew_vocab()
+        changed = [w for w in re.findall(r"[א-ת]+", before) if w not in re.findall(r"[א-ת]+", after)]
+        if vocab and all(_is_known_word(w, vocab) for w in changed):
+            return False
     # A spelling fix keeps roughly the same number of words.
     if abs(target_words - source_words) > 1:
         return False

@@ -2554,3 +2554,13 @@ button.loss-gold-call {
 button.loss-gold-call:hover,
 button.loss-gold-call:focus-visible { border-color: var(--accent); }
 .loss-gold-call .loss-gold-open { color: var(--accent); margin-top: 0.2rem; }
+
+.asr-candidates { margin: 0.75rem 0; padding: 0.65rem 0.75rem; border: 1px solid var(--line); border-radius: 12px; background: rgba(0, 0, 0, 0.14); }
+.asr-candidates summary { cursor: pointer; font-weight: 600; }
+#asrCandidatesBody { display: grid; gap: 0.6rem; margin-top: 0.6rem; }
+#asrCandidatesBody p { margin: 0; }
+.asr-candidate { padding: 0.6rem 0.75rem; border: 1px solid var(--line); border-radius: 10px; }
+.asr-candidate .advice-call-line { justify-content: space-between; margin-bottom: 0.4rem; }
+.asr-candidate ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; }
+.asr-candidate li { display: grid; gap: 0.1rem; }
+.asr-candidate-meta { color: var(--muted); font-size: 0.78rem; }

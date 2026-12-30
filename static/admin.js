@@ -6396,6 +6396,7 @@ const REVIEW_KIND_LABELS = {
   gold: "ציון נמוך בתקן זהב",
   training: "loss גבוה באימון",
   mismatch: "חשד לטקסט עודף",
+  leftover: "שארית של תיקון אוטומטי",
   held: "ממתין לאישור לפני אימון",
   long: "קליפ ארוך",
   short: "קליפ קצר",
@@ -6879,4 +6880,32 @@ reviewWizard?.addEventListener("click", (event) => {
 reviewWizard?.addEventListener("close", () => {
   reviewWizardBody?.querySelectorAll("audio").forEach((audio) => audio.pause());
   loadCorrections().catch(() => {});
+});
+
+const asrCandidates = document.getElementById("asrCandidates");
+asrCandidates?.addEventListener("toggle", async () => {
+  const body = document.getElementById("asrCandidatesBody");
+  if (!asrCandidates.open || asrCandidates.dataset.loading) return;
+  asrCandidates.dataset.loading = "1";
+  if (!body.innerHTML) body.innerHTML = `<p class="loss-axis-note">מחפש שיחות מתאימות…</p>`;
+  try {
+    const res = await apiFetch("/api/admin/asr/candidates");
+    if (!res.ok) throw new Error(res.status === 404 ? "הרשימה תהיה זמינה אחרי הפעלה מחדש של השרת." : "טעינת השיחות נכשלה. סגור ופתח שוב כדי לנסות.");
+    const calls = (await res.json()).calls || [];
+    body.innerHTML = calls.length
+      ? `<p class="loss-axis-note">שיחות אחרונות שעדיין לא תוקנו, משלוחות שונות. פתח שיחה ותקן את הקטעים המוצעים, או אשר אותם אם הם נכונים.</p>` +
+        calls.map((call) => `
+        <article class="asr-candidate">
+          <div class="advice-call-line">
+            <p><strong>${escapeHtml(formatDateTime(call.started_at))}</strong> · ${escapeHtml(call.agent || `שלוחה ${call.extension}`)} · <bdi>${escapeHtml(call.phone)}</bdi> · ${Math.max(1, Math.round(call.seconds / 60))} דק׳</p>
+            ${openCallButton(call.call_id)}
+          </div>
+          <ul>${call.turns.map((t) => `<li><span class="asr-candidate-meta"><bdi>${Math.floor(t.t0 / 60)}:${String(Math.floor(t.t0 % 60)).padStart(2, "0")}</bdi> · ${escapeHtml(speakerLabel(t.speaker))} · ${escapeHtml(t.reason)}</span><span dir="auto">${escapeHtml(t.text)}</span></li>`).join("")}</ul>
+        </article>`).join("")
+      : `<p class="loss-axis-note">לא נמצאו כרגע שיחות מתאימות.</p>`;
+  } catch (err) {
+    body.innerHTML = `<p class="loss-axis-note">${escapeHtml(/[א-ת]/.test(err?.message || "") ? err.message : "טעינת השיחות נכשלה.")}</p>`;
+  } finally {
+    delete asrCandidates.dataset.loading;
+  }
 });

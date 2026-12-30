@@ -83,9 +83,6 @@ def test_apply_correction_writes_gold_clip(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr(
-        "server.corrections._promote_lexicon", lambda after_text: None
-    )
 
     call_id = "call-fix"
     base = catalog_dir(call_id)
@@ -162,7 +159,6 @@ def test_silence_on_a_turn_drops_that_line_and_keeps_the_other(tmp_path: Path, m
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
 
     call_id = "call-quiet-turn"
     base = catalog_dir(call_id)
@@ -212,7 +208,6 @@ def test_silence_drops_a_fifty_millisecond_hello(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
 
     call_id = "call-short-hello"
     base = catalog_dir(call_id)
@@ -251,7 +246,6 @@ def test_reassigning_a_turn_moves_only_that_speaker(tmp_path: Path, monkeypatch)
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
 
     call_id = "call-reassign"
     base = catalog_dir(call_id)
@@ -334,7 +328,6 @@ def test_correction_keeps_the_other_speaker(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
 
     call_id = "call-two"
     base = catalog_dir(call_id)
@@ -369,7 +362,6 @@ def test_approved_suggestion_drops_only_that_mark(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.corrections.ROOT", tmp_path)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
-    monkeypatch.setattr("server.corrections._promote_lexicon", lambda after_text: None)
 
     call_id = "call-approve"
     base = catalog_dir(call_id)
@@ -650,7 +642,7 @@ def test_long_gold_clip_is_split_into_whisper_windows(tmp_path: Path, monkeypatc
 def test_gold_text_keeps_one_digit_form():
     from server.corrections import canonical_gold_text, trim_window_to_gold
 
-    assert canonical_gold_text("ב -1476, נכון? לא, 334-6121") == "ב 1476, נכון? לא, 3346121"
+    assert canonical_gold_text("ב -1476, נכון? לא, 334-6121") == "ב-1476, נכון? לא, 3346121"
     heard = [
         {"text": "אני", "t0": 0.1, "t1": 0.4},
         {"text": "היום", "t0": 0.45, "t1": 0.8},

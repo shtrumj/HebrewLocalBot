@@ -935,7 +935,7 @@ class LexiconTermUpdateRequest(BaseModel):
 
 @app.get("/api/admin/lexicon")
 async def admin_lexicon(q: str = "", all: bool = False) -> dict:
-    rows = list_terms(q=q, active_only=not all, limit=500)
+    rows = list_terms(q=q, active_only=not all, limit=500, include_auto=False)
     return {"count": len(rows), "items": rows}
 
 
@@ -1113,6 +1113,13 @@ async def admin_asr_train_status() -> dict:
             "server.asr_train.progress", fromlist=["list_train_runs"]
         ).list_train_runs(),
     }
+
+
+@app.get("/api/admin/asr/candidates")
+async def admin_asr_candidates() -> dict:
+    from server.asr_candidates import training_candidates
+
+    return await asyncio.to_thread(training_candidates)
 
 
 @app.get("/api/admin/asr/review-wizard")

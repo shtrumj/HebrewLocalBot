@@ -102,13 +102,10 @@ def test_lexicon_correct_phone_and_name():
     assert "0521234567" in fixed
 
 
-def test_lexicon_correct_latin_to_hebrew_term():
-    fixed = lexicon_correct(
-        "שלום prot מה נשמע",
-        lexicon=["פרוט", "יונתן שטרום"],
-    )
-    assert "פרוט" in fixed
-    assert "prot" not in fixed.lower()
+def test_lexicon_correct_latin_near_miss():
+    fixed = lexicon_correct("שלום AnyDeskk מה נשמע", lexicon=["AnyDesk"])
+    assert "AnyDesk " in fixed
+    assert "AnyDeskk" not in fixed
 
 
 def test_lexicon_does_not_strip_prefix_down_to_shorter_word():
@@ -129,15 +126,27 @@ def test_lexicon_keeps_a_heard_consonant():
     assert "מה נשמע" not in fixed
 
 
-def test_lexicon_correct_name_company_near_miss():
+def test_lexicon_correct_name_near_miss():
     fixed = lexicon_correct(
-        "תורם יונתן, חברת רוט, תחזרו עליי",
-        lexicon=["יונתן שטרום", "שטרום", "יונתן", "טרוט"],
+        "יונתן שטרון, ליאוניד, תחזרו עליי",
+        lexicon=["יונתן שטרום", "שטרום", "יונתן", "לאוניד"],
     )
-    assert "יונתן שטרום" in fixed
-    assert "טרוט" in fixed
-    assert "תורם" not in fixed
-    assert "רוט" not in fixed.replace("טרוט", "")
+    assert fixed == "יונתן שטרום, לאוניד, תחזרו עליי"
+
+
+def test_lexicon_leaves_ordinary_words_alone():
+    text = "רגע, בוקר טוב. זה לא קרה עכשיו, אני אשמח לדבר על זה עוד עשר דקות."
+    lexicon = ["ברגע", "טובה ולר", "טובה", "במקרה", "ועכשיו", "אני אכתב", "בעשר", "בעוד", "דבר"]
+    assert lexicon_correct(text, lexicon=lexicon) == text
+
+
+def test_late_farewell_is_not_the_desk_greeting():
+    from server.asr_enhance import repair_known_intro
+
+    assert enhance_transcript("תודה שלום.", lexicon=[], opening=False) == "תודה שלום."
+    assert repair_known_intro("תודה שלום.", opening=False) == "תודה שלום."
+    assert enhance_transcript("דוד, בוקר טוב", lexicon=[]) == "דוד, בוקר טוב"
+    assert enhance_transcript("ביי ביי", lexicon=[]) == "ביי ביי"
 
 
 def test_enhance_transcript_noop_without_bert():

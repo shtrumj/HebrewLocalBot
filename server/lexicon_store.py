@@ -10,6 +10,10 @@ from typing import Optional
 from server.db import connect, row_to_dict
 
 KINDS = ("brand", "name", "term", "phrase")
+# Words collected automatically from corrections. They are ordinary speech, so
+# they only protect a heard word and are never used to rewrite other words.
+AUTO_NOTES = ("from ASR correction", "confirmed detected ASR term")
+_AUTO_SQL = "(?, ?)"
 
 
 def _now() -> str:
@@ -43,10 +47,14 @@ def list_terms(
     active_only: bool = True,
     limit: int = 500,
     path: Path | None = None,
+    include_auto: bool = True,
 ) -> list[dict]:
     ensure_lexicon_table(path)
     clauses = []
     params: list = []
+    if not include_auto:
+        clauses.append(f"notes NOT IN {_AUTO_SQL}")
+        params.extend(AUTO_NOTES)
     if active_only:
         clauses.append("active = 1")
     if q.strip():
@@ -69,7 +77,7 @@ def list_terms(
 
 def custom_lexicon_terms(path: Path | None = None) -> list[str]:
     """Active terms for Whisper prompt + post-correct."""
-    rows = list_terms(active_only=True, limit=500, path=path)
+    rows = list_terms(active_only=True, limit=500, path=path, include_auto=False)
     out: list[str] = []
     for row in rows:
         term = (row.get("term") or "").strip()
@@ -84,6 +92,16 @@ def custom_lexicon_terms(path: Path | None = None) -> list[str]:
                 if len(part) >= 2 and part not in out:
                     out.append(part)
     return out
+
+
+def protected_words(path: Path | None = None) -> set[str]:
+    """Words the user confirmed as heard correctly."""
+    ensure_lexicon_table(path)
+    with connect(path) as conn:
+        rows = conn.execute(
+            "SELECT term FROM asr_lexicon WHERE active = 1 AND notes = ?", (AUTO_NOTES[1],)
+        ).fetchall()
+    return {part for row in rows for part in str(row["term"]).split()}
 
 
 def add_term(
@@ -105,6 +123,8 @@ def add_term(
         existing = conn.execute(
             "SELECT * FROM asr_lexicon WHERE term = ?", (cleaned,)
         ).fetchone()
+        if existing and notes.strip() in AUTO_NOTES:
+            return row_to_dict(existing) or {}
         if existing:
             conn.execute(
                 """

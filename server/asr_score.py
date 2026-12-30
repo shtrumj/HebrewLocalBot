@@ -113,7 +113,12 @@ def _join_latin_run(match: re.Match) -> str:
 
 
 def _score_text(text: str) -> str:
-    cleaned = re.sub(r"[\u0591-\u05c7]", "", fold_spoken_digits(text)).lower()
+    from server.corrections import canonical_gold_text
+
+    cleaned = canonical_gold_text(text).replace("\u05be", " ")
+    cleaned = re.sub(r"[\u0591-\u05c7]", "", cleaned).lower()
+    # "אההההה" and "אהה" are the same hesitation.
+    cleaned = re.sub(r"([א-ת])\1{2,}", r"\1\1", cleaned)
     return _LATIN_RUN.sub(_join_latin_run, cleaned)
 
 
@@ -230,7 +235,10 @@ def _comparable(left: str, right: str) -> tuple[str, str]:
     Hebrew letter names are folded only where they match Latin letters in the pair,
     so ordinary Hebrew such as "או אם" is left alone.
     """
-    a, b = _score_text(left), _score_text(right)
+    from server.asr_numbers import fold_numbers
+
+    a, b = fold_numbers(_score_text(left), _score_text(right))
+    a, b = fold_spoken_digits(a), fold_spoken_digits(b)
     targets = list(dict.fromkeys(_latin_targets(a) + _latin_targets(b)))
     if not targets:
         return a, b
@@ -498,8 +506,9 @@ def _full_call_before_score(call_id: str, turns: list[dict[str, Any]]) -> float 
 
 
 def select_gold_rows(path=None) -> list[dict[str, Any]]:
-    """Every saved correction on calls marked as a verified gold standard."""
-    from server.corrections import _clip_full_path, list_corrections
+    """Saved corrections on calls marked as a verified gold standard."""
+    from server.asr_train.quality import MIN_SECONDS
+    from server.corrections import _clip_full_path, _wav_seconds, list_corrections
 
     if not load_gold_calls():
         return []
@@ -515,6 +524,9 @@ def select_gold_rows(path=None) -> list[dict[str, Any]]:
             if clip is None or not clip.exists():
                 continue
             if not str(row.get("after_text") or "").strip():
+                continue
+            # Production decoding skips windows this short, and training drops them.
+            if 0 < (_wav_seconds(clip) or _clip_seconds(row)) < MIN_SECONDS:
                 continue
             rows.append(row)
     return rows
@@ -729,8 +741,17 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 1)
 
 
+_SPELLING = {"איזשהי": "איזושהי", "שנייה": "שניה", "אוקי": "אוקיי"}
+
+
+def _word_key(word: str) -> str:
+    word = _SPELLING.get(word, word)
+    # Full and partial spellings (אליי/אלי, בוודאי/בודאי) sound the same.
+    return re.sub(r"([וי])\1", r"\1", word)
+
+
 def _words(text: str) -> list[str]:
-    return [w for w in (re.sub(r"[^\w]+", "", t) for t in text.split()) if w]
+    return [_word_key(w) for w in (re.sub(r"[^\w]+", "", t) for t in text.split()) if w]
 
 
 def word_errors(hypothesis: str, reference: str) -> tuple[int, int]:

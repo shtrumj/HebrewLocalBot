@@ -332,7 +332,6 @@ def test_correction_save_updates_sentence_meters(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("server.storage.get_call_storage_path", lambda call_id, path=None: "")
     monkeypatch.setattr(corrections, "GOLD_ROOT", tmp_path / "gold")
     monkeypatch.setattr(corrections, "ROOT", tmp_path)
-    monkeypatch.setattr(corrections, "_promote_lexicon", lambda after_text: None)
     db = tmp_path / "test.db"
     monkeypatch.setattr("server.db.DB_PATH", db)
 

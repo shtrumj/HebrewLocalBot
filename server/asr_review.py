@@ -15,6 +15,11 @@ PROGRESS_PATH = ROOT / "data" / "asr_train_progress.json"
 REVIEW_LIMIT = 20
 LONG_CLIP_SECONDS = 30.0
 SHORT_CLIP_SECONDS = 1.0
+# Wording left behind by the old automatic rewrite, such as "אני שצריך".
+_REWRITE_LEFTOVER = re.compile(
+    r"(?<![א-ת])(?:(?:אני|הוא|היא|אתה|את|זה|למה) שצריך|(?:אני|זה|אז|אבל|כי) ו(?:פשוט|עכשיו|כבר|כנראה)"
+    r"|אני אכתב (?:יודע|יודעת|צריך|צריכה|רוצה|חושב|חושבת|לא)|בין ב(?:תשע|עשר|שמונה)|בעוד ב(?:חצי|עשר)|שבוע שער)(?![א-ת])"
+)
 LOW_GOLD_SCORE = 85.0
 
 _SUMMARY_LINE = re.compile(
@@ -231,7 +236,7 @@ def build_review_queue(
 ) -> dict[str, Any]:
     from server.asr_score import load_gold_calls, load_held_calls, load_score_report, text_match_score
     from server.asr_train.quality import extra_edge_words, hard_hits, read_json, source_id
-    from server.corrections import canonical_gold_text
+    from server.corrections import same_gold_text
 
     rows = _all_rows(path)
     by_id = {str(row.get("id") or ""): row for row in rows}
@@ -321,7 +326,7 @@ def build_review_queue(
         if not hits:
             continue
         # Loss measured on text that was edited since then says nothing about the new text.
-        if cid == str(row.get("id")) and trained != canonical_gold_text(row.get("after_text")):
+        if cid == str(row.get("id")) and not same_gold_text(trained, row.get("after_text")):
             continue
         add(
             row,
@@ -392,6 +397,15 @@ def build_review_queue(
             continue
         seconds = max(0.0, float(row.get("t1") or 0.0) - float(row.get("t0") or 0.0))
         text = _norm(row.get("after_text"))
+        leftover = _REWRITE_LEFTOVER.search(text)
+        if leftover:
+            add(
+                row,
+                rank=1,
+                weight=-0.5,
+                reason=f"הצירוף «{leftover.group()}» נראה כמו שארית של התיקון האוטומטי הישן. כדאי להשוות אותו לשמע.",
+                kind="leftover",
+            )
         if seconds > LONG_CLIP_SECONDS and text:
             add(
                 row,
