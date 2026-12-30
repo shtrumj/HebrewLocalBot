@@ -189,10 +189,95 @@ def without_reviewed_loose(segments: list[dict[str, Any]] | None) -> list[dict[s
 def ensure_split_segments(call_id: str) -> list[dict[str, Any]]:
     """Persist a split when a saved call still has a long segment."""
     segments = load_segments(call_id)
-    split = split_long_segments(segments)
+    split = cover_segment_windows(split_long_segments(segments))
     if _segment_split_key(split) != _segment_split_key(segments):
         save_segments(call_id, split)
     return without_reviewed_loose(split)
+
+
+def _assign_words_to_chunks(
+    chunks: list[str], words: list[dict[str, Any]]
+) -> list[list[dict[str, Any]]] | None:
+    """Give each chunk the next matching words, in order. None if the match is too weak."""
+    from server.sentence_scores import alignment_key, compact_asr_words, keys_match
+
+    remaining = compact_asr_words(words)
+    if not remaining:
+        return None
+    assigned: list[list[dict[str, Any]]] = []
+    matched_keys = 0
+    wanted_keys = 0
+    for chunk in chunks:
+        keys = [alignment_key(token) for token in chunk.split() if alignment_key(token)]
+        wanted_keys += len(keys)
+        taken: list[dict[str, Any]] = []
+        unused = list(remaining)
+        for key in keys:
+            found = None
+            for index, word in enumerate(unused):
+                if keys_match(str(word.get("text") or ""), key):
+                    found = index
+                    break
+            if found is None:
+                continue
+            taken.append(unused.pop(found))
+            matched_keys += 1
+        assigned.append(taken)
+        remaining = unused
+    if wanted_keys == 0 or matched_keys < max(1, int(wanted_keys * 0.6)):
+        return None
+    if remaining and assigned:
+        assigned[-1].extend(remaining)
+    return assigned
+
+
+def _chunk_word_bounds(words: list[dict[str, Any]]) -> tuple[float, float] | None:
+    timed = [word for word in words if word.get("t0") is not None]
+    if not timed:
+        return None
+    start = min(float(word.get("t0") or 0.0) for word in timed)
+    end = max(float(word.get("t1") or word.get("t0") or 0.0) for word in timed)
+    if end < start:
+        end = start
+    return start, end
+
+
+def _split_cuts(
+    chunks: list[str],
+    *,
+    t0: float,
+    t1: float,
+    assigned: list[list[dict[str, Any]]] | None,
+) -> list[float]:
+    """Cut times for each chunk. Word times win; character share is the fallback."""
+    duration = max(0.0, t1 - t0)
+    weights = [max(len(chunk), 1) for chunk in chunks]
+    total = sum(weights) or 1
+    cuts = [t0]
+    consumed = 0
+    for index in range(len(chunks) - 1):
+        consumed += weights[index]
+        remain = len(chunks) - index - 1
+        char_end = t0 + duration * (consumed / total)
+        end = char_end
+        if assigned is not None:
+            left = _chunk_word_bounds(assigned[index])
+            right = _chunk_word_bounds(assigned[index + 1])
+            if left and right:
+                left_end = left[1]
+                right_start = right[0]
+                if right_start >= left_end:
+                    end = (left_end + right_start) / 2.0
+                else:
+                    end = left_end
+            elif left:
+                end = left[1]
+            elif right:
+                end = right[0]
+        end = min(max(end, cuts[-1] + 0.15), t1 - 0.15 * remain)
+        cuts.append(end)
+    cuts.append(t1)
+    return cuts
 
 
 def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -207,23 +292,16 @@ def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
     chunks = _review_chunks(text, duration)
     if len(chunks) < 2:
         return [seg]
-    weights = [max(len(chunk), 1) for chunk in chunks]
-    total = sum(weights)
+    assigned = _assign_words_to_chunks(chunks, list(seg.get("asr_words") or []))
+    cuts = _split_cuts(chunks, t0=t0, t1=t1, assigned=assigned)
     pieces: list[dict[str, Any]] = []
-    cursor = t0
-    consumed = 0
     for index, chunk in enumerate(chunks):
-        consumed += weights[index]
-        if index == len(chunks) - 1:
-            end = t1
-        else:
-            end = t0 + duration * (consumed / total)
-            remain = len(chunks) - index - 1
-            end = min(max(end, cursor + 0.15), t1 - 0.15 * remain)
         piece = dict(seg)
         piece["text"] = chunk
-        piece["t0"] = round(cursor, 2)
-        piece["t1"] = round(max(end, cursor + 0.05), 2)
+        piece["t0"] = round(cuts[index], 2)
+        piece["t1"] = round(max(cuts[index + 1], cuts[index] + 0.05), 2)
+        if assigned is not None:
+            piece["asr_words"] = assigned[index]
         marks = _loose_for_chunk(seg.get("loose"), chunk)
         if marks:
             piece["loose"] = marks
@@ -235,13 +313,68 @@ def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
         if piece.get("consistency") is not None and marks:
             piece["consistency"] = min(float(piece.get("consistency") or 1.0), 0.48)
         pieces.append(piece)
-        cursor = float(piece["t1"])
     if pieces:
         pieces[-1]["t1"] = round(t1, 2)
         from server.sentence_scores import refresh_segment_asr
 
         pieces[-1] = refresh_segment_asr(pieces[-1])
     return pieces
+
+
+def cover_segment_windows(segments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Extend an uncorrected clip so it contains the words written on that sentence."""
+    from server.sentence_scores import refresh_segment_asr, slice_asr_words
+
+    out = [dict(seg) for seg in segments or []]
+    for seg in out:
+        if str(seg.get("source") or "") == "correction":
+            continue
+        t0 = float(seg.get("t0") or 0.0)
+        t1 = float(seg.get("t1") or t0)
+        matched = slice_asr_words(
+            seg.get("asr_words"),
+            text=str(seg.get("text") or ""),
+        )
+        from server.sentence_scores import _word_near_window
+
+        matched = [
+            word
+            for word in matched
+            if _word_near_window(word, t0, t1, slack=2.5)
+        ]
+        bounds = _chunk_word_bounds(matched)
+        if not bounds:
+            continue
+        word_t0, word_t1 = bounds
+        if word_t0 < t0 - 0.05:
+            seg["t0"] = round(word_t0, 2)
+        if word_t1 > t1 + 0.05:
+            seg["t1"] = round(word_t1, 2)
+    for index, seg in enumerate(out[:-1]):
+        nxt = out[index + 1]
+        if str(seg.get("speaker") or "") != str(nxt.get("speaker") or ""):
+            continue
+        if str(nxt.get("source") or "") == "correction":
+            continue
+        end = float(seg.get("t1") or 0.0)
+        next_start = float(nxt.get("t0") or 0.0)
+        if end <= next_start + 0.01:
+            continue
+        next_matched = slice_asr_words(
+            nxt.get("asr_words"),
+            text=str(nxt.get("text") or ""),
+        )
+        next_bounds = _chunk_word_bounds(next_matched)
+        limit = next_bounds[0] if next_bounds else end
+        next_end = float(nxt.get("t1") or next_start)
+        nxt["t0"] = round(min(max(next_start, min(end, limit)), next_end - 0.05), 2)
+    refreshed: list[dict[str, Any]] = []
+    for seg in out:
+        if str(seg.get("source") or "") == "correction":
+            refreshed.append(seg)
+            continue
+        refreshed.append(refresh_segment_asr(seg))
+    return refreshed
 
 
 def _segment_split_key(segments: list[dict[str, Any]]) -> list[tuple[Any, ...]]:

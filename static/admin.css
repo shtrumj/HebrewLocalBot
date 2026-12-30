@@ -1213,6 +1213,43 @@ a.tab {
   padding: 0.35rem 0.5rem;
   font: inherit;
 }
+.turn-rate {
+  min-width: 3.1rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.22);
+  color: var(--ink);
+  padding: 0.2rem 0.45rem;
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.turn-rate.is-on {
+  border-color: rgba(61, 214, 198, 0.7);
+  background: rgba(61, 214, 198, 0.16);
+}
+.eleven-clip {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid rgba(61, 214, 198, 0.28);
+  background: rgba(61, 214, 198, 0.08);
+}
+.eleven-clip[hidden] {
+  display: none;
+}
+.eleven-clip-label {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.eleven-clip p {
+  margin: 0;
+  line-height: 1.45;
+}
+.eleven-clip .ghost-btn {
+  justify-self: start;
+}
 .correction-row {
   display: grid;
   gap: 0.55rem;
@@ -1910,6 +1947,19 @@ a.tab {
 #weakSentencesBtn[aria-pressed="true"] {
   border-color: var(--accent);
   color: var(--accent);
+}
+mark.asr-weak {
+  background: rgba(255, 123, 114, 0.22);
+  color: inherit;
+  border-radius: 0.25rem;
+  padding: 0 0.12rem;
+  text-decoration: underline dotted #ffb4ae;
+  text-underline-offset: 0.18em;
+}
+.asr-weak-pct {
+  color: #ffd0cb;
+  font-size: 0.78em;
+  margin-inline-start: 0.22rem;
 }
 mark.loose-word {
   background: rgba(240, 196, 90, 0.28);

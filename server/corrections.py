@@ -400,14 +400,20 @@ def apply_correction(
 
     segments = split_long_segments(segments)
     try:
-        from server.asr_enhance import crm_lexicon, domain_lexicon
-        from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
+        from server.asr_enhance import attach_dialogue_marks, crm_lexicon, domain_lexicon
+        from server.sentence_scores import (
+            attach_asr_weak_marks,
+            attach_consistency_scores,
+            score_segments_after_correction,
+        )
 
         man_for_scores = load_manifest(call_id) or {}
         phone = str(man_for_scores.get("caller") or man_for_scores.get("source_phone") or "").strip()
         lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
-        segments = [refresh_segment_asr(seg) for seg in segments]
+        segments = score_segments_after_correction(segments)
+        segments = attach_dialogue_marks(segments)
         segments = attach_consistency_scores(segments, lexicon=lexicon)
+        segments = attach_asr_weak_marks(segments, lexicon=lexicon)
     except Exception:
         logger.debug("sentence scores after correction failed", exc_info=True)
     save_segments(call_id, segments)
@@ -733,14 +739,20 @@ def update_correction_text(
         return item
     kept = split_long_segments(kept)
     try:
-        from server.asr_enhance import crm_lexicon, domain_lexicon
-        from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
+        from server.asr_enhance import attach_dialogue_marks, crm_lexicon, domain_lexicon
+        from server.sentence_scores import (
+            attach_asr_weak_marks,
+            attach_consistency_scores,
+            score_segments_after_correction,
+        )
 
         man_for_scores = load_manifest(call_id) or {}
         phone = str(man_for_scores.get("caller") or man_for_scores.get("source_phone") or "").strip()
         lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
-        kept = [refresh_segment_asr(seg) for seg in kept]
+        kept = score_segments_after_correction(kept)
+        kept = attach_dialogue_marks(kept)
         kept = attach_consistency_scores(kept, lexicon=lexicon)
+        kept = attach_asr_weak_marks(kept, lexicon=lexicon)
     except Exception:
         logger.debug("sentence scores after correction edit failed", exc_info=True)
     save_segments(call_id, kept)

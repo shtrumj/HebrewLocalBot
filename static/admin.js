@@ -727,6 +727,75 @@ function meterLevel(score) {
   return "high";
 }
 
+function asrWeakMarks(turn) {
+  return Array.isArray(turn?.asr_weak) ? turn.asr_weak.filter((mark) => String(mark?.text || "").trim()) : [];
+}
+
+function mergeAsrWeak(left, right) {
+  const out = [];
+  const seen = new Set();
+  for (const mark of [...asrWeakMarks({ asr_weak: left }), ...asrWeakMarks({ asr_weak: right })]) {
+    const text = String(mark.text || "").trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(mark);
+  }
+  return out;
+}
+
+function asrWeakHint(turn) {
+  const marks = asrWeakMarks(turn);
+  if (!marks.length) return "";
+  return marks
+    .map((mark) => {
+      const pct = Math.round(Number(mark.probability || 0) * 100);
+      return `${mark.text} (${pct}%)`;
+    })
+    .join(", ");
+}
+
+function highlightAsrWeak(html, marks, escapeHtml, options = {}) {
+  let out = String(html || "");
+  const items = asrWeakMarks({ asr_weak: marks }).sort(
+    (left, right) => String(right.text || "").length - String(left.text || "").length
+  );
+  for (const item of items) {
+    const needle = escapeHtml(item.text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!needle) continue;
+    const re = new RegExp(`(?<![\\u0590-\\u05FF])${needle}(?![\\u0590-\\u05FF])`, "g");
+    const want = Number.isFinite(Number(item.occurrence)) ? Number(item.occurrence) : 0;
+    let seen = 0;
+    out = out.replace(re, (match, offset, whole) => {
+      const before = whole.slice(0, offset);
+      if (before.lastIndexOf("<") > before.lastIndexOf(">")) return match;
+      const open = (before.match(/<mark\b/g) || []).length;
+      const close = (before.match(/<\/mark>/g) || []).length;
+      if (open > close) return match;
+      if (seen++ !== want) return match;
+      const pct = Math.round(Number(item.probability || 0) * 100);
+      const choices = (Array.isArray(item.alts) ? item.alts : item.alt ? [item.alt] : [])
+        .map((choice) => String(choice || "").trim())
+        .filter(Boolean)
+        .slice(0, 4);
+      const title = choices.length
+        ? `ודאות Whisper ל«${item.text}»: ${pct}%. הצעות: ${choices.join(" · ")}`
+        : `ודאות Whisper ל«${item.text}»: ${pct}%. המילה הזו מורידה את ציון המשפט.`;
+      const approveRole = options.fill ? "suggest" : "approve";
+      const alts = choices
+        .map((choice) => {
+          const label = `<span class="loose-alt">${escapeHtml(choice)}</span>`;
+          if (!options.approve) return label;
+          return `${label}<button type="button" class="loose-approve" data-role="${approveRole}" data-from="${escapeHtml(
+            item.text
+          )}" data-to="${escapeHtml(choice)}" title="אשר הצעה" aria-label="אשר הצעה ${escapeHtml(choice)}">✓</button>`;
+        })
+        .join("");
+      return `<mark class="asr-weak" title="${escapeHtml(title)}">${match}<span class="asr-weak-pct">${pct}%</span></mark>${alts}`;
+    });
+  }
+  return out;
+}
+
 function sentenceMeterMarkup(kind, turn) {
   const isAsr = kind === "asr";
   const score = isAsr ? scoreNumber(turn?.asr_confidence) : scoreNumber(turn?.consistency);
@@ -735,12 +804,15 @@ function sentenceMeterMarkup(kind, turn) {
   const pct = manual ? "נערך ידנית" : score == null ? "—" : `${Math.round(score * 100)}%`;
   const width = manual || score == null ? 0 : Math.max(4, Math.round(score * 100));
   const level = manual ? "manual" : meterLevel(score);
+  const weakHint = isAsr ? asrWeakHint(turn) : "";
   const hint = isAsr
     ? manual
       ? "המשפט הוחלף ידנית. ודאות Whisper נשארת של הדיבוב המקורי."
       : score == null
         ? "אין עדיין ציון ודאות מהדיבוב המקורי."
-        : `ודאות Whisper לדיבוב המקורי: ${Math.round(score * 100)}%. מילה חלשה מורידה את המחוון.`
+        : weakHint
+          ? `ודאות Whisper לדיבוב המקורי: ${Math.round(score * 100)}%. הציון יורד בגלל ${weakHint}.`
+          : `ודאות Whisper לדיבוב המקורי: ${Math.round(score * 100)}%. מילה חלשה מורידה את המחוון.`
     : score == null
       ? "אין עדיין ציון קונסיסטנטיות."
       : `התאמת המשפט להקשר השיחה: ${Math.round(score * 100)}%.`;
@@ -867,6 +939,7 @@ function renderCallDetail(call, callId) {
       const loose = reviewed || !Array.isArray(seg.loose) ? [] : seg.loose;
       const reviewedText = reviewed ? text : "";
       const scores = turnScoreFields(seg);
+      const asrWeak = asrWeakMarks(seg);
       const gap =
         last && seg.t0 != null && last.t1 != null
           ? Number(seg.t0) - Number(last.t1)
@@ -887,12 +960,14 @@ function renderCallDetail(call, callId) {
           last.text = text;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.asr_weak = asrWeak;
           last.reviewedText = reviewedText;
           mergeTurnScores(last, scores, { replace: true });
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
           last.t1 = seg.t1 ?? last.t1;
           last.loose = mergeLoose(last.loose, loose);
+          last.asr_weak = mergeAsrWeak(last.asr_weak, asrWeak);
           last.reviewedText = [last.reviewedText, reviewedText].filter(Boolean).join(" ");
           mergeTurnScores(last, scores);
         } else if (isFinal && !last.final) {
@@ -900,13 +975,14 @@ function renderCallDetail(call, callId) {
           last.final = true;
           last.t1 = seg.t1 ?? last.t1;
           last.loose = loose;
+          last.asr_weak = asrWeak;
           last.reviewedText = reviewedText;
           mergeTurnScores(last, scores, { replace: true });
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText, ...scores });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, ...scores });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, reviewedText, ...scores });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, ...scores });
       }
     }
     for (const turn of turns) {
@@ -950,7 +1026,7 @@ function renderCallDetail(call, callId) {
             </div>
           </div>
           ${turnSeekMarkup(t)}
-          <p dir="auto">${highlightLoose(t.text, t.loose, escapeHtml, { approve: true })}</p>
+          <p dir="auto">${highlightAsrWeak(highlightLoose(t.text, t.loose, escapeHtml, { approve: true }), t.asr_weak, escapeHtml, { approve: true })}</p>
           ${sentenceMetersMarkup(t)}
         </article>`;
       })
@@ -1065,6 +1141,7 @@ let turnPlayToken = 0;
 let turnPlayPreviewSpeaker = "";
 let turnPlayArticle = null;
 let turnPlayTick = null;
+let turnReviewRate = 1;
 let unbindKaraoke = null;
 
 const LONG_TURN_SECONDS = 8;
@@ -1114,6 +1191,7 @@ function splitLongTurn(turn) {
         const token = typeof mark === "string" ? mark : mark?.text;
         return token && chunk.includes(String(token));
       }),
+      asr_weak: asrWeakMarks(turn).filter((mark) => chunk.includes(String(mark.text || ""))),
       ...asrFromChunk(turn, chunk),
     };
     cursor = piece.t1;
@@ -1512,7 +1590,7 @@ function playTurnSegment(
   t1,
   speaker,
   button,
-  { untilEnd = false, restart = false, preferLeg = false, fromTime = null } = {}
+  { untilEnd = false, restart = false, preferLeg = false, fromTime = null, rate = null } = {}
 ) {
   const resolved = resolveTurnAudio(speaker, { preferLeg });
   const audio = resolved.audio;
@@ -1551,6 +1629,8 @@ function playTurnSegment(
     paintTurnPlayButton(button, true);
   }
   turnPlayAudio = audio;
+  const playRate = Number(rate);
+  audio.playbackRate = Number.isFinite(playRate) && playRate > 0 ? playRate : savedPlaybackRate();
   turnPlayTick = () => {
     if (token !== turnPlayToken) return;
     paintTurnSeek(turnPlayArticle, audio.currentTime);
@@ -1558,6 +1638,7 @@ function playTurnSegment(
   audio.addEventListener("timeupdate", turnPlayTick);
   const startPlayback = () => {
     if (token !== turnPlayToken) return;
+    audio.playbackRate = Number.isFinite(playRate) && playRate > 0 ? playRate : savedPlaybackRate();
     try {
       audio.currentTime = playStart;
     } catch (_) {
@@ -1605,12 +1686,15 @@ function beginTurnEdit(article) {
   const turn = activeCallDetail._turns?.[index];
   if (!turn || article.classList.contains("editing")) return;
   article.classList.add("editing");
+  turnReviewRate = 0.75;
   article.innerHTML = `
     <div class="who-row">
       <div class="who">תיקון תור · ${speakerLabel(turn.speaker, activeCallDetail?.speaker_names)}</div>
       <div class="turn-play-group">
         <button type="button" class="turn-play" data-role="play" data-speaker="${escapeHtml(turn.speaker || "mixed")}" aria-label="השמע תור" title="השמע תור">▶</button>
         <button type="button" class="turn-play turn-play-to-end" data-role="play-to-end" data-speaker="${escapeHtml(turn.speaker || "mixed")}" aria-label="השמע עד הסוף" title="השמע עד סוף השיחה">▶|</button>
+        <button type="button" class="turn-rate is-on" data-role="rate" data-rate="0.75" aria-pressed="true" title="השמעה איטית לפענוח">0.75×</button>
+        <button type="button" class="turn-rate" data-role="rate" data-rate="1" aria-pressed="false" title="השמעה במהירות רגילה">1×</button>
         <span class="turn-play-source" data-role="play-source"></span>
       </div>
     </div>
@@ -1619,10 +1703,15 @@ function beginTurnEdit(article) {
     <div class="turn-edit">
       ${
         Array.isArray(turn.loose) && turn.loose.length
-          ? `<div class="turn-loose" dir="auto">${highlightLoose(turn.text, turn.loose, escapeHtml, { approve: true, fill: true })}</div>`
+          ? `<div class="turn-loose" dir="auto">${highlightAsrWeak(highlightLoose(turn.text, turn.loose, escapeHtml, { approve: true, fill: true }), turn.asr_weak, escapeHtml, { approve: true, fill: true })}</div>`
           : ""
       }
       <textarea dir="auto">${escapeHtml(turn.text)}</textarea>
+      <div class="eleven-clip" data-role="eleven-result" hidden>
+        <div class="eleven-clip-label">ElevenLabs</div>
+        <p dir="auto" data-role="eleven-text"></p>
+        <button type="button" class="ghost-btn" data-role="eleven-use" hidden>השתמש בטקסט</button>
+      </div>
       <div class="turn-edit-row">
         <select data-role="speaker">
           <option value="caller" ${turn.speaker === "caller" ? "selected" : ""}>לקוח</option>
@@ -1631,6 +1720,7 @@ function beginTurnEdit(article) {
         </select>
         <label>מ־<input data-role="t0" type="number" step="0.1" value="${Number(turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
         <label>עד־<input data-role="t1" type="number" step="0.1" value="${Number(turn.t1 || turn.t0 || 0).toFixed(1)}" style="width:4.5rem" /></label>
+        <button type="button" class="ghost-btn" data-role="eleven" title="שלח רק את המשפט הזה ל-ElevenLabs">שלח ל-ElevenLabs</button>
         <button type="button" class="primary-btn" data-role="save">שמור תיקון</button>
         <button type="button" class="ghost-btn" data-role="silence" title="המילים לא נאמרו. השורה יורדת, והאימון לומד שהקטע בלי דיבור">אין דיבור</button>
         <button type="button" class="ghost-btn" data-role="cancel">ביטול</button>
@@ -1659,6 +1749,7 @@ function beginTurnEdit(article) {
       restart,
       preferLeg: true,
       fromTime: turnSeekStart(article, { t0, t1 }),
+      rate: turnReviewRate,
     });
     paintEditPlayback();
   };
@@ -1678,6 +1769,95 @@ function beginTurnEdit(article) {
     e.preventDefault();
     e.stopPropagation();
     playFromEdit(e.currentTarget, true);
+  });
+  const paintReviewRate = () => {
+    article.querySelectorAll('[data-role="rate"]').forEach((btn) => {
+      const on = Math.abs(Number(btn.dataset.rate) - turnReviewRate) < 0.02;
+      btn.classList.toggle("is-on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  };
+  article.querySelectorAll('[data-role="rate"]').forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = Number(btn.dataset.rate);
+      if (!Number.isFinite(next) || next <= 0) return;
+      turnReviewRate = next;
+      paintReviewRate();
+      if (turnPlayAudio) turnPlayAudio.playbackRate = turnReviewRate;
+    });
+  });
+  paintReviewRate();
+  const elevenBox = article.querySelector('[data-role="eleven-result"]');
+  const elevenText = article.querySelector('[data-role="eleven-text"]');
+  const elevenUse = article.querySelector('[data-role="eleven-use"]');
+  const showEleven = (text, { usable = false } = {}) => {
+    if (!elevenBox || !elevenText) return;
+    elevenBox.hidden = false;
+    elevenText.textContent = text || "";
+    if (elevenUse) elevenUse.hidden = !usable;
+  };
+  article.querySelector('[data-role="eleven"]')?.addEventListener("click", async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const btn = e.currentTarget;
+    if (!activeCallDetailId || btn.disabled) return;
+    const t0 = Number(article.querySelector('[data-role="t0"]')?.value || turn.t0 || 0);
+    const t1 = Number(article.querySelector('[data-role="t1"]')?.value || turn.t1 || t0);
+    btn.disabled = true;
+    const previous = btn.textContent;
+    btn.textContent = "שולח…";
+    showEleven("שולח את המשפט ל-ElevenLabs…");
+    try {
+      const res = await apiFetch(
+        `/api/calls/${encodeURIComponent(activeCallDetailId)}/sentence-elevenlabs`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            speaker: selectedSpeaker(),
+            t0,
+            t1,
+          }),
+        }
+      );
+      const raw = await res.text();
+      if (!res.ok) throw new Error(raw || `HTTP ${res.status}`);
+      const payload = JSON.parse(raw);
+      const heard = (payload.text || "").trim();
+      showEleven(heard || "ElevenLabs לא החזיר טקסט למשפט הזה.", { usable: Boolean(heard) });
+      if (callDetailRetranscribeStatus) {
+        callDetailRetranscribeStatus.textContent = heard
+          ? "ElevenLabs החזיר תמלול למשפט. אפשר להשוות ולשמוע שוב ב־0.75×."
+          : "ElevenLabs לא החזיר טקסט למשפט הזה.";
+      }
+    } catch (err) {
+      let message = err?.message || "שליחה ל-ElevenLabs נכשלה.";
+      try {
+        const parsed = JSON.parse(message);
+        message = parsed.detail || message;
+      } catch (_) {
+        /* plain text */
+      }
+      showEleven(String(message).slice(0, 220));
+      if (callDetailRetranscribeStatus) {
+        callDetailRetranscribeStatus.textContent = String(message).slice(0, 180);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = previous;
+    }
+  });
+  article.querySelector('[data-role="eleven-use"]')?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const heard = (elevenText?.textContent || "").trim();
+    const field = article.querySelector("textarea");
+    if (!heard || !field || elevenUse?.hidden) return;
+    field.value = heard;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
   });
   article.querySelector('[data-role="cancel"]')?.addEventListener("click", (e) => {
     e.preventDefault();

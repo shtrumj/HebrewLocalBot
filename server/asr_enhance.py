@@ -2262,8 +2262,15 @@ _LOOSE_PROMPT = (
     "בשיחות תמיכה במחשבים העדף ביטויי תקלה נפוצים כשמתאימים להקשר: "
     "ננעל לי המחשב, נתקע לי המחשב, לא נדלק, אין אינטרנט, לא עולה. "
     "אל תכלול שמות, מספרים, מונחי דומיין, או (צחוק). "
+    "אם תור מבקש אישור, כמו תאשרי לי, תשובה קצרה שנשמעת כמו אישרתי "
+    "ופוענחה כמילה אחרת היא התאמה חלשה, וה-alt הוא פועל האישור. "
     "אם הכל מתחבר, החזר []. בלי הסבר ובלי לשנות את שאר התמליל."
 )
+_CONFIRM_REQUEST_RE = re.compile(
+    r"(?<![א-ת])(?:תאשר(?:י|ו)?|לאשר|אישור)(?![א-ת])"
+)
+_CONFIRM_REPLIES = ("אישרתי", "מאשרת", "מאשר", "אישרנו", "אישרה", "אישר")
+_DIALOGUE_REPLY_GAP_S = 12.0
 _LOOSE_LEVELS = ("word", "turn", "call")
 
 
@@ -3139,7 +3146,10 @@ def _drop_fitting_marks(
                     (start + offset for offset, token in enumerate((seg.get("text") or "").split()) if _core_hebrew(token)[1] == word),
                     start,
                 )
-                left, right, head = _context_window(cores, index, "word")
+                level = str(mark.get("level") or "word")
+                if level not in _LOOSE_LEVELS:
+                    level = "word"
+                left, right, head = _context_window(cores, index, level)
                 context = " ".join([*head, *left, *right])
                 if score_fn is not None:
                     scored = score_fn(word, context) or {}
@@ -3158,6 +3168,33 @@ def _drop_fitting_marks(
             copied["loose"] = kept
         out.append(copied)
     return out
+
+
+def suggest_heard_span(
+    heard: str,
+    *,
+    sentence: str = "",
+    turn: str = "",
+    call: str = "",
+    lexicon: Iterable[str] | None = None,
+    call_words: Iterable[str] | None = None,
+    use_model: bool = True,
+) -> list[str]:
+    """Rank spelling suggestions for one uncertain span. Empty when nothing fits the sound."""
+    candidates = [
+        *_correction_candidates(heard),
+        *_lexicon_candidates(lexicon),
+        *list(call_words or []),
+    ]
+    if use_model:
+        candidates.extend(_bert_candidates(heard, sentence, turn))
+    return rank_context_suggestions(
+        heard,
+        candidates,
+        sentence=sentence,
+        turn=turn,
+        call=call,
+    )
 
 
 def attach_context_suggestions(
@@ -3303,6 +3340,7 @@ def mark_loose_context(
         relisten_fn=relisten_fn,
         use_model=score_fn is None and quote_fn is None,
     )
+    marked = attach_dialogue_marks(marked)
     for seg, text in zip(marked, originals):
         seg["text"] = text
     return marked
@@ -3342,6 +3380,116 @@ def _word_context_fit(core: str, scored: dict, norms: set[str], *, marked: bool)
     if float(heard) < _LOOSE_HEARD_MAX:
         fit -= 0.08
     return max(0.35, min(1.0, fit))
+
+
+def _known_past_stem(word: str) -> str:
+    """אישרתי is often missing as one BERT token; the stem אישר is enough to score it."""
+    bare = _normalize_token(word)
+    if len(bare) < 5 or not bare.endswith("תי"):
+        return ""
+    return known_hebrew_stem(bare[:-2])
+
+
+def _is_confirm_request(text: str) -> bool:
+    return bool(_CONFIRM_REQUEST_RE.search(text or ""))
+
+
+def _confirm_sound_near(heard: str, expected: str) -> bool:
+    left = consonant_skeleton(heard).replace(" ", "")
+    right = consonant_skeleton(expected).replace(" ", "")
+    if not left or not right or left == right:
+        return False
+    if min(len(left), len(right)) < 3:
+        return False
+    if len(set(left) & set(right)) < 2:
+        return False
+    return _levenshtein(left, right) <= 2
+
+
+def _nearest_confirm_reply(heard: str) -> str:
+    ranked: list[tuple[int, str]] = []
+    heard_skel = consonant_skeleton(heard).replace(" ", "")
+    for reply in _CONFIRM_REPLIES:
+        if not _confirm_sound_near(heard, reply):
+            continue
+        reply_skel = consonant_skeleton(reply).replace(" ", "")
+        ranked.append((_levenshtein(heard_skel, reply_skel), reply))
+    if not ranked:
+        return ""
+    ranked.sort()
+    return ranked[0][1]
+
+
+def _previous_spoken(segments: list[dict], index: int) -> dict | None:
+    for cursor in range(index - 1, -1, -1):
+        if str(segments[cursor].get("text") or "").strip():
+            return segments[cursor]
+    return None
+
+
+def dialogue_reply_hint(segments: list[dict] | None, index: int | None) -> dict | None:
+    """A short reply after a confirmation request. Does not rewrite text."""
+    rows = list(segments or [])
+    if index is None or index <= 0 or index >= len(rows):
+        return None
+    current = rows[index]
+    previous = _previous_spoken(rows, index)
+    if previous is None or not _is_confirm_request(str(previous.get("text") or "")):
+        return None
+    gap = float(current.get("t0") or 0.0) - float(previous.get("t1") or previous.get("t0") or 0.0)
+    if gap > _DIALOGUE_REPLY_GAP_S:
+        return None
+    cores = [
+        _core_hebrew(token)[1]
+        for token in str(current.get("text") or "").split()
+        if _core_hebrew(token)[1]
+    ]
+    content = [core for core in cores if not _protected_core(core)]
+    if len(content) != 1:
+        return None
+    heard = content[0]
+    if heard in _CONFIRM_REPLIES:
+        return {"heard": heard, "expected": heard, "matched": True}
+    expected = _nearest_confirm_reply(heard)
+    if not expected:
+        return None
+    return {"heard": heard, "expected": expected, "matched": False}
+
+
+def attach_dialogue_marks(segments: list[dict]) -> list[dict]:
+    """Mark a near-miss reply to a confirmation request and suggest the reply."""
+    out: list[dict] = []
+    for index, seg in enumerate(segments or []):
+        copied = dict(seg)
+        if str(copied.get("source") or "") == "correction":
+            out.append(copied)
+            continue
+        hint = dialogue_reply_hint(segments, index)
+        if not hint or hint.get("matched"):
+            out.append(copied)
+            continue
+        heard = str(hint["heard"])
+        expected = str(hint["expected"])
+        loose = [
+            dict(mark) if isinstance(mark, dict) else {"text": str(mark), "level": "turn"}
+            for mark in (copied.get("loose") or [])
+        ]
+        found = False
+        for mark in loose:
+            if _core_hebrew(str(mark.get("text") or ""))[1] != heard:
+                continue
+            mark["text"] = heard
+            mark["level"] = mark.get("level") or "turn"
+            mark["alt"] = expected
+            alts = [expected, *[str(item) for item in (mark.get("alts") or []) if str(item) != expected]]
+            mark["alts"] = alts[:_LOOSE_ALT_LIMIT]
+            found = True
+            break
+        if not found:
+            loose.append({"text": heard, "level": "turn", "alt": expected, "alts": [expected]})
+        copied["loose"] = loose
+        out.append(copied)
+    return out
 
 
 def sentence_consistency(
@@ -3397,17 +3545,25 @@ def sentence_consistency(
         if score_fn is not None:
             scored = score_fn(core, context) or {}
         elif use_model and _bert_available() and mlm < _LOOSE_MLM_LIMIT:
-            if not known_hebrew_stem(core):
+            stem = known_hebrew_stem(core) or _known_past_stem(core)
+            if not stem:
                 scored = {"unknown": True}
             else:
                 mlm += 1
-                scored = _bert_loose_score(core, left, right, head)
+                scored = _bert_loose_score(stem, left, right, head)
         fits.append(_word_context_fit(core, scored, norms, marked=False))
+    hint = dialogue_reply_hint(segments, index)
+    if hint and hint.get("heard") and not hint.get("matched"):
+        fits.append(0.22)
+    elif hint and hint.get("matched"):
+        fits = [max(fit, 0.9) for fit in fits] or [0.94]
     if not fits:
         return 0.94 if not marked else 0.28
     score = sum(fits) / len(fits)
     if marked:
         score = min(score, 0.48)
+    if hint and hint.get("heard") and not hint.get("matched"):
+        score = min(score, 0.36)
     return round(max(0.0, min(1.0, score)), 3)
 
 

@@ -1405,6 +1405,39 @@ class SentenceScoreRequest(BaseModel):
     segment_index: Optional[int] = None
 
 
+class SentenceElevenRequest(BaseModel):
+    speaker: str = "mixed"
+    t0: float = 0.0
+    t1: float = 0.0
+    force: bool = False
+
+
+@app.post("/api/calls/{call_id}/sentence-elevenlabs")
+async def call_sentence_elevenlabs(call_id: str, body: SentenceElevenRequest) -> dict:
+    """Transcribe one sentence clip with ElevenLabs. Does not rewrite the transcript."""
+    from server.elevenlabs_scribe import transcribe_sentence
+    from server.voice_catalog import load_segments
+
+    if not load_segments(call_id):
+        raise HTTPException(status_code=404, detail="call not found")
+    try:
+        return await asyncio.to_thread(
+            transcribe_sentence,
+            call_id,
+            speaker=body.speaker,
+            t0=body.t0,
+            t1=body.t1,
+            force=body.force,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("sentence elevenlabs failed for %s", call_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/calls/{call_id}/sentence-scores")
 async def call_sentence_scores(call_id: str, body: SentenceScoreRequest) -> dict:
     """Score a draft sentence. Does not save a correction or rewrite text."""

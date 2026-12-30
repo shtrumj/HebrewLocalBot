@@ -1726,9 +1726,9 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
     if not text:
         raise RuntimeError("retranscribe produced empty transcript")
 
-    from server.voice_catalog import split_long_segments
+    from server.voice_catalog import cover_segment_windows, split_long_segments
 
-    segments = split_long_segments(segments)
+    segments = cover_segment_windows(split_long_segments(segments))
     try:
         from server.sentence_scores import attach_consistency_scores, refresh_segment_asr
 

@@ -4,7 +4,9 @@ from pathlib import Path
 
 from server.asr_enhance import (
     _apply_latin_brand_aliases,
+    attach_dialogue_marks,
     build_initial_prompt,
+    dialogue_reply_hint,
     enhance_transcript,
     choose_contextual_neighbor,
     confusable_substitution,
@@ -17,6 +19,7 @@ from server.asr_enhance import (
     maybe_swap_leg_labels,
     rank_context_suggestions,
     retroactive_name_repair,
+    sentence_consistency,
     strip_leading_background,
     suggestion_keeps_heard,
 )
@@ -768,3 +771,42 @@ def test_anydesk_hebrew_alias_when_in_lexicon():
     fixed_cousins = lexicon_correct(cousins, lexicon=["AnyDesk"])
     assert "בAnyDesk" in fixed_cousins or "AnyDesk" in fixed_cousins
     assert "בני דוד" not in fixed_cousins
+
+
+def test_confirm_request_marks_near_miss_reply():
+    segments = [
+        {"speaker": "agent", "text": "תאשרי אותי בבקשה.", "t0": 18.2, "t1": 19.3},
+        {"speaker": "caller", "text": "נשארתי.", "t0": 20.4, "t1": 20.9},
+    ]
+    hint = dialogue_reply_hint(segments, 1)
+    assert hint == {"heard": "נשארתי", "expected": "אישרתי", "matched": False}
+    marked = attach_dialogue_marks(segments)
+    assert marked[1]["text"] == "נשארתי."
+    assert marked[1]["loose"][0]["alt"] == "אישרתי"
+    weak = sentence_consistency(
+        "נשארתי.",
+        context_segments=segments,
+        segment_index=1,
+        score_fn=lambda _word, _context: {"heard": 4.0, "best_other": 4.1},
+        use_model=False,
+    )
+    fixed = sentence_consistency(
+        "אישרתי.",
+        context_segments=[{**segments[0]}, {**segments[1], "text": "אישרתי."}],
+        segment_index=1,
+        score_fn=lambda _word, _context: {"heard": 4.0, "best_other": 4.1},
+        use_model=False,
+    )
+    assert weak < 0.5
+    assert fixed > weak
+    assert fixed >= 0.9
+
+
+def test_stayed_without_confirm_request_is_not_a_dialogue_mark():
+    segments = [
+        {"speaker": "caller", "text": "נשארתי במשרד עד מאוחר.", "t0": 4.0, "t1": 6.0},
+        {"speaker": "agent", "text": "נשארתי.", "t0": 6.4, "t1": 6.8},
+    ]
+    assert dialogue_reply_hint(segments, 1) is None
+    marked = attach_dialogue_marks(segments)
+    assert "loose" not in marked[1]

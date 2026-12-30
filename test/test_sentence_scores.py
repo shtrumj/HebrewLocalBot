@@ -2,11 +2,15 @@ from pathlib import Path
 
 from server.asr_enhance import sentence_consistency
 from server.sentence_scores import (
+    apply_edited_asr,
     asr_stats,
+    asr_weak_tokens,
+    attach_asr_weak_marks,
     backfill_asr_confidence,
     ensure_sentence_scores,
     remaining_asr_confidence,
     score_draft_sentence,
+    slice_asr_words,
 )
 from server.voice_catalog import (
     catalog_dir,
@@ -23,6 +27,22 @@ def _loose_score(core: str, _context: str) -> dict:
     if core in {"החור", "מיטרוץ"}:
         return {"heard": 0.2, "best_other": 5.0, "alt": "לאחור"}
     return {"heard": 4.2, "best_other": 4.4}
+
+
+def test_slice_asr_words_skips_the_same_word_from_an_earlier_sentence():
+    words = [
+        {"text": "של", "t0": 84.98, "t1": 85.7, "probability": 1.0},
+        {"text": "בעיקר", "t0": 90.0, "t1": 90.6, "probability": 0.83},
+        {"text": "של", "t0": 92.84, "t1": 93.14, "probability": 1.0},
+    ]
+    matched = slice_asr_words(
+        words,
+        t0=88.47,
+        t1=94.29,
+        text="בעיקר איות וסגנון של מיילים.",
+    )
+    shel = [word for word in matched if word["text"] == "של"]
+    assert shel and shel[0]["t0"] == 92.84
 
 
 def test_group_words_keeps_min_asr_confidence():
@@ -203,3 +223,166 @@ def test_backfill_and_draft_do_not_rewrite_text(tmp_path: Path, monkeypatch):
     assert load_segments(call_id)[0]["text"] == original
     assert rewritten["asr_manual"] is True
     assert rewritten["asr_confidence"] == 0.27
+
+
+def test_sentence_asr_points_at_the_weak_word():
+    marks = asr_weak_tokens(
+        {
+            "text": "יש לי פה... או... אה...",
+            "asr_words": [
+                {"text": "יש", "probability": 1.0},
+                {"text": "לי", "probability": 1.0},
+                {"text": "פה...", "probability": 0.953},
+                {"text": "או...", "probability": 0.405},
+                {"text": "אה...", "probability": 0.973},
+            ],
+        }
+    )
+    assert [mark["text"] for mark in marks] == ["או..."]
+    assert marks[0]["probability"] == 0.405
+    assert marks[0]["occurrence"] == 0
+    repeated = asr_weak_tokens(
+        {
+            "text": "שאני לא לא יודע",
+            "asr_words": [
+                {"text": "שאני", "probability": 0.99},
+                {"text": "לא", "probability": 0.98},
+                {"text": "לא", "probability": 0.41},
+                {"text": "יודע", "probability": 0.97},
+            ],
+        }
+    )
+    assert repeated == [{"text": "לא", "probability": 0.41, "occurrence": 1}]
+    assert asr_weak_tokens(
+        {
+            "text": "בירוק.",
+            "asr_words": [{"text": "בירוק.", "probability": 0.884}],
+        }
+    ) == []
+
+    marked = attach_asr_weak_marks(
+        [
+            {
+                "text": "צריך להחליף שם",
+                "asr_words": [
+                    {"text": "צריך", "probability": 0.99},
+                    {"text": "להחליף", "probability": 0.41},
+                    {"text": "שם", "probability": 0.98},
+                ],
+            }
+        ],
+        use_model=False,
+        suggest_fn=lambda heard, _sentence: ["להחליק", "הכלב"] if "להחליף" in heard else [],
+    )
+    assert marked[0]["text"] == "צריך להחליף שם"
+    assert marked[0]["asr_weak"][0]["text"] == "להחליף"
+    assert marked[0]["asr_weak"][0]["alts"] == ["להחליק"]
+
+
+def test_saved_correction_keeps_remaining_asr_and_manual_rewrite():
+    original = [
+        {"text": "אני", "probability": 0.93},
+        {"text": "בודק", "probability": 0.81},
+        {"text": "את", "probability": 0.9},
+        {"text": "החור", "probability": 0.22},
+        {"text": "עכשיו", "probability": 0.88},
+    ]
+    partial = apply_edited_asr(
+        {
+            "text": "אני בודק את המחשב עכשיו",
+            "source": "correction",
+            "asr_confidence": 0.22,
+            "asr_confidence_mean": 0.75,
+            "asr_words": original,
+        }
+    )
+    assert partial["asr_manual"] is False
+    assert partial["asr_confidence"] == 0.81
+    assert [word["text"] for word in partial["asr_words"]] == [
+        "אני",
+        "בודק",
+        "את",
+        "החור",
+        "עכשיו",
+    ]
+
+    rewritten = apply_edited_asr(
+        {
+            "text": "נוסח אחר לגמרי כאן",
+            "source": "correction",
+            "asr_confidence": 0.22,
+            "asr_confidence_mean": 0.75,
+            "asr_words": original,
+        }
+    )
+    assert rewritten["asr_manual"] is True
+    assert rewritten["asr_confidence"] == 0.22
+
+
+def test_correction_save_updates_sentence_meters(tmp_path: Path, monkeypatch):
+    from server import corrections
+    from server.corrections import apply_correction
+
+    monkeypatch.setattr("server.voice_catalog.CATALOG_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.storage.STAGING_ROOT", tmp_path / "catalog")
+    monkeypatch.setattr("server.storage.get_call_storage_path", lambda call_id, path=None: "")
+    monkeypatch.setattr(corrections, "GOLD_ROOT", tmp_path / "gold")
+    monkeypatch.setattr(corrections, "ROOT", tmp_path)
+    monkeypatch.setattr(corrections, "_promote_lexicon", lambda after_text: None)
+    db = tmp_path / "test.db"
+    monkeypatch.setattr("server.db.DB_PATH", db)
+
+    call_id = "call-save-meters"
+    base = catalog_dir(call_id)
+    write_wav_pcm16(base / "agent.wav", b"\x00\x10" * 16000)
+    save_manifest(call_id, {"caller": "0500000000"})
+    save_segments(
+        call_id,
+        [
+            {
+                "speaker": "agent",
+                "text": "אני בודק את החור עכשיו",
+                "t0": 0.0,
+                "t1": 1.4,
+                "final": True,
+                "loose": [{"text": "החור", "alt": "לאחור"}],
+                "consistency": 0.31,
+                "asr_confidence": 0.22,
+                "asr_confidence_mean": 0.75,
+                "asr_words": [
+                    {"text": "אני", "probability": 0.93, "t0": 0.0, "t1": 0.2},
+                    {"text": "בודק", "probability": 0.81, "t0": 0.2, "t1": 0.5},
+                    {"text": "את", "probability": 0.9, "t0": 0.5, "t1": 0.6},
+                    {"text": "החור", "probability": 0.22, "t0": 0.6, "t1": 0.9},
+                    {"text": "עכשיו", "probability": 0.88, "t0": 0.9, "t1": 1.3},
+                ],
+            }
+        ],
+    )
+
+    partial = apply_correction(
+        call_id,
+        text="אני בודק את המחשב עכשיו",
+        speaker="agent",
+        t0=0.0,
+        t1=1.4,
+        path=db,
+    )
+    saved = partial["segments"][0]
+    assert saved["text"] == "אני בודק את המחשב עכשיו"
+    assert saved["consistency"] > 0.31
+    assert saved["asr_manual"] is False
+    assert saved["asr_confidence"] == 0.81
+
+    rewritten = apply_correction(
+        call_id,
+        text="נוסח אחר לגמרי כאן",
+        speaker="agent",
+        t0=0.0,
+        t1=1.4,
+        path=db,
+    )
+    rewritten_seg = rewritten["segments"][0]
+    assert rewritten_seg["text"] == "נוסח אחר לגמרי כאן"
+    assert rewritten_seg["asr_manual"] is True
+    assert rewritten_seg["consistency"] is not None

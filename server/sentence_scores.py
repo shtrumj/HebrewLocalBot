@@ -83,6 +83,29 @@ def asr_fields_from_words(words: Iterable[dict[str, Any]] | None) -> dict[str, A
     return {**stats, "asr_words": compact}
 
 
+def _word_midpoint(word: dict[str, Any]) -> float | None:
+    if word.get("t0") is None:
+        return None
+    start = float(word.get("t0") or 0.0)
+    end = float(word.get("t1") or start)
+    return (start + end) / 2.0
+
+
+def _word_near_window(
+    word: dict[str, Any],
+    t0: float | None,
+    t1: float | None,
+    *,
+    slack: float,
+) -> bool:
+    if t0 is None or t1 is None:
+        return True
+    mid = _word_midpoint(word)
+    if mid is None:
+        return True
+    return (float(t0) - slack) <= mid <= (float(t1) + slack)
+
+
 def slice_asr_words(
     words: Iterable[dict[str, Any]] | None,
     *,
@@ -98,11 +121,24 @@ def slice_asr_words(
         unused = list(compact)
         matched: list[dict[str, Any]] = []
         for key in chunk_keys:
+            near_index = None
+            far_index = None
             for index, word in enumerate(unused):
-                if keys_match(str(word.get("text") or ""), key):
-                    matched.append(word)
-                    unused.pop(index)
+                if not keys_match(str(word.get("text") or ""), key):
+                    continue
+                # A repeated short word from an earlier sentence must not win
+                # just because the spelling matches.
+                if _word_near_window(word, t0, t1, slack=1.6):
+                    near_index = index
                     break
+                if far_index is None:
+                    far_index = index
+            chosen = near_index if near_index is not None else None
+            if chosen is None and (t0 is None or t1 is None):
+                chosen = far_index
+            if chosen is None:
+                continue
+            matched.append(unused.pop(chosen))
         if matched:
             return matched
     timed = [word for word in compact if word.get("t0") is not None]
@@ -114,8 +150,8 @@ def slice_asr_words(
             if word.get("t0") is None:
                 kept.append(word)
                 continue
-            mid = (float(word.get("t0") or 0.0) + float(word.get("t1") or word.get("t0") or 0.0)) / 2.0
-            if lo <= mid <= hi:
+            mid = _word_midpoint(word)
+            if mid is not None and lo <= mid <= hi:
                 kept.append(word)
         if kept:
             return kept
@@ -136,6 +172,226 @@ def refresh_segment_asr(seg: dict[str, Any]) -> dict[str, Any]:
         if stats:
             copied.update(stats)
     return copied
+
+
+# The sentence meter is the weakest word. Mark that word once it is clearly
+# below the rest of the sentence, and offer a spelling suggestion when one fits.
+ASR_WEAK_CEILING = 0.85
+_ASR_SUGGEST_LIMIT = 8
+
+
+def asr_weak_tokens(seg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Words whose Whisper probability sets the sentence ASR meter."""
+    words = compact_asr_words(seg.get("asr_words"))
+    if not words:
+        return []
+    probs = [float(word.get("probability") or 0.0) for word in words]
+    floor = min(probs)
+    if floor >= ASR_WEAK_CEILING:
+        return []
+    others = [prob for prob in probs if prob > floor + 0.03]
+    if others and floor >= (sum(others) / len(others)) - 0.06:
+        return []
+    marks: list[dict[str, Any]] = []
+    tokens = str(seg.get("text") or "").split()
+    cursor = 0
+    key_counts: dict[str, int] = {}
+    for word in words:
+        probability = float(word.get("probability") or 0.0)
+        text = str(word.get("text") or "").strip()
+        key = alignment_key(text)
+        if not text or not key:
+            continue
+        found = None
+        for index in range(cursor, len(tokens)):
+            if alignment_key(tokens[index]) == key:
+                found = index
+                break
+        if found is None:
+            continue
+        occurrence = key_counts.get(key, 0)
+        key_counts[key] = occurrence + 1
+        cursor = found + 1
+        if probability > floor + 0.03 and probability >= 0.55:
+            continue
+        marks.append(
+            {
+                "text": tokens[found],
+                "probability": round(probability, 3),
+                "occurrence": occurrence,
+            }
+        )
+    return marks
+
+
+def _close_asr_suggestion(heard: str, candidate: str) -> bool:
+    """Keep a suggestion only when it is one letter away from the heard word."""
+    left = alignment_key(heard)
+    right = alignment_key(candidate)
+    if not left or not right or left == right:
+        return False
+    if abs(len(left) - len(right)) > 1:
+        return False
+    prev = list(range(len(right) + 1))
+    for i, ca in enumerate(left, start=1):
+        curr = [i]
+        for j, cb in enumerate(right, start=1):
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        prev = curr
+    return prev[-1] <= 1
+
+
+def _stored_weak_key(seg: dict[str, Any]) -> list[tuple[str, float]]:
+    stored = []
+    for mark in seg.get("asr_weak") or []:
+        if not isinstance(mark, dict):
+            continue
+        text = str(mark.get("text") or "").strip()
+        if not text:
+            continue
+        stored.append((text, round(float(mark.get("probability") or 0.0), 3)))
+    return stored
+
+
+def weak_marks_current(seg: dict[str, Any]) -> bool:
+    if int(seg.get("asr_weak_v") or 0) != 3:
+        return not asr_weak_tokens(seg) and not (seg.get("asr_weak") or [])
+    fresh = [
+        (mark["text"], mark["probability"], int(mark.get("occurrence") or 0))
+        for mark in asr_weak_tokens(seg)
+    ]
+    stored = []
+    for mark in seg.get("asr_weak") or []:
+        if not isinstance(mark, dict):
+            continue
+        text = str(mark.get("text") or "").strip()
+        if not text:
+            continue
+        stored.append(
+            (
+                text,
+                round(float(mark.get("probability") or 0.0), 3),
+                int(mark.get("occurrence") or 0),
+            )
+        )
+    return fresh == stored
+
+
+def attach_asr_weak_marks(
+    segments: list[dict[str, Any]],
+    *,
+    lexicon: Iterable[str] | None = None,
+    use_model: bool = True,
+    suggest_fn: Callable[..., list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Name the words that pull a sentence ASR meter down, with suggestions when they fit."""
+    from server.asr_enhance import _FUNCTION_WORDS, _call_candidates, _segment_context, suggest_heard_span
+
+    call_words = _call_candidates(segments)
+    suggestions_left = _ASR_SUGGEST_LIMIT
+    out: list[dict[str, Any]] = []
+    for index, seg in enumerate(segments or []):
+        copied = dict(seg)
+        marks = asr_weak_tokens(copied)
+        if not marks:
+            copied.pop("asr_weak", None)
+            copied["asr_weak_v"] = 3
+            out.append(copied)
+            continue
+        if weak_marks_current(copied):
+            out.append(copied)
+            continue
+        sentence, turn, call = _segment_context(segments, index)
+        loose_by_text = {}
+        for raw in copied.get("loose") or []:
+            if isinstance(raw, dict) and raw.get("text"):
+                loose_by_text[alignment_key(str(raw.get("text") or ""))] = raw
+        updated: list[dict[str, Any]] = []
+        for mark in marks:
+            stored = dict(mark)
+            heard = str(mark.get("text") or "")
+            letters = alignment_key(heard)
+            ranked: list[str] = []
+            loose = loose_by_text.get(letters) or {}
+            for choice in [loose.get("alt"), *(loose.get("alts") or [])]:
+                text = str(choice or "").strip()
+                if text and text not in ranked and alignment_key(text) != letters:
+                    ranked.append(text)
+            # Short function words and fillers are uncertain, but a spelling
+            # guess for them is usually noise. Longer content words can take
+            # a consonant-compatible suggestion.
+            if (
+                not ranked
+                and len(letters) >= 3
+                and letters not in _FUNCTION_WORDS
+                and suggestions_left > 0
+            ):
+                suggestions_left -= 1
+                if suggest_fn is not None:
+                    ranked = [str(item).strip() for item in (suggest_fn(heard, sentence) or []) if str(item).strip()]
+                else:
+                    ranked = suggest_heard_span(
+                        heard,
+                        sentence=sentence,
+                        turn=turn,
+                        call=call,
+                        lexicon=lexicon,
+                        call_words=call_words,
+                        use_model=False,
+                    )
+            ranked = [
+                item
+                for item in ranked
+                if alignment_key(item) not in _FUNCTION_WORDS and _close_asr_suggestion(heard, item)
+            ][:4]
+            if ranked:
+                stored["alt"] = ranked[0]
+                stored["alts"] = ranked
+            updated.append(stored)
+        copied["asr_weak"] = updated
+        copied["asr_weak_v"] = 3
+        out.append(copied)
+    return out
+
+
+def apply_edited_asr(seg: dict[str, Any]) -> dict[str, Any]:
+    """Score a saved correction from the original Whisper words that still match."""
+    copied = dict(seg)
+    words = compact_asr_words(seg.get("asr_words"))
+    if not words:
+        copied["asr_manual"] = bool(str(seg.get("text") or "").strip())
+        return copied
+    remaining = remaining_asr_confidence(
+        str(seg.get("text") or ""),
+        words,
+        original_confidence=(
+            float(seg["asr_confidence"]) if seg.get("asr_confidence") is not None else None
+        ),
+        original_mean=(
+            float(seg["asr_confidence_mean"])
+            if seg.get("asr_confidence_mean") is not None
+            else None
+        ),
+    )
+    copied["asr_words"] = words
+    copied["asr_manual"] = bool(remaining.get("asr_manual"))
+    if remaining.get("asr_confidence") is not None:
+        copied["asr_confidence"] = remaining["asr_confidence"]
+    if remaining.get("asr_confidence_mean") is not None:
+        copied["asr_confidence_mean"] = remaining["asr_confidence_mean"]
+    return copied
+
+
+def score_segments_after_correction(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    scored: list[dict[str, Any]] = []
+    for seg in segments or []:
+        if str(seg.get("source") or "") == "correction":
+            scored.append(apply_edited_asr(seg))
+        elif seg.get("asr_words"):
+            scored.append(refresh_segment_asr(seg))
+        else:
+            scored.append(dict(seg))
+    return scored
 
 
 def remaining_asr_confidence(
@@ -342,7 +598,31 @@ def ensure_sentence_scores(
         if filled != segments:
             segments = filled
             changed = True
-    if any(_segment_missing_consistency(seg) for seg in segments):
+    rescored: list[dict[str, Any]] = []
+    edited_changed = False
+    for seg in segments:
+        if str(seg.get("source") or "") != "correction":
+            rescored.append(seg)
+            continue
+        next_seg = apply_edited_asr(seg)
+        if (
+            next_seg.get("asr_confidence") != seg.get("asr_confidence")
+            or next_seg.get("asr_confidence_mean") != seg.get("asr_confidence_mean")
+            or bool(next_seg.get("asr_manual")) != bool(seg.get("asr_manual"))
+        ):
+            edited_changed = True
+        rescored.append(next_seg)
+    if edited_changed:
+        segments = rescored
+        changed = True
+    from server.asr_enhance import attach_dialogue_marks
+
+    before_loose = [seg.get("loose") for seg in segments]
+    segments = attach_dialogue_marks(segments)
+    dialogue_changed = [seg.get("loose") for seg in segments] != before_loose
+    if dialogue_changed:
+        changed = True
+    if dialogue_changed or any(_segment_missing_consistency(seg) for seg in segments):
         man = load_manifest(call_id) or {}
         phone = str(man.get("caller") or man.get("source_phone") or "").strip()
         lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
@@ -350,6 +630,16 @@ def ensure_sentence_scores(
             segments,
             lexicon=lexicon,
             score_fn=score_fn,
+            use_model=use_model,
+        )
+        changed = True
+    if any(not weak_marks_current(seg) for seg in segments):
+        man = load_manifest(call_id) or {}
+        phone = str(man.get("caller") or man.get("source_phone") or "").strip()
+        lexicon = list(dict.fromkeys([*domain_lexicon(), *crm_lexicon(phone)]))
+        segments = attach_asr_weak_marks(
+            segments,
+            lexicon=lexicon,
             use_model=use_model,
         )
         changed = True
