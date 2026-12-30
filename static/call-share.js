@@ -77,12 +77,16 @@ function buildTurns(segments) {
     ) {
       last.text = `${last.text} ${text}`.trim();
       last.t1 = seg.t1 ?? last.t1;
+      last.source_text = [last.source_text, seg.source_text].filter(Boolean).join(" ");
+      last.source_language = last.source_language || seg.source_language || "";
     } else {
       turns.push({
         speaker,
         text,
         t0: seg.t0,
         t1: seg.t1,
+        source_text: seg.source_text || "",
+        source_language: seg.source_language || "",
       });
     }
   }
@@ -244,7 +248,11 @@ async function loadShare() {
     bindCallPlayers(shareAudio);
 
     if (activeTurns.length) {
-      shareSpeakers.innerHTML = activeTurns
+      const translatedNote =
+        call.translated_from === "ru" || activeTurns.some((turn) => turn.source_language === "ru")
+          ? `<p class="translate-note">התמליל תורגם מרוסית לעברית.</p>`
+          : "";
+      shareSpeakers.innerHTML = translatedNote + activeTurns
         .map(
           (t, index) => `
         <article class="speaker-turn ${t.speaker}" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">

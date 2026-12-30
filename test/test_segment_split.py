@@ -70,6 +70,33 @@ def test_split_recomputes_asr_confidence_per_piece():
     assert weak and weak[0]["asr_confidence"] == 0.2
 
 
+def test_split_cuts_a_clause_that_is_still_longer_than_the_review_window():
+    text = (
+        "это не вы но и насколько я помню тогда когда вы приходили когда шарат Я приходил, "
+        "да, два дня."
+    )
+    words = []
+    cursor = 12.42
+    for token in text.split():
+        words.append({"text": token, "t0": cursor, "t1": cursor + 0.7, "probability": 0.9})
+        cursor += 0.85
+    pieces = split_long_segment(
+        {
+            "speaker": "agent",
+            "text": text,
+            "t0": 12.42,
+            "t1": cursor,
+            "asr_words": words,
+        }
+    )
+    assert len(pieces) > 2
+    assert all(
+        float(piece["t1"]) - float(piece["t0"]) <= 8.05 or len(piece["text"].split()) < 2
+        for piece in pieces
+    )
+    assert " ".join(piece["text"] for piece in pieces) == text
+
+
 def test_split_cuts_on_word_times_not_character_share():
     text = "יופי, זה סוג של תוכנה שבודקת לך. בעיקר איות וסגנון של מיילים. ו..."
     words = [

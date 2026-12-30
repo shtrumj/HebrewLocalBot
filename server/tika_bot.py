@@ -1,7 +1,9 @@
 """Full-duplex bridge to Tika for a live support ticket.
 
-Bot → Tika: hello, call.arrived, transcript.update / transcript.final, call.ended.
-Tika → bot: hello.ack, protocol.adjusted, ticket.opened (WebSocket).
+Bot → Tika: hello, call.arrived, transcript.update / transcript.final, call.ended,
+customers.search, contacts.list, contact.lookup, contact.create, contact.update.
+Tika → bot: hello.ack, protocol.adjusted, ticket.opened, contact.created,
+contact.updated (WebSocket or HEBREW_PBX_BOT_WEBHOOK_URL).
 
 A new answered inbound call (outside → desk) opens a pending Tika ticket
 (קריאה חדשה) and keeps תיאור הבעיה filled from the live transcript.
@@ -35,6 +37,13 @@ CAPABILITIES = [
     "call.ended",
     "protocol.adjust",
     "ticket.opened",
+    "customers.search",
+    "contacts.list",
+    "contact.lookup",
+    "contact.create",
+    "contact.update",
+    "contact.created",
+    "contact.updated",
 ]
 DEFAULT_SETTINGS = {
     "prefer_summary_for_issue": True,
@@ -257,6 +266,9 @@ class TikaBotBridge:
             if message.get("session_id"):
                 self.session_id = str(message.get("session_id"))
             return
+        if kind in {"contact.created", "contact.updated"}:
+            self._remember_contact(message)
+            return
         if kind != "ticket.opened":
             return
         token = str(message.get("call_uuid") or "").strip()
@@ -284,6 +296,33 @@ class TikaBotBridge:
             )
         except Exception:
             logger.debug("ticket.opened stored in memory only for %s", call_id, exc_info=True)
+
+    def _remember_contact(self, message: dict[str, Any]) -> None:
+        contact = message.get("contact") if isinstance(message.get("contact"), dict) else {}
+        phone = external_phone(str(contact.get("phone") or ""))
+        person = " ".join(
+            part
+            for part in (
+                str(contact.get("first_name") or "").strip(),
+                str(contact.get("last_name") or "").strip(),
+            )
+            if part
+        )
+        if not phone or not person:
+            return
+        try:
+            from server.crm import save_phone_identity
+
+            save_phone_identity(
+                phone,
+                {
+                    "name": person,
+                    "company": str(contact.get("customer_name") or "").strip(),
+                    "email": str(contact.get("email") or "").strip(),
+                },
+            )
+        except Exception:
+            logger.debug("tika contact event was not stored", exc_info=True)
 
     def ticket_for(self, call_uuid: str) -> dict[str, Any]:
         return dict(self._tickets.get((call_uuid or "").strip()) or {})
@@ -393,8 +432,24 @@ def notify_call_arrived(call: Any) -> None:
         logger.debug("tika call.arrived failed", exc_info=True)
 
 
+def _transcript_allowed(call_id: str) -> bool:
+    from server.sentence_scores import call_quality_for_call, consistency_allows_tika
+
+    quality = call_quality_for_call(call_id)
+    allowed = consistency_allows_tika(quality.get("consistency"))
+    if not allowed:
+        logger.info(
+            "tika transcript skipped for %s: consistency %.2f",
+            call_id,
+            float(quality["consistency"]),
+        )
+    return allowed
+
+
 def notify_transcript(call_id: str, text: str, *, final: bool = False) -> None:
     try:
+        if final and not _transcript_allowed(call_id):
+            return
         bot_bridge.transcript(
             call_uuid=_share_uuid(call_id),
             transcript=text,
@@ -406,6 +461,8 @@ def notify_transcript(call_id: str, text: str, *, final: bool = False) -> None:
 
 def notify_call_ended(call_id: str, transcript: str = "") -> None:
     try:
+        if transcript and not _transcript_allowed(call_id):
+            transcript = ""
         bot_bridge.call_ended(call_uuid=_share_uuid(call_id), transcript=transcript)
     except Exception:
         logger.debug("tika call.ended failed", exc_info=True)

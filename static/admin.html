@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/admin.css?v=70" />
+    <link rel="stylesheet" href="/static/admin.css?v=74" />
   </head>
   <body>
     <div class="atmosphere" aria-hidden="true"></div>
@@ -361,6 +361,7 @@
             <button id="trainEvalBtn" class="ghost-btn admin-write" type="button" aria-pressed="false">לבדיקה אחרי אימון</button>
             <button id="goldStandardBtn" class="ghost-btn admin-write" type="button" aria-pressed="false" title="התמלול המתוקן נשמר. אימון חדש לא ידרוס אותו ויימדד מולו.">סמן כתקן זהב</button>
             <button id="tikaContactBtn" class="ghost-btn admin-write" type="button" title="שאילתת איש קשר בטיקה לפי מספר הטלפון">איש קשר מטיקה</button>
+            <button id="saveContactBtn" class="ghost-btn admin-write" type="button" title="הצע ושמור איש קשר מהשיחה">שמור איש קשר</button>
             <button id="retranscribeBtn" class="ghost-btn admin-write" type="button">תמלל מחדש</button>
             <button value="cancel" class="ghost-btn" type="submit">סגור</button>
           </div>
@@ -368,6 +369,33 @@
         <p id="callDetailRetranscribeStatus" class="call-dialog-meta" aria-live="polite"></p>
         <pre id="callDetailSummary" class="call-summary" dir="auto" hidden></pre>
         <div id="callDetailTika" class="call-tika" hidden aria-label="Tika tickets"></div>
+        <div id="callContactSuggest" class="call-contact-suggest" hidden aria-label="הצעת איש קשר">
+          <p class="call-contact-lead" id="callContactLead">הצעת איש קשר מהשיחה</p>
+          <div class="call-contact-grid">
+            <label for="callContactName">שם
+              <input id="callContactName" name="name" type="text" autocomplete="name" />
+            </label>
+            <label for="callContactCompany">חברה
+              <input id="callContactCompany" name="company" type="text" autocomplete="organization" />
+            </label>
+            <label for="callContactCustomer">לקוח
+              <input id="callContactCustomer" name="customer" type="text" />
+            </label>
+            <label id="callContactTikaCustomerLabel" for="callContactTikaCustomer" hidden>לקוח בטיקה
+              <select id="callContactTikaCustomer"></select>
+            </label>
+            <label for="callContactPhone">טלפון
+              <input id="callContactPhone" name="phone" type="tel" dir="ltr" autocomplete="tel" />
+            </label>
+          </div>
+          <label class="call-contact-notes" for="callContactNotes">הערה
+            <input id="callContactNotes" name="notes" type="text" />
+          </label>
+          <div class="call-contact-actions">
+            <button id="callContactSaveBtn" class="primary-btn" type="button">שמור איש קשר</button>
+            <p id="callContactStatus" class="call-dialog-meta" aria-live="polite"></p>
+          </div>
+        </div>
         <div id="shareLinkRow" class="share-link-row" hidden>
           <a id="shareLink" href="" target="_blank" rel="noopener"></a>
           <button id="copyShareBtn" class="ghost-btn share-copy" type="button" aria-label="העתק קישור">העתק</button>
@@ -441,7 +469,7 @@
       </div>
     </dialog>
 
-    <script src="/static/admin.js?v=111" type="module"></script>
+    <script src="/static/admin.js?v=119" type="module"></script>
     <script src="/static/system-status.js?v=1" type="module"></script>
   </body>
 </html>

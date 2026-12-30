@@ -109,6 +109,36 @@ def test_live_ticket_is_opened_and_transcribed(monkeypatch):
     assert final["body"]["type"] == "transcript.final"
     assert ended["body"]["type"] == "call.ended"
     assert "api_key=contacts-query-key" in bot_ws_url()
+    assert "contact.create" in hello["body"]["capabilities"]
+    assert "contact.update" in hello["body"]["capabilities"]
+
+
+def test_contact_created_is_stored_locally(monkeypatch):
+    stored = {}
+
+    def fake_save(phone, identity, path=None):
+        stored["phone"] = phone
+        stored["identity"] = identity
+        return {"id": "c1"}
+
+    monkeypatch.setattr("server.crm.save_phone_identity", fake_save)
+    bridge = TikaBotBridge()
+    bridge.handle_message(
+        {
+            "type": "contact.created",
+            "source": "tika",
+            "contact": {
+                "id": 21,
+                "customer_name": "הועדה הראל",
+                "first_name": "אלינה",
+                "last_name": "",
+                "phone": "0546689544",
+            },
+        }
+    )
+    assert stored["phone"] == "0546689544"
+    assert stored["identity"]["name"] == "אלינה"
+    assert stored["identity"]["company"] == "הועדה הראל"
 
 
 def test_ticket_opened_is_remembered(monkeypatch):

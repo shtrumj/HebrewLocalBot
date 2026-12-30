@@ -254,6 +254,8 @@ def public_call_payload(call_id: str, path: Path | None = None) -> Optional[dict
         "text": text,
         "transcript": text,
         "audio": audio,
+        "translated_from": man.get("translated_from") or "",
+        "source_language": man.get("source_language") or "",
         "share_path": f"/calls/{share_uuid}",
         "share_url": f"{public_base_url()}/calls/{share_uuid}",
         "display_timezone": get_setting("display_timezone", "Asia/Jerusalem"),

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from server.asr_enhance import sentence_consistency
 from server.sentence_scores import (
     apply_edited_asr,
@@ -7,6 +9,8 @@ from server.sentence_scores import (
     asr_weak_tokens,
     attach_asr_weak_marks,
     backfill_asr_confidence,
+    call_quality_scores,
+    consistency_allows_tika,
     ensure_sentence_scores,
     remaining_asr_confidence,
     score_draft_sentence,
@@ -386,3 +390,22 @@ def test_correction_save_updates_sentence_meters(tmp_path: Path, monkeypatch):
     assert rewritten_seg["text"] == "נוסח אחר לגמרי כאן"
     assert rewritten_seg["asr_manual"] is True
     assert rewritten_seg["consistency"] is not None
+
+
+def test_call_quality_scores_average_consistency_and_asr():
+    scores = call_quality_scores(
+        [
+            {"text": "שלום", "consistency": 0.8, "asr_confidence": 0.9},
+            {"text": "מה נשמע", "consistency": 0.4, "asr_confidence": 0.5},
+            {"text": "  "},
+        ]
+    )
+    assert scores["consistency"] == pytest.approx(0.6)
+    assert scores["asr_confidence"] == pytest.approx(0.7)
+    assert scores["scored_sentences"] == 2
+
+
+def test_tika_is_blocked_below_the_consistency_floor():
+    assert consistency_allows_tika(0.59) is False
+    assert consistency_allows_tika(0.60) is True
+    assert consistency_allows_tika(None) is True

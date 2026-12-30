@@ -318,7 +318,19 @@ def split_long_segment(seg: dict[str, Any]) -> list[dict[str, Any]]:
         from server.sentence_scores import refresh_segment_asr
 
         pieces[-1] = refresh_segment_asr(pieces[-1])
-    return pieces
+    # A clause can be short in characters and still run past the review window,
+    # because the first cut shares time by length of the parent sentence.
+    refined: list[dict[str, Any]] = []
+    for piece in pieces:
+        piece_text = " ".join(str(piece.get("text") or "").split())
+        piece_dur = float(piece.get("t1") or 0.0) - float(piece.get("t0") or 0.0)
+        if piece_text != text and (
+            piece_dur > LONG_SEGMENT_SECONDS or len(piece_text) > LONG_SEGMENT_CHARS
+        ):
+            refined.extend(split_long_segment(piece))
+        else:
+            refined.append(piece)
+    return refined
 
 
 def cover_segment_windows(segments: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

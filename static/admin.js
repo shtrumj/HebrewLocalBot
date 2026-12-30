@@ -163,6 +163,19 @@ const trainEvalBtn = document.getElementById("trainEvalBtn");
 const goldStandardBtn = document.getElementById("goldStandardBtn");
 const compareElevenBtn = document.getElementById("compareElevenBtn");
 const tikaContactBtn = document.getElementById("tikaContactBtn");
+const saveContactBtn = document.getElementById("saveContactBtn");
+const contactSuggestBox = document.getElementById("callContactSuggest");
+const contactSuggestLead = document.getElementById("callContactLead");
+const contactNameInput = document.getElementById("callContactName");
+const contactCompanyInput = document.getElementById("callContactCompany");
+const contactCustomerInput = document.getElementById("callContactCustomer");
+const contactTikaCustomerLabel = document.getElementById("callContactTikaCustomerLabel");
+const contactTikaCustomer = document.getElementById("callContactTikaCustomer");
+const contactPhoneInput = document.getElementById("callContactPhone");
+const contactNotesInput = document.getElementById("callContactNotes");
+const contactSaveBtn = document.getElementById("callContactSaveBtn");
+const contactSuggestStatus = document.getElementById("callContactStatus");
+let contactSuggestToken = 0;
 const exportTranscriptBtn = document.getElementById("exportTranscriptBtn");
 const shareCallBtn = document.getElementById("shareCallBtn");
 const speakerFocusBtn = document.getElementById("speakerFocusBtn");
@@ -581,7 +594,7 @@ function looksLikeAsrGarbageName(name) {
   if (n.includes("לא מזוהה")) return true;
   if (n.split(/\s+/).length > 4) return true;
   // Common ASR garble from line prompts / bad speaker ID (not a CRM contact).
-  if (/מחובר|מחוברת|אצטטל|ממוכשב|נתכם/.test(n)) return true;
+  if (/מחובר|מחוברת|אצטטל|ממוכשב|נתכם|אכתב|לא זוכר/.test(n)) return true;
   return false;
 }
 
@@ -629,7 +642,7 @@ function resolveCallTitle(call, fallbackId) {
 
 function alignScoreToken(text) {
   return String(text || "")
-    .replace(/[^\u0590-\u05FF0-9A-Za-z]+/g, "")
+    .replace(/[^\u0590-\u05FF\u0400-\u04FF0-9A-Za-z]+/g, "")
     .toLowerCase();
 }
 
@@ -652,6 +665,7 @@ function scoreTokensMatch(left, right) {
 }
 
 function scoreNumber(value) {
+  if (value == null || value === "") return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
 }
@@ -840,7 +854,7 @@ function paintTurnMeters(article, turn) {
   article.classList.toggle("is-weak", turnIsWeak(turn));
 }
 
-function renderCallDetail(call, callId) {
+function renderCallDetail(call, callId, options = {}) {
   call.speaker_names = speakerNamesFromCall(call);
   applyExtensionSpeakerNames(call);
   const id = call.call_id || call.id || callId;
@@ -854,6 +868,9 @@ function renderCallDetail(call, callId) {
     call.status || "",
     call.vibe_label || "",
     (call.speakers || []).map((s) => speakerLabel(s, call.speaker_names)).join(" · "),
+    call.consistency != null ? `קונסיסטנטיות ${Math.round(Number(call.consistency) * 100)}%` : "",
+    call.asr_confidence != null ? `ודאות ASR ${Math.round(Number(call.asr_confidence) * 100)}%` : "",
+    call.tika_blocked ? "טיקה לא קיבלה את השיחה כי הקונסיסטנטיות נמוכה" : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -906,6 +923,14 @@ function renderCallDetail(call, callId) {
       ? `שאילתת איש קשר בטיקה לפי ${phone}`
       : "אין מספר חיצוני לשאילתה";
   }
+  if (saveContactBtn) {
+    const phone = externalPhone(call);
+    saveContactBtn.disabled = !phone;
+    saveContactBtn.title = phone
+      ? "הצע ושמור איש קשר מהשיחה"
+      : "אין מספר חיצוני לשמירה";
+  }
+  if (options.reloadContact !== false) loadContactSuggestion(id);
   if (exportTranscriptBtn) {
     exportTranscriptBtn.disabled = !hasTranscript;
     exportTranscriptBtn.title = hasTranscript
@@ -962,6 +987,8 @@ function renderCallDetail(call, callId) {
           last.loose = loose;
           last.asr_weak = asrWeak;
           last.reviewedText = reviewedText;
+          last.source_text = seg.source_text || "";
+          last.source_language = seg.source_language || "";
           mergeTurnScores(last, scores, { replace: true });
         } else if (isFinal && last.final) {
           last.text = `${last.text} ${text}`.trim();
@@ -969,6 +996,8 @@ function renderCallDetail(call, callId) {
           last.loose = mergeLoose(last.loose, loose);
           last.asr_weak = mergeAsrWeak(last.asr_weak, asrWeak);
           last.reviewedText = [last.reviewedText, reviewedText].filter(Boolean).join(" ");
+          last.source_text = [last.source_text, seg.source_text].filter(Boolean).join(" ");
+          last.source_language = last.source_language || seg.source_language || "";
           mergeTurnScores(last, scores);
         } else if (isFinal && !last.final) {
           last.text = text;
@@ -977,12 +1006,14 @@ function renderCallDetail(call, callId) {
           last.loose = loose;
           last.asr_weak = asrWeak;
           last.reviewedText = reviewedText;
+          last.source_text = seg.source_text || "";
+          last.source_language = seg.source_language || "";
           mergeTurnScores(last, scores, { replace: true });
         } else {
-          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, ...scores });
+          turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, source_text: seg.source_text || "", source_language: seg.source_language || "", ...scores });
         }
       } else {
-        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, ...scores });
+        turns.push({ speaker, text, t0: seg.t0, t1: seg.t1, final: isFinal, loose, asr_weak: asrWeak, reviewedText, source_text: seg.source_text || "", source_language: seg.source_language || "", ...scores });
       }
     }
     for (const turn of turns) {
@@ -1012,9 +1043,13 @@ function renderCallDetail(call, callId) {
         return leftScore - rightScore;
       });
     }
-    callDetailSpeakers.innerHTML = order
+    const translatedNote = shownTurns.some((turn) => turn.source_language === "ru")
+      ? `<p class="translate-note">התמליל תורגם מרוסית לעברית.</p>`
+      : "";
+    callDetailSpeakers.innerHTML = translatedNote + order
       .map((index) => {
         const t = shownTurns[index];
+        const source = "";
         return `
         <article class="speaker-turn ${t.speaker}${turnIsWeak(t) ? " is-weak" : ""}" tabindex="-1" data-turn-index="${index}" data-t0="${t.t0 ?? ""}" data-t1="${t.t1 ?? ""}">
           <div class="who-row">
@@ -1027,6 +1062,7 @@ function renderCallDetail(call, callId) {
           </div>
           ${turnSeekMarkup(t)}
           <p dir="auto">${highlightAsrWeak(highlightLoose(t.text, t.loose, escapeHtml, { approve: true }), t.asr_weak, escapeHtml, { approve: true })}</p>
+          ${source}
           ${sentenceMetersMarkup(t)}
         </article>`;
       })
@@ -2004,7 +2040,7 @@ async function openCallDetail(callId) {
     if (liveRes.ok) call = await liveRes.json();
     // An ended call stays in memory with the single live channel. The saved
     // catalog is the copy that has both speakers.
-    if (!call || call.status === "ended" || call.status === "error") {
+    if (!call || !call.status || call.status === "ended" || call.status === "error") {
       const storedRes = await apiFetch(
         `/api/admin/calls/${encodeURIComponent(callId)}`
       );
@@ -2723,6 +2759,17 @@ function isDayGroupOpen(dayKey, saved) {
   return dayKey === todayDayKey();
 }
 
+function callScoreBadges(call) {
+  const consistency = scoreNumber(call?.consistency);
+  const asr = scoreNumber(call?.asr_confidence);
+  const badge = (label, score) => {
+    const pct = score == null ? "—" : `${Math.round(score * 100)}%`;
+    const level = meterLevel(score);
+    return `<span class="badge call-score is-${level}" title="${escapeHtml(`${label} ${pct}`)}">${escapeHtml(label)} ${pct}</span>`;
+  };
+  return `${badge("קונסיסטנטיות", consistency)}${badge("ודאות ASR", asr)}`;
+}
+
 function callListPreview(c) {
   const summary = String(c.summary || "").trim();
   const isAuto =
@@ -2768,6 +2815,7 @@ function renderCallCard(c) {
         <span>${escapeHtml(extensionLabel(c))}</span>
         <span class="badge ${vibeBadge(c.vibe_label)}">${escapeHtml(c.vibe_label || "ניטרלי")}</span>
         ${preview.badge}
+        ${callScoreBadges(c)}
       </div>
       <h3>${escapeHtml(preview.title)}</h3>
       ${preview.body}
@@ -4825,6 +4873,200 @@ document.getElementById("summarizeAllBtn")?.addEventListener("click", async () =
   startSummarizeAllPolling();
 });
 
+function hideContactSuggestion() {
+  if (contactSuggestBox) contactSuggestBox.hidden = true;
+  if (contactSuggestStatus) contactSuggestStatus.textContent = "";
+}
+
+function fillContactSuggestion(payload) {
+  if (!contactSuggestBox) return;
+  const needed = Boolean(payload?.needed);
+  contactSuggestBox.hidden = !needed && !payload?.name && !payload?.company;
+  if (contactSuggestLead) {
+    const bits = [];
+    if (payload?.current_name) bits.push(`עכשיו: ${payload.current_name}`);
+    if (payload?.tika_found) bits.push("נמצא בטיקה");
+    else if (payload?.phone) bits.push("טיקה לא מזהה את המספר");
+    bits.push(payload?.tika_writable ? "אפשר ליצור את איש הקשר בטיקה" : "טיקה מאפשרת שאילתה לפי טלפון");
+    contactSuggestLead.textContent = bits.join(" · ");
+  }
+  if (contactNameInput) contactNameInput.value = payload?.name || "";
+  if (contactCompanyInput) contactCompanyInput.value = payload?.company || "";
+  if (contactCustomerInput) contactCustomerInput.value = payload?.customer || "";
+  if (contactPhoneInput) contactPhoneInput.value = payload?.phone || "";
+  if (contactNotesInput) contactNotesInput.value = payload?.notes || "";
+  fillTikaCustomers(payload?.tika_customers || [], payload?.tika_customer_id);
+  if (contactSuggestStatus) {
+    contactSuggestStatus.textContent = needed
+      ? "בדקו את הפרטים ואשרו שמירה. הרשומה המקומית מתעדכנת, ואם נבחר לקוח בטיקה גם איש הקשר שם."
+      : "";
+  }
+}
+
+function tikaCustomerLabel(row) {
+  return [row?.hebrew_name, row?.name, row?.english_name]
+    .map((part) => String(part || "").trim())
+    .filter(Boolean)
+    .filter((part, index, all) => all.indexOf(part) === index)
+    .join(" · ");
+}
+
+function fillTikaCustomers(rows, selectedId) {
+  if (!contactTikaCustomer || !contactTikaCustomerLabel) return;
+  const customers = Array.isArray(rows) ? rows : [];
+  contactTikaCustomer.innerHTML = "";
+  if (!customers.length) {
+    contactTikaCustomerLabel.hidden = true;
+    return;
+  }
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = customers.length > 1 ? "בחרו לקוח בטיקה" : "";
+  if (customers.length > 1) contactTikaCustomer.append(blank);
+  customers.forEach((row) => {
+    const option = document.createElement("option");
+    option.value = String(row.id ?? "");
+    option.textContent = tikaCustomerLabel(row) || String(row.id ?? "");
+    contactTikaCustomer.append(option);
+  });
+  const wanted = selectedId != null ? String(selectedId) : customers.length === 1 ? String(customers[0].id ?? "") : "";
+  if (wanted) contactTikaCustomer.value = wanted;
+  contactTikaCustomerLabel.hidden = false;
+}
+
+async function loadContactSuggestion(callId) {
+  if (!callId || !contactSuggestBox) return;
+  const token = ++contactSuggestToken;
+  contactSuggestBox.hidden = false;
+  if (contactSuggestLead) contactSuggestLead.textContent = "מחלץ איש קשר מהשיחה…";
+  if (contactSuggestStatus) contactSuggestStatus.textContent = "";
+  try {
+    const res = await apiFetch(
+      `/api/calls/${encodeURIComponent(callId)}/contact-suggestion`
+    );
+    const detail = await res.text();
+    if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
+    if (token !== contactSuggestToken || activeCallDetailId !== callId) return;
+    fillContactSuggestion(JSON.parse(detail));
+  } catch (err) {
+    if (token !== contactSuggestToken) return;
+    if (contactSuggestLead) {
+      contactSuggestLead.textContent =
+        err?.message?.slice?.(0, 180) || "לא ניתן לחלץ איש קשר מהשיחה.";
+    }
+  }
+}
+
+async function saveSuggestedContact() {
+  if (!activeCallDetailId) return;
+  const name = String(contactNameInput?.value || "").trim();
+  const phone = String(contactPhoneInput?.value || "").trim();
+  if (!name && !phone) {
+    if (contactSuggestStatus) contactSuggestStatus.textContent = "צריך שם או טלפון.";
+    return;
+  }
+  if (contactSaveBtn) contactSaveBtn.disabled = true;
+  if (saveContactBtn) saveContactBtn.disabled = true;
+  if (contactSuggestStatus) contactSuggestStatus.textContent = "שומר איש קשר…";
+  try {
+    const res = await apiFetch(
+      `/api/calls/${encodeURIComponent(activeCallDetailId)}/contact`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          company: String(contactCompanyInput?.value || "").trim(),
+          customer: String(contactCustomerInput?.value || "").trim(),
+          phone,
+          notes: String(contactNotesInput?.value || "").trim(),
+          tika_customer_id: contactTikaCustomer?.value
+            ? Number(contactTikaCustomer.value)
+            : null,
+        }),
+      }
+    );
+    const detail = await res.text();
+    if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
+    const payload = JSON.parse(detail);
+    const stored = payload.call && typeof payload.call === "object" ? payload.call : null;
+    if (stored && activeCallDetail) {
+      const segments = Array.isArray(stored.segments) ? stored.segments : [];
+      renderCallDetail(
+        {
+          ...activeCallDetail,
+          ...stored,
+          segments: segments.length ? segments : activeCallDetail.segments || [],
+        },
+        activeCallDetailId,
+        { reloadContact: false }
+      );
+      const card = callsResults?.querySelector(
+        `[data-call-id="${CSS.escape(activeCallDetailId)}"]`
+      );
+      if (card) {
+        card.outerHTML = renderCallCard({
+          ...activeCallDetail,
+          ...stored,
+          consistency: stored.consistency ?? activeCallDetail.consistency,
+          asr_confidence: stored.asr_confidence ?? activeCallDetail.asr_confidence,
+        });
+      }
+    }
+    const who = [payload.customer?.name, payload.customer?.company]
+      .map((part) => String(part || "").trim())
+      .filter(Boolean)
+      .join(" · ");
+    const tika = payload.tika || {};
+    const tikaNote =
+      tika.action === "created"
+        ? "נוצר איש קשר בטיקה."
+        : tika.action === "updated"
+          ? "איש הקשר בטיקה עודכן."
+          : tika.action === "linked"
+            ? "טיקה קישרה את המספר."
+            : tika.reason === "needs_customer"
+              ? "נשמר מקומית. בחרו לקוח בטיקה כדי ליצור שם את איש הקשר."
+              : tika.reason === "no_customer"
+                ? "נשמר מקומית. אין בטיקה לקוח בשם הזה."
+                : "נשמר מקומית. טיקה לא עודכנה.";
+    if (tika.reason === "needs_customer") fillTikaCustomers(tika.customers || []);
+    if (contactSuggestStatus) {
+      contactSuggestStatus.textContent = who ? `נשמר: ${who}. ${tikaNote}` : tikaNote;
+    }
+    if (callDetailRetranscribeStatus) {
+      callDetailRetranscribeStatus.textContent = who
+        ? `איש הקשר נשמר: ${who}`
+        : "איש הקשר נשמר.";
+    }
+  } catch (err) {
+    if (contactSuggestStatus) {
+      contactSuggestStatus.textContent =
+        err?.message?.slice?.(0, 180) || "שמירת איש הקשר נכשלה.";
+    }
+  } finally {
+    if (contactSaveBtn) contactSaveBtn.disabled = false;
+    if (saveContactBtn && activeCallDetail) {
+      saveContactBtn.disabled = !externalPhone(activeCallDetail);
+    }
+  }
+}
+
+saveContactBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (contactSuggestBox) {
+    contactSuggestBox.hidden = false;
+    contactNameInput?.focus();
+  }
+});
+
+contactSaveBtn?.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  saveSuggestedContact();
+});
+
 tikaContactBtn?.addEventListener("click", async (ev) => {
   ev.preventDefault();
   ev.stopPropagation();
@@ -4855,7 +5097,14 @@ tikaContactBtn?.addEventListener("click", async (ev) => {
       const card = callsResults?.querySelector(
         `[data-call-id="${CSS.escape(activeCallDetailId)}"]`
       );
-      if (card) card.outerHTML = renderCallCard(stored);
+      if (card) {
+        card.outerHTML = renderCallCard({
+          ...activeCallDetail,
+          ...stored,
+          consistency: stored.consistency ?? activeCallDetail.consistency,
+          asr_confidence: stored.asr_confidence ?? activeCallDetail.asr_confidence,
+        });
+      }
     }
     if (callDetailRetranscribeStatus) {
       if (payload.ok) {

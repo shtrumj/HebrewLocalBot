@@ -236,6 +236,12 @@ Set `ANTHROPIC_API_KEY`. Without it, the app uses a simple local fallback.
 
 ---
 
+## Tika
+
+The PBX talks to Tika with `TIKA_API_CONTACTS_QUERY` in the `X-API-Key` header. The key can look up, create, and update contacts, search customers, push call summaries and reminders, and use the duplex call channel. The endpoint list and payloads are in [docs/tika-api.md](docs/tika-api.md).
+
+---
+
 ## License notes
 
 - This app code: project-local  

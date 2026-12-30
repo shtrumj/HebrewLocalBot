@@ -1,7 +1,9 @@
-"""Look up a caller in the Tika CRM by full phone number.
+"""Tika customer-contact directory and call sync.
 
-The contacts endpoint accepts only TIKA_API_CONTACTS_QUERY in the X-API-Key
-header. A short extension is not a phone and is never sent.
+The same TIKA_API_CONTACTS_QUERY key is sent only in the X-API-Key header.
+It can look up, read, create, and update contacts, search customers, push
+call summaries and reminders, and use the duplex call channel. A short
+extension is not a phone and is never sent.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from server.config import load_dotenv
 from server.crm import normalize_phone
@@ -56,6 +59,223 @@ def summaries_api_url() -> str:
 def reminders_api_url() -> str:
     load_dotenv()
     return (os.getenv("TIKA_REMINDERS_URL") or DEFAULT_REMINDERS_URL).strip()
+
+
+def tika_origin() -> str:
+    parsed = urlparse(contacts_api_url())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return "https://tika.trot.co.il"
+
+
+def tika_request(
+    method: str,
+    path: str,
+    *,
+    params: Optional[dict[str, Any]] = None,
+    body: Optional[dict[str, Any]] = None,
+    timeout: float = 12,
+) -> tuple[int, Any]:
+    """Call a Tika path. The API key stays in the header, never in the URL."""
+    key = contacts_api_key()
+    if not key:
+        return 0, None
+    query = {
+        str(name): value
+        for name, value in (params or {}).items()
+        if value not in (None, "")
+    }
+    url = tika_origin() + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = None
+    headers = {"X-API-Key": key, "Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+            code = int(getattr(response, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"detail": raw[:240]}
+        logger.warning("tika %s %s HTTP %s", method, path, exc.code)
+        return int(exc.code), parsed
+    except Exception:
+        logger.warning("tika %s %s failed", method, path, exc_info=True)
+        return 0, None
+    if not raw:
+        return code, {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return code, None
+    return code, parsed
+
+
+def fetch_permissions() -> dict[str, Any]:
+    code, data = tika_request("GET", "/api/contacts/permissions")
+    permissions = []
+    channel: dict[str, Any] = {}
+    if code == 200 and isinstance(data, dict):
+        permissions = [str(item) for item in (data.get("permissions") or [])]
+        channel = data.get("channel") if isinstance(data.get("channel"), dict) else {}
+    return {
+        "ok": code == 200,
+        "permissions": permissions,
+        "writable": "contacts.create" in permissions,
+        "channel": channel,
+    }
+
+
+def search_customers(query: str) -> Optional[list[dict[str, Any]]]:
+    text = _clean(query)
+    if len(text) < 2:
+        return []
+    code, data = tika_request("GET", "/api/contacts/customers", params={"q": text})
+    if code != 200 or not isinstance(data, dict):
+        return None
+    rows = data.get("customers")
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def customer_choices(*queries: str) -> list[dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for query in queries:
+        rows = search_customers(query)
+        if not rows:
+            continue
+        for row in rows:
+            key = str(row.get("id") or "")
+            if key:
+                found[key] = row
+    return list(found.values())
+
+
+def create_contact(payload: dict[str, Any]) -> tuple[int, Any]:
+    return tika_request("POST", "/api/contacts", body=payload)
+
+
+def update_contact(contact_id: Any, payload: dict[str, Any]) -> tuple[int, Any]:
+    return tika_request("PATCH", f"/api/contacts/{contact_id}", body=payload)
+
+
+def _contact_notes(company: str, notes: str) -> str:
+    org = _clean(company)
+    text = _clean(notes)
+    if org and org not in text:
+        return f"{org} · {text}" if text else org
+    return text
+
+
+def push_contact(
+    *,
+    name: str,
+    phone: str,
+    customer_id: Any = None,
+    customer_name: str = "",
+    company: str = "",
+    notes: str = "",
+    call_uuid: str = "",
+) -> dict[str, Any]:
+    """Create or update the Tika contact that owns this phone."""
+    number = external_phone(phone)
+    if not number:
+        return {"ok": False, "reason": "no_phone", "writable": False}
+    permissions = fetch_permissions()
+    allowed = set(permissions.get("permissions") or [])
+    if "contacts.create" not in allowed and "contacts.update" not in allowed:
+        return {"ok": False, "reason": "not_writable", "writable": False}
+    payload: dict[str, Any] = {
+        "name": _clean(name),
+        "phone": number,
+        "notes": _contact_notes(company, notes),
+    }
+    token = _clean(call_uuid)
+    if token:
+        payload["call_uuid"] = token
+    matches = lookup_matches(number, refresh=True)
+    if matches is None:
+        matches = []
+    chosen = None
+    if customer_id not in (None, ""):
+        for match in matches:
+            if str(match.get("customer_id") or "") == str(customer_id) and match.get("id"):
+                chosen = match
+                break
+    if chosen is None and len(matches) == 1 and matches[0].get("id"):
+        chosen = matches[0]
+    if chosen is not None and "contacts.update" in allowed:
+        code, data = update_contact(chosen["id"], payload)
+        contact = data.get("contact") if isinstance(data, dict) else None
+        if code == 200 and isinstance(contact, dict):
+            lookup_matches(number, refresh=True)
+            return {
+                "ok": True,
+                "action": "updated",
+                "created": False,
+                "reason": "",
+                "status": code,
+                "writable": True,
+                "contact": contact,
+                "customer_id": contact.get("customer_id") or chosen.get("customer_id"),
+            }
+        if code not in {404, 0}:
+            return {
+                "ok": False,
+                "action": "updated",
+                "created": False,
+                "reason": "tika_failed",
+                "status": code,
+                "writable": True,
+                "contact": {},
+            }
+    resolved = customer_id
+    choices = customer_choices(customer_name, company)
+    if resolved in (None, ""):
+        if len(choices) == 1:
+            resolved = choices[0].get("id")
+        elif len(choices) > 1:
+            return {
+                "ok": False,
+                "reason": "needs_customer",
+                "writable": True,
+                "customers": choices,
+            }
+        else:
+            return {"ok": False, "reason": "no_customer", "writable": True, "customers": []}
+    if "contacts.create" not in allowed:
+        return {"ok": False, "reason": "not_writable", "writable": False}
+    create_body = {**payload, "customer_id": int(resolved)}
+    code, data = create_contact(create_body)
+    contact = data.get("contact") if isinstance(data, dict) else None
+    if code == 409:
+        return {
+            "ok": False,
+            "reason": "needs_customer",
+            "writable": True,
+            "status": code,
+            "customers": choices,
+        }
+    created = bool(data.get("created")) if isinstance(data, dict) else False
+    if code == 200 and isinstance(contact, dict):
+        lookup_matches(number, refresh=True)
+    return {
+        "ok": code == 200 and isinstance(contact, dict),
+        "action": "created" if created else "updated",
+        "created": created,
+        "reason": "" if code == 200 else "tika_failed",
+        "status": code,
+        "writable": True,
+        "contact": contact or {},
+        "customer_id": (contact or {}).get("customer_id") or resolved,
+        "customers": choices,
+    }
 
 
 def identity_from_matches(matches: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -680,6 +900,21 @@ def push_summary_for_call(
     row = get_call(call_id, path=path)
     if not row:
         return None
+    from server.sentence_scores import call_quality_for_call, consistency_allows_tika
+
+    quality = call_quality_for_call(str(row.get("id") or call_id))
+    if not consistency_allows_tika(quality.get("consistency")):
+        logger.info(
+            "tika summary skipped for %s: consistency %.2f",
+            call_id,
+            float(quality["consistency"]),
+        )
+        return {
+            "skipped": True,
+            "reason": "low_consistency",
+            "consistency": quality.get("consistency"),
+            "asr_confidence": quality.get("asr_confidence"),
+        }
     summary = str(row.get("summary") or "").strip()
     if not summary or summary.startswith("סיכום אוטומטי") or summary.lower().startswith(
         "auto summary:"

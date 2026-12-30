@@ -348,6 +348,52 @@ body.role-read .admin-write {
   margin: 0.15rem 0;
   line-height: 1.45;
 }
+.call-contact-suggest {
+  border: 1px solid rgba(61, 214, 198, 0.22);
+  border-radius: 12px;
+  padding: 0.75rem 0.85rem;
+  background: rgba(61, 214, 198, 0.06);
+  display: grid;
+  gap: 0.55rem;
+}
+.call-contact-lead {
+  margin: 0;
+  color: var(--ink);
+  font-size: 0.92rem;
+}
+.call-contact-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem 0.7rem;
+}
+.call-contact-grid label,
+.call-contact-notes {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.call-contact-grid input,
+.call-contact-grid select,
+.call-contact-notes input {
+  border: 1px solid var(--line);
+  background: rgba(0,0,0,0.2);
+  color: var(--ink);
+  border-radius: 10px;
+  padding: 0.45rem 0.6rem;
+  font: inherit;
+}
+.call-contact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.85rem;
+  align-items: center;
+}
+@media (max-width: 720px) {
+  .call-contact-grid {
+    grid-template-columns: 1fr;
+  }
+}
 
 .primary-btn {
   border: 0;
@@ -562,6 +608,18 @@ a.tab {
 }
 .card.call-card .card-meta {
   gap: 0.4rem 0.65rem;
+}
+.call-score.is-high {
+  color: #b7f0c8;
+}
+.call-score.is-mid {
+  color: #f0d48a;
+}
+.call-score.is-low {
+  color: #f0a0a0;
+}
+.call-score.is-missing {
+  color: var(--muted);
 }
 .call-card-identity {
   display: flex;
@@ -1976,6 +2034,17 @@ mark.loose-word {
 }
 .loose-alt::before {
   content: "← ";
+}
+.translate-note {
+  margin: 0 0 0.75rem;
+  color: var(--muted, #9bb0aa);
+  font-size: 0.92rem;
+}
+.turn-source {
+  margin: 0.25rem 0 0;
+  color: var(--muted, #9bb0aa);
+  font-size: 0.86rem;
+  line-height: 1.45;
 }
 .turn-loose {
   margin: 0 0 0.45rem;

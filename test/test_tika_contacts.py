@@ -271,6 +271,35 @@ def test_push_call_summary_posts_json_with_api_key_header(monkeypatch):
     )
 
 
+def test_push_summary_skips_tika_when_call_consistency_is_low(tmp_path: Path, monkeypatch):
+    db = tmp_path / "tika-low.db"
+    ensure_db(db)
+    save_analyzed_call(
+        call_id="sum-low",
+        started_at="2026-12-13T07:00:00+00:00",
+        ended_at="2026-12-13T07:03:00+00:00",
+        extension="201",
+        source_phone="0501234567",
+        channel="SIP/201-1",
+        uniqueid="sum-low",
+        transcript="לקוח: גיבוב",
+        summary="בעיה\nלא ברור\nלא צוין",
+        path=db,
+    )
+    monkeypatch.setattr(
+        "server.sentence_scores.call_quality_for_call",
+        lambda _call_id: {"consistency": 0.41, "asr_confidence": 0.5},
+    )
+
+    def fail_push(**_kwargs):
+        raise AssertionError("low consistency must not contact Tika")
+
+    monkeypatch.setattr("server.tika_contacts.push_call_summary", fail_push)
+    stored = push_summary_for_call("sum-low", path=db, force=True)
+    assert stored["skipped"] is True
+    assert stored["reason"] == "low_consistency"
+
+
 def test_push_summary_for_call_stores_tika_json(tmp_path: Path, monkeypatch):
     db = tmp_path / "tika-sum.db"
     ensure_db(db)
@@ -480,3 +509,86 @@ def test_push_reminder_for_call_stores_on_tika_json(tmp_path: Path, monkeypatch)
     assert row["tika"]["reminder"]["remind_at_display"] == "13/12/2026 11:55"
     assert row["tika"]["reminder"]["event_at_display"] == "13/12/2026 12:00"
     assert row["tika"]["open_tickets"][0]["id"] == 9437
+
+
+def test_create_contact_sends_key_in_header(monkeypatch):
+    from server.tika_contacts import create_contact
+
+    captured = {}
+
+    class _Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "created": True,
+                    "contact": {"id": 21, "customer_id": 19, "first_name": "אלינה"},
+                }
+            ).encode()
+
+    def fake_urlopen(request, timeout=0):
+        captured["url"] = request.full_url
+        captured["method"] = request.get_method()
+        captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+        captured["body"] = json.loads(request.data.decode())
+        return _Resp()
+
+    monkeypatch.setenv("TIKA_API_CONTACTS_QUERY", "test-key")
+    monkeypatch.setenv("TIKA_CONTACTS_URL", "https://tika.trot.co.il/api/contacts/by-phone")
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    code, data = create_contact(
+        {"customer_id": 19, "name": "אלינה", "phone": "0546689544"}
+    )
+    assert code == 200
+    assert data["created"] is True
+    assert captured["method"] == "POST"
+    assert captured["url"] == "https://tika.trot.co.il/api/contacts"
+    assert "test-key" not in captured["url"]
+    assert captured["headers"]["x-api-key"] == "test-key"
+    assert captured["body"]["name"] == "אלינה"
+
+
+def test_push_contact_updates_an_existing_match(monkeypatch):
+    from server.tika_contacts import push_contact
+
+    monkeypatch.setattr(
+        "server.tika_contacts.fetch_permissions",
+        lambda: {
+            "ok": True,
+            "permissions": ["contacts.create", "contacts.update"],
+            "writable": True,
+        },
+    )
+    monkeypatch.setattr(
+        "server.tika_contacts.lookup_matches",
+        lambda phone, path=None, refresh=False: [
+            {"id": 21, "customer_id": 19, "first_name": "אלינה"}
+        ],
+    )
+    seen = {}
+
+    def fake_update(contact_id, payload):
+        seen["id"] = contact_id
+        seen["payload"] = payload
+        return 200, {"contact": {"id": 21, "customer_id": 19, "first_name": "אלינה"}}
+
+    monkeypatch.setattr("server.tika_contacts.update_contact", fake_update)
+    result = push_contact(
+        name="אלינה",
+        phone="0546689544",
+        company="בר טכנולוגיות",
+        notes="ספקית שירות",
+        call_uuid="a3797ed07d7c68dd700d4aa985a43555",
+    )
+    assert result["ok"] is True
+    assert result["action"] == "updated"
+    assert seen["id"] == 21
+    assert "בר טכנולוגיות" in seen["payload"]["notes"]
+    assert seen["payload"]["call_uuid"] == "a3797ed07d7c68dd700d4aa985a43555"

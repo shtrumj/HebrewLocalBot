@@ -437,6 +437,41 @@ def remaining_asr_confidence(
     }
 
 
+# A call below this consistency is not reliable enough to send to Tika.
+CALL_CONSISTENCY_FLOOR = 0.60
+
+
+def call_quality_scores(segments: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Average sentence consistency and ASR certainty for one call."""
+    consistency: list[float] = []
+    asr: list[float] = []
+    for seg in segments or []:
+        if not str(seg.get("text") or "").strip():
+            continue
+        if seg.get("consistency") is not None:
+            consistency.append(float(seg["consistency"]))
+        if seg.get("asr_confidence") is not None:
+            asr.append(float(seg["asr_confidence"]))
+    return {
+        "consistency": (sum(consistency) / len(consistency)) if consistency else None,
+        "asr_confidence": (sum(asr) / len(asr)) if asr else None,
+        "scored_sentences": len(consistency),
+    }
+
+
+def call_quality_for_call(call_id: str) -> dict[str, Any]:
+    from server.voice_catalog import load_segments
+
+    return call_quality_scores(load_segments(call_id))
+
+
+def consistency_allows_tika(consistency: float | None) -> bool:
+    """Missing scores do not block Tika. A scored call below the floor does."""
+    if consistency is None:
+        return True
+    return float(consistency) >= CALL_CONSISTENCY_FLOOR
+
+
 def attach_consistency_scores(
     segments: list[dict[str, Any]],
     *,

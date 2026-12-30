@@ -1747,6 +1747,17 @@ def _retranscribe_call_body(call_id: str, *, language: str = DEFAULT_LANGUAGE) -
         ).strip() or text
     except Exception:
         logger.debug("reapply corrections after retranscribe failed", exc_info=True)
+    try:
+        from server.foreign_speech import apply_foreign_recovery, transcript_from_segments
+
+        set_retranscribe_progress(call_id, percent=94, message="בודק אם השיחה ברוסית…")
+        segments, foreign_meta = apply_foreign_recovery(call_id, segments)
+        if foreign_meta:
+            text = transcript_from_segments(segments) or text
+            man.update(foreign_meta)
+            set_retranscribe_progress(call_id, percent=96, message="מתרגם מרוסית לעברית…")
+    except Exception:
+        logger.debug("Russian recovery after retranscribe failed", exc_info=True)
     save_segments(call_id, segments)
     speakers = sorted({str(s.get("speaker")) for s in segments if s.get("speaker")})
     # Re-read so a concurrent collapse_saved_bridge `duplicate_of` is preserved.

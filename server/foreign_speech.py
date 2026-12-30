@@ -3,12 +3,12 @@
 The desk model is Hebrew-tuned, so Russian speech comes out as Hebrew-looking
 nonsense and both sentence scores fall. A multilingual Whisper pass checks the
 language only after those scores are low, then the Russian transcript is
-translated to Hebrew for review.
+translated to Hebrew for review. Hebrew passages inside a Russian call stay in
+Hebrew: forcing Russian on those clips turns the Hebrew into Cyrillic.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -18,12 +18,22 @@ from typing import Any, Callable
 logger = logging.getLogger(__name__)
 
 DETECT_MODEL = "mlx-community/whisper-tiny"
-RUSSIAN_MODEL = "mlx-community/whisper-large-v3-turbo"
+RUSSIAN_MODEL = "mlx-community/whisper-large-v3-mlx"
 LOW_CONSISTENCY = 0.60
 LOW_ASR = 0.75
 RUSSIAN_MIN_PROB = 0.55
+MIX_WINDOW_S = 2.4
+HEBREW_KEEP_MEAN = 0.78
+HEBREW_KEEP_MARGIN = 0.08
 
 _CYRILLIC = re.compile(r"[\u0400-\u04FF]")
+_HEBREW = re.compile(r"[\u0590-\u05FF]")
+_HALLUCINATED_ENDINGS = {
+    "продолжение следует",
+    "продолжение следует...",
+    "subs by",
+    "subtitles by",
+}
 
 
 def scores_invite_language_check(segments: list[dict[str, Any]] | None) -> bool:
@@ -86,6 +96,95 @@ def _looks_russian(text: str) -> bool:
     return len(letters) >= 8
 
 
+def _looks_hebrew(text: str) -> bool:
+    letters = _HEBREW.findall(text or "")
+    return len(letters) >= 4
+
+
+def _has_cyrillic(text: str) -> bool:
+    return bool(_CYRILLIC.search(text or ""))
+
+
+def _normalized_line(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().lower().strip(".…!"))
+
+
+def transcribe_hebrew(audio_path: Path) -> dict[str, Any]:
+    from server.config import MODEL
+    from server.mlx_gpu import mlx_transcribe
+
+    return mlx_transcribe(
+        str(audio_path),
+        path_or_hf_repo=MODEL,
+        language="he",
+        verbose=False,
+        temperature=0.0,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+    )
+
+
+def _mean_probability(words: list[dict[str, Any]]) -> float:
+    probs = [float(word.get("probability") or 0.0) for word in words]
+    if not probs:
+        return 0.0
+    return sum(probs) / len(probs)
+
+
+def _words_in_window(
+    words: list[dict[str, Any]], t0: float, t1: float
+) -> list[dict[str, Any]]:
+    chosen: list[dict[str, Any]] = []
+    for word in words:
+        start = float(word.get("t0") or 0.0)
+        end = float(word.get("t1") or start)
+        mid = (start + end) / 2.0
+        if t0 <= mid < t1:
+            chosen.append(word)
+    return chosen
+
+
+def merge_bilingual_words(
+    hebrew_words: list[dict[str, Any]] | None,
+    russian_words: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Keep Hebrew where the desk model is sure, otherwise keep the Russian decode."""
+    hebrew = list(hebrew_words or [])
+    russian = list(russian_words or [])
+    if not hebrew:
+        return russian
+    if not russian:
+        return hebrew
+    end = max(
+        max(float(word.get("t1") or 0.0) for word in hebrew),
+        max(float(word.get("t1") or 0.0) for word in russian),
+    )
+    chosen: list[dict[str, Any]] = []
+    t0 = 0.0
+    while t0 <= end:
+        t1 = t0 + MIX_WINDOW_S
+        he_words = _words_in_window(hebrew, t0, t1)
+        ru_words = _words_in_window(russian, t0, t1)
+        he_text = " ".join(str(word.get("text") or "") for word in he_words)
+        use_hebrew = (
+            bool(he_words)
+            and _looks_hebrew(he_text)
+            and _mean_probability(he_words) >= HEBREW_KEEP_MEAN
+            and _mean_probability(he_words) >= _mean_probability(ru_words) + HEBREW_KEEP_MARGIN
+        )
+        picked = he_words if use_hebrew else ru_words
+        if not picked:
+            picked = he_words or ru_words
+            use_hebrew = bool(he_words) and not ru_words
+        for word in picked:
+            item = dict(word)
+            item["language"] = "he" if use_hebrew else "ru"
+            chosen.append(item)
+        t0 = t1
+    chosen.sort(key=lambda word: (float(word.get("t0") or 0.0), float(word.get("t1") or 0.0)))
+    return chosen
+
+
 def transcribe_russian(audio_path: Path) -> dict[str, Any]:
     from server.mlx_gpu import mlx_transcribe
 
@@ -98,6 +197,40 @@ def transcribe_russian(audio_path: Path) -> dict[str, Any]:
         condition_on_previous_text=False,
         word_timestamps=True,
     )
+
+
+def transcribe_russian_opening(audio_path: Path) -> dict[str, Any]:
+    """A short first window, because the full-call decode can skip the greeting."""
+    from server.mlx_gpu import mlx_transcribe
+
+    return mlx_transcribe(
+        str(audio_path),
+        path_or_hf_repo=RUSSIAN_MODEL,
+        language="ru",
+        verbose=False,
+        temperature=0.0,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+        clip_timestamps=[0.0, 15.0],
+    )
+
+
+def merge_opening_words(
+    full_words: list[dict[str, Any]],
+    opening_words: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the opening window when the full decode starts late."""
+    if not opening_words:
+        return full_words
+    if not full_words:
+        return opening_words
+    full_first = min(float(word.get("t0") or 0.0) for word in full_words)
+    opening_first = min(float(word.get("t0") or 0.0) for word in opening_words)
+    if opening_first > full_first - 0.8:
+        return full_words
+    cut = max(float(word.get("t1") or 0.0) for word in opening_words)
+    tail = [word for word in full_words if float(word.get("t0") or 0.0) >= cut - 0.25]
+    return [*opening_words, *tail]
 
 
 def _words_from_result(result: dict[str, Any], speaker: str) -> list[dict[str, Any]]:
@@ -155,7 +288,6 @@ def _llm_translate(lines: list[str]) -> list[str]:
         DEFAULT_GEMINI_SUMMARY_MODEL,
         DEFAULT_OPENROUTER_SUMMARY_MODEL,
         OPENROUTER_CHAT_URL,
-        _gemini_summarize,
     )
 
     numbered = "\n".join(f"{index}. {line}" for index, line in enumerate(lines, start=1))
@@ -201,13 +333,27 @@ def _llm_translate(lines: list[str]) -> list[str]:
     gemini_key = str(cfg.get("gemini_api_key") or "").strip()
     if not gemini_key:
         return []
+    model = os.getenv("GEMINI_SUMMARY_MODEL") or DEFAULT_GEMINI_SUMMARY_MODEL
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent"
+    )
+    payload = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": numbered}]}],
+        "generationConfig": {"maxOutputTokens": 4000, "temperature": 0.1},
+    }
     try:
-        content = _gemini_summarize(
-            numbered,
-            system=system,
-            api_key=gemini_key,
-            model=os.getenv("GEMINI_SUMMARY_MODEL") or DEFAULT_GEMINI_SUMMARY_MODEL,
-        )
+        with httpx.Client(timeout=90.0) as client:
+            response = client.post(
+                url,
+                json=payload,
+                headers={"content-type": "application/json", "x-goog-api-key": gemini_key},
+            )
+            response.raise_for_status()
+            data = response.json()
+        parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+        content = " ".join(str(part.get("text") or "") for part in parts)
     except Exception:
         logger.warning("Russian translation via Gemini failed", exc_info=True)
         return []
@@ -269,12 +415,14 @@ def recover_russian_call(
     *,
     detect_fn: Callable[[Path], dict[str, Any]] | None = None,
     transcribe_fn: Callable[[Path], dict[str, Any]] | None = None,
+    hebrew_transcribe_fn: Callable[[Path], dict[str, Any]] | None = None,
     translate_fn: Callable[[list[str]], list[str]] | None = None,
+    force: bool = False,
 ) -> list[dict[str, Any]] | None:
     """If low scores hide Russian speech, replace the transcript with a Hebrew translation."""
     from server.voice_catalog import group_words_into_turns, split_long_segments
 
-    if not scores_invite_language_check(segments):
+    if not force and not scores_invite_language_check(segments):
         return None
     sources = _speech_sources(call_id, segments)
     if not sources:
@@ -292,22 +440,52 @@ def recover_russian_call(
     logger.info("foreign check %s: Russian %.2f, re-decoding", call_id, russian)
     words: list[dict[str, Any]] = []
     decoder = transcribe_fn or transcribe_russian
+    hebrew_decoder = hebrew_transcribe_fn
+    if hebrew_decoder is None and transcribe_fn is None:
+        hebrew_decoder = transcribe_hebrew
+    mixed = False
     for speaker, path in sources:
-        words.extend(_words_from_result(decoder(path), speaker))
-    if not words or not _looks_russian(" ".join(word["text"] for word in words)):
+        decoded = _words_from_result(decoder(path), speaker)
+        if transcribe_fn is None:
+            opening = _words_from_result(transcribe_russian_opening(path), speaker)
+            decoded = merge_opening_words(decoded, opening)
+        if hebrew_decoder is not None:
+            hebrew_words = _words_from_result(hebrew_decoder(path), speaker)
+            decoded = merge_bilingual_words(hebrew_words, decoded)
+            mixed = mixed or any(word.get("language") == "he" for word in decoded)
+        words.extend(decoded)
+    joined = " ".join(word["text"] for word in words)
+    if not words or not (_looks_russian(joined) or (mixed and _looks_hebrew(joined))):
         logger.info("foreign check %s: Russian decode was not Cyrillic", call_id)
         return None
-    # Split while the text is still Russian, so word times stay attached.
-    turns = split_long_segments(group_words_into_turns(words))
+    # Split after the bilingual merge, so Hebrew and Russian keep their word times.
+    turns = [
+        turn
+        for turn in split_long_segments(group_words_into_turns(words))
+        if _normalized_line(str(turn.get("text") or "")) not in _HALLUCINATED_ENDINGS
+    ]
     source_lines = [str(turn.get("text") or "").strip() for turn in turns]
-    translated = translate_lines(source_lines, translate_fn=translate_fn)
+    russian_indexes = [index for index, line in enumerate(source_lines) if _has_cyrillic(line)]
+    translated_russian = translate_lines(
+        [source_lines[index] for index in russian_indexes],
+        translate_fn=translate_fn,
+    )
+    translated_by_index = {
+        index: hebrew for index, hebrew in zip(russian_indexes, translated_russian)
+    }
     recovered: list[dict[str, Any]] = []
-    for turn, source, hebrew in zip(turns, source_lines, translated):
+    for index, (turn, source) in enumerate(zip(turns, source_lines)):
         item = dict(turn)
-        item["source_text"] = source
-        item["source_language"] = "ru"
-        item["text"] = hebrew or source
-        item["translated"] = bool(hebrew and hebrew != source and not _looks_russian(hebrew))
+        if index in translated_by_index:
+            hebrew = translated_by_index[index]
+            item["source_text"] = source
+            item["source_language"] = "ru"
+            item["text"] = hebrew or source
+            item["translated"] = bool(hebrew and hebrew != source and not _looks_russian(hebrew))
+        else:
+            item["text"] = source
+            item["source_language"] = "he"
+            item["translated"] = False
         recovered.append(item)
     return recovered
 
@@ -352,7 +530,9 @@ def persist_foreign_recovery(call_id: str) -> dict[str, Any]:
     from server.voice_catalog import load_manifest, load_segments, save_manifest, save_segments
 
     segments = load_segments(call_id)
-    recovered, meta = apply_foreign_recovery(call_id, segments)
+    man = load_manifest(call_id) or {}
+    already_russian = str(man.get("translated_from") or man.get("source_language") or "") == "ru"
+    recovered, meta = apply_foreign_recovery(call_id, segments, force=already_russian)
     if not meta:
         return {"call_id": call_id, "recovered": False, "segments": len(segments)}
     text = transcript_from_segments(recovered)

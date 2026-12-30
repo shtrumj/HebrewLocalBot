@@ -710,6 +710,10 @@ async def admin_calls(
         date_to=date_to,
         limit=limit,
     )
+    from server.sentence_scores import call_quality_for_call
+
+    for row in rows:
+        row.update(call_quality_for_call(str(row.get("id") or row.get("call_id") or "")))
     return {"count": len(rows), "items": rows}
 
 
@@ -736,7 +740,11 @@ async def admin_call_intake_set(body: CallIntakeRequest) -> dict:
 async def admin_call_detail(call_id: str) -> dict:
     from server.share_ids import ensure_call_share_uuid
 
-    from server.sentence_scores import ensure_sentence_scores
+    from server.sentence_scores import (
+        call_quality_scores,
+        consistency_allows_tika,
+        ensure_sentence_scores,
+    )
 
     row = get_call(call_id)
     if row is None:
@@ -777,6 +785,10 @@ async def admin_call_detail(call_id: str) -> dict:
             "started_at": man.get("started_at") or "",
             "status": "ended",
             "train_eval": call_correction_benchmark(call_id),
+            **call_quality_scores(segs),
+            "tika_blocked": not consistency_allows_tika(
+                call_quality_scores(segs).get("consistency")
+            ),
         }
     # Prefer local catalog audio paths when CRM row is missing them.
     if not (row.get("audio") or {}):
@@ -796,6 +808,10 @@ async def admin_call_detail(call_id: str) -> dict:
 
     row["train_eval"] = call_correction_benchmark(call_id)
     row["segments"] = await asyncio.to_thread(ensure_sentence_scores, call_id)
+    from server.sentence_scores import call_quality_scores, consistency_allows_tika
+
+    row.update(call_quality_scores(row["segments"]))
+    row["tika_blocked"] = not consistency_allows_tika(row.get("consistency"))
     return row
 
 
@@ -1299,6 +1315,9 @@ async def live_call_detail(call_id: str) -> dict:
         text = man.get("text") or " ".join(
             s.get("text", "") for s in segs if s.get("final", True)
         )
+        from server.sentence_scores import call_quality_scores, consistency_allows_tika
+
+        quality = call_quality_scores(segs)
         return {
             "call_id": call_id,
             "segments": segs,
@@ -1318,6 +1337,8 @@ async def live_call_detail(call_id: str) -> dict:
             "connected_line": man.get("connected_line") or "",
             "started_at": man.get("started_at") or "",
             "status": "ended",
+            **quality,
+            "tika_blocked": not consistency_allows_tika(quality.get("consistency")),
         }
     if not (stored.get("audio") or {}):
         man = load_manifest(call_id)
@@ -1330,6 +1351,10 @@ async def live_call_detail(call_id: str) -> dict:
         from server.voice_catalog import ensure_split_segments
 
         stored["segments"] = ensure_split_segments(call_id)
+    from server.sentence_scores import call_quality_scores, consistency_allows_tika
+
+    stored.update(call_quality_scores(stored.get("segments") or []))
+    stored["tika_blocked"] = not consistency_allows_tika(stored.get("consistency"))
     return stored
 
 
@@ -1348,6 +1373,57 @@ async def call_retranscribe_progress(call_id: str) -> dict:
     from server.call_summary import get_retranscribe_progress
 
     return get_retranscribe_progress(call_id)
+
+
+class ContactSaveRequest(BaseModel):
+    name: str = ""
+    company: str = ""
+    phone: str = ""
+    notes: str = ""
+    customer: str = ""
+    tika_customer_id: Optional[int] = None
+
+
+@app.get("/api/calls/{call_id}/contact-suggestion")
+async def call_contact_suggestion(call_id: str) -> dict:
+    """Propose a contact from the call transcript, summary, and phone."""
+    from server.contact_suggest import suggest_contact_for_call
+
+    result = await asyncio.to_thread(suggest_contact_for_call, call_id)
+    if result.get("reason") == "missing":
+        raise HTTPException(status_code=404, detail="call not found")
+    return result
+
+
+@app.post("/api/calls/{call_id}/contact")
+async def call_contact_save(call_id: str, body: ContactSaveRequest) -> dict:
+    """Save the confirmed contact locally and ask Tika again by phone."""
+    from server.contact_suggest import save_contact_for_call
+
+    if not (body.name or "").strip() and not (body.phone or "").strip():
+        raise HTTPException(status_code=400, detail="name or phone required")
+    result = await asyncio.to_thread(
+        save_contact_for_call,
+        call_id,
+        name=body.name or "",
+        company=body.company or "",
+        phone=body.phone or "",
+        notes=body.notes or "",
+        customer=body.customer or "",
+        tika_customer_id=body.tika_customer_id,
+    )
+    if result.get("reason") == "missing":
+        raise HTTPException(status_code=404, detail="call not found")
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=str(result.get("reason") or "save failed"))
+    call = result.get("call") if isinstance(result.get("call"), dict) else {}
+    if call:
+        from server.sentence_scores import call_quality_for_call, consistency_allows_tika
+
+        call.update(call_quality_for_call(call_id))
+        call["tika_blocked"] = not consistency_allows_tika(call.get("consistency"))
+        result["call"] = call
+    return result
 
 
 @app.post("/api/calls/{call_id}/tika-contact")
